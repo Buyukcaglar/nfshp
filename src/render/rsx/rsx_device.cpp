@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <cmath>
 #include <cstdio>
@@ -229,6 +230,27 @@ struct RsxDevice::Impl {
     // only where such a write happens (usually never), so the game thread rarely waits.
     bool gpuIdle{};
     void EnsureGpuIdle();
+
+    // GPU timing: every kTimingInterval frames one frame writes an RSX timestamp after each
+    // draw and around each pass. The next frame, once the GPU is idle, charges each interval
+    // to the category of the stamp that ends it and logs rsx.gputime / rsx.gpucost.
+    // Category: pass * 128 + (draw kind, +32 when blended), or one of the kCost* values.
+    static constexpr unsigned kTimingSlots = 2000;
+    static constexpr unsigned kTimingInterval = 150;
+    static constexpr u16 kCostFog = 100, kCostClear = 110, kCostPassSetup = 111, kCostPassEnd = 112, kCostStart = 0xffff;
+    bool timingFrame{}, timingPending{};
+    unsigned timingCount{};
+    std::array<u16, kTimingSlots> timingCategory{};
+    void Stamp(u16 category)
+    {
+        if (!timingFrame || timingCount >= kTimingSlots) return;
+        timingCategory[timingCount] = category;
+        // Not rsxSetTimeStamp: PSL1GHT's writes the value one word too far (word 1 is left as
+        // stale memory and the value runs as the next command: RSX fault 0x106). Every report
+        // record carries the GPU timer, so a pixel-count report gives the same timestamp.
+        rsxSetReport(context, GCM_ZPASS_PIXEL_CNT, timingCount++);
+    }
+    void ReadGpuTiming();
     void RewindCommandBuffer();
     void TakeCommandBuffer();
     u32* frameCommands{};
@@ -696,6 +718,53 @@ void RsxDevice::Impl::EnsureGpuIdle()
     WaitForLabel(labelValue);
     waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
     gpuIdle = true;
+}
+
+void RsxDevice::Impl::ReadGpuTiming()
+{
+    timingPending = false;
+    static const char* const kKinds[17] = {"ui", "solid", "worldpoly", "rtpoly", "particle", "mirrorover", "worldstrip",
+        "rtstrip", "reflect", "filter", "specular", "screen", "fogkind", "focus", "dof", "bw", "dstfilter"};
+    struct Cost { double ms{}; unsigned stamps{}; };
+    std::map<u16, Cost> costs;
+    std::array<double, 15> passMs{};
+    const u64 first = gcmGetTimeStamp(0);
+    u64 previous = first;
+    for (unsigned k = 1; k < timingCount; ++k) {
+        const u64 now = gcmGetTimeStamp(k);
+        const double ms = now >= previous ? static_cast<double>(now - previous) / 1e6 : 0.0; // nanoseconds
+        previous = now;
+        const u16 category = timingCategory[k];
+        auto& cost = costs[category];
+        cost.ms += ms;
+        ++cost.stamps;
+        if (category / 128 < passMs.size()) passMs[category / 128] += ms;
+    }
+    const double total = static_cast<double>(previous - first) / 1e6;
+    char line[400];
+    int n = std::snprintf(line, sizeof(line), "frame=%llu total_ms=%.2f stamps=%u%s",
+        static_cast<unsigned long long>(frameNumber - 1), total, timingCount, timingCount >= kTimingSlots ? " (truncated)" : "");
+    for (unsigned pass = 0; pass < passMs.size() && n < 360; ++pass)
+        if (passMs[pass] > 0.0) n += std::snprintf(line + n, sizeof(line) - n, " pass%u=%.2f", pass, passMs[pass]);
+    log("rsx.gputime", line);
+    std::vector<std::pair<double, u16>> order;
+    for (const auto& entry : costs) order.emplace_back(entry.second.ms, entry.first);
+    std::sort(order.rbegin(), order.rend());
+    n = 0;
+    line[0] = 0;
+    for (std::size_t i = 0; i < order.size() && i < 14 && n < 340; ++i) {
+        const u16 category = order[i].second;
+        const unsigned pass = category / 128, sub = category % 128;
+        char name[24];
+        if (sub == kCostFog) std::snprintf(name, sizeof(name), "fog");
+        else if (sub == kCostClear) std::snprintf(name, sizeof(name), "clear");
+        else if (sub == kCostPassSetup) std::snprintf(name, sizeof(name), "setup");
+        else if (sub == kCostPassEnd) std::snprintf(name, sizeof(name), "passend");
+        else std::snprintf(name, sizeof(name), "%s%s", (sub & 31) < 17 ? kKinds[sub & 31] : "?", sub >= 32 ? "+b" : "");
+        n += std::snprintf(line + n, sizeof(line) - n, "%sp%u:%s=%.2f/%u", n ? " " : "", pass, name, order[i].first,
+            costs[category].stamps);
+    }
+    log("rsx.gpucost", line);
 }
 
 bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
@@ -1167,14 +1236,17 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     HP2_PROFILE_SWITCH(hp2::kProfileCommands);
     frame.MarkSubmitted();
     frame.Complete();
+    const auto uploaded = Clock::now(); // retirement: upload_ms is what the game thread waits for
     SignalRetired(); // the game thread may continue; nothing below reads the frame
     EnsureGpuIdle();
+    if (timingPending) ReadGpuTiming(); // the previous frame is finished on the GPU
+    timingFrame = frameNumber % kTimingInterval == 0;
+    timingCount = 0;
     HP2_STAGE_DETAIL(1003);
     RewindCommandBuffer();
     HP2_PROFILE_SWITCH(hp2::kProfileUpload);
     if (fits && !copyEarly) copyGeometry(); // before any command: a full command buffer is flushed
     HP2_PROFILE_SWITCH(hp2::kProfileCommands);
-    const auto uploaded = Clock::now();
 
     // Frame state.
     SetRenderTarget(currentBuffer);
@@ -1193,7 +1265,9 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     // Clear colour to black with alpha 1 (the Vulkan and GXM clear) and depth to far.
     rsxSetClearColor(context, 0xff000000u);
     rsxSetClearDepthStencil(context, 0xffffff00u);
+    Stamp(kCostStart);
     rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A | GCM_CLEAR_S | GCM_CLEAR_Z);
+    Stamp(kCostClear);
 
     if (fits && !batches.empty()) {
         rsxInvalidateVertexCache(context);
@@ -1323,6 +1397,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             rsxClearSurface(context, (keepColour ? 0u : (GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A)) |
                 GCM_CLEAR_S | GCM_CLEAR_Z);
             target.initialized = true;
+            Stamp(static_cast<u16>(pass * 128 + kCostPassSetup));
           }
           const u32 surfaceWidth = passWidth, surfaceHeight = passHeight;
           // State already in the command stream for this pass: each piece is emitted only
@@ -1467,6 +1542,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES,
                     geometryOffset + static_cast<u32>(indexStart) + batch.firstIndex * 4u, batch.indexCount,
                     GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+                Stamp(static_cast<u16>(pass * 128 + kCostFog));
                 if (Debug('L') || i % kBatchLabelStride == 0) rsxSetWriteBackendLabel(context, kBatchLabel, static_cast<u32>(i));
                 if (logColours) ++kindTally[batch.sourceKind & 31].drawn;
                 boundTexture = nullptr; // the fog units may share the main texture unit
@@ -1607,12 +1683,14 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                     geometryOffset + static_cast<u32>(indexStart) + batch.firstIndex * 4u, batch.indexCount,
                     GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
             }
+            Stamp(static_cast<u16>(pass * 128 + (batch.sourceKind & 31) + (blend.enabled ? 32 : 0)));
             if (Debug('L') || i % kBatchLabelStride == 0) rsxSetWriteBackendLabel(context, kBatchLabel, static_cast<u32>(i));
         }
           if (pass) { // later passes sample this image
             rsxSetWaitForIdle(context);
             rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
           }
+          Stamp(static_cast<u16>(pass * 128 + kCostPassEnd));
         }
         if (logColours) // bring-up: what each draw kind contributed to the screenshot frame
             for (unsigned kind = 0; kind < 32; ++kind) {
@@ -1646,6 +1724,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
 
     HP2_STAGE_DETAIL(1006);
     HP2_PROFILE_SWITCH(hp2::kProfileSubmit);
+    if (timingFrame && timingCount > 1) timingPending = true;
     rsxSetWriteBackendLabel(context, kFrameLabel, ++labelValue);
     Flip();
     HP2_STAGE_DETAIL(1007);

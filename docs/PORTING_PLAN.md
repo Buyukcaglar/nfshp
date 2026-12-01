@@ -281,6 +281,33 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     `gpu_wait` is now 4-24 ms on that track: the RSX is close to being the limit. One run
     on scenario 13 (up to ~4100 batches) took 100-160 ms of GPU time per frame; not
     understood yet.
+  - **GPU timing (1 Dec).** Every 150 frames one frame writes a report after each draw and
+    around each pass (up to 2000). The next frame logs `rsx.gputime` (total and per pass)
+    and `rsx.gpucost` (top categories: pass, draw kind, `+b` blended, fog, clear, setup,
+    passend). PSL1GHT's `rsxSetTimeStamp` is broken: it stores the value at word 2 and
+    leaves word 1 as stale memory, which the RSX runs as a command (fault 0x106, hang).
+    The device uses `rsxSetReport(GCM_ZPASS_PIXEL_CNT, i)` instead; every report record
+    carries the timer. Each report drains the pipeline, so timed draws run one at a time:
+    costs are inflated and only relative. Scenario 13, after a console restart: frames
+    74-80 ms with `gpu_wait` ~0, so the RSX is not the limit there. The timed screen pass
+    is ~41 ms serialized, 37 of it the ~1250 opaque solid strips. The earlier 100-160 ms of
+    GPU time did not come back; that run followed many test runs without a restart.
+    The game thread's own sections add up to ~63 ms on that track: scenery 12.9, solid
+    6.8, collide 6.2, capture 5.8, cars 5.1, sound 4.0, scene_extra 3.8, fx 6.5, envmap
+    3.3. `upload_ms` in `rsx.stats` is now taken at retirement (it was taken after the
+    post-retirement copy and GPU wait, so it overstated the game thread's wait).
+  - **Tried and reverted: cache-friendly `AttachSolidPolys` (1 Dec).** Headless gprof
+    (x64, `-pg`, one CPU): `AttachSolidPolys` 18-20 % of CPU time,
+    `ecstasyClassifyBounds` 8 % (90 M calls), `CaptureStrip` 6 %,
+    `TexturePackRegistry::LookupDescriptor` 3.5 % (57 M calls). `EcstasyDrawCommand` is
+    408 bytes; ~2700-4600 per frame do not fit the PPU's 512 KB L2. Moving each solid
+    command once (alpha ones out first) and gathering the order with prefetching
+    (verified identical on 11.5 M commands) did not change the PS3 `solid` section:
+    scenario 64, same race, 10.4-11.7 ms either way. Watchdog: the permutation (stage
+    445) is ~5 % of the frame, chain building (447) ~2 %. The remaining lever is moving
+    smaller things: sorting indices, or keeping matrices out of the command.
+  - **Scenario 64** is the heaviest track seen: ~4600 batches, ~100 ms frames. There the
+    render thread is busy too (`drawlist` 20.5, `commands` 25 ms per frame).
     Gotcha: the PPU maps RSX local memory uncached, and a misaligned 8-byte store there
     (GCC inlines small `memcpy`s at the 44-byte vertex stride as `std`) kills the thread.
     Write RSX memory only through libc `memcpy` from a cached staging buffer.

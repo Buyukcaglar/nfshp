@@ -15,6 +15,7 @@
   python -I tools/ps3/console.py get NAME OUT     fetch USRDIR/NAME (BMP dumps are deleted there)
   python -I tools/ps3/console.py quit              ask the running game to exit to the XMB
   python -I tools/ps3/console.py cleanup           remove every trigger/debug file the tests use
+  python -I tools/ps3/console.py restart           restart the console through webMAN (refused while a game runs)
 
 Rules (owner, NFSSE era, still apply): announce each test in chat first; never drive or end a session the
 test did not start (select/press refuse when a game runs); look at the XMB before pressing anything.
@@ -198,6 +199,14 @@ if __name__ == '__main__':
     elif cmd == 'quit':
         http('/xmb.ps3$exit')
         print('asked the game to exit')
+    elif cmd == 'restart':
+        if in_game():
+            raise SystemExit('a game is running; not restarting')
+        try:
+            http('/restart.ps3')
+        except Exception as error:  # the console may drop the connection as it goes down
+            print('restart request:', error)
+        print('asked the console to restart')
     elif cmd == 'cleanup':
         cleanup()
     else:
