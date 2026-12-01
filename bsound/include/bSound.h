@@ -328,7 +328,6 @@ public:
     void EnablePrintf(uint32_t channel) noexcept;
     void DisablePrintf() noexcept;
 
-#ifdef _WIN32
     struct WindowsAudioFailure {
         WorldAudioResult result{WORLD_AUDIO_OK};
         WorldAudioRequestKind kind{WORLD_AUDIO_INITIALIZE_DEVICE};
@@ -336,6 +335,7 @@ public:
         int32_t systemCode{};
         std::string reason;
     };
+#ifdef _WIN32
     // Owner-thread API. Open consumes the retained INITIALIZE operation;
     // Pump applies the same queue. Neither method exists as a Linux stub.
     WorldAudioResult OpenWindowsDevice();
@@ -344,6 +344,21 @@ public:
     WorldAudioResult PumpWindowsDevice(size_t maximumOperations=256);
     WorldAudioResult CloseWindowsDevice();
     const WindowsAudioFailure& WindowsFailure() const noexcept { return windowsFailure_; }
+#else
+    // Console software mixer (bSoftwareAudio.cpp): the same retained request queue as the
+    // Windows device, mixed in software to 48 kHz stereo float. Open, Pump and Close run
+    // on the owner thread; Mix runs on the host's audio output thread.
+    static constexpr uint32_t SoftwareOutputRate=48000;
+    WorldAudioResult OpenSoftwareDevice();
+    WorldAudioResult PumpSoftwareDevice(size_t maximumOperations=256);
+    WorldAudioResult CloseSoftwareDevice();
+    void MixSoftwareDevice(float* interleavedStereo,size_t frames) noexcept;
+    void SetSoftwareMasterVolume(float gain) noexcept;
+    // Most voices mixed in one block and the output peak since the last call, plus the
+    // output clock in frames. False when no device is open.
+    bool TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames) noexcept;
+    std::string DescribeSoftwareVoices() const; // diagnostic: one entry per active voice
+    const WindowsAudioFailure& SoftwareFailure() const noexcept { return softwareFailure_; }
 #endif
 
     const char* getPendingRegion(int32_t index) const
@@ -364,6 +379,11 @@ private:
     struct DeviceDeleter { void operator()(NativeDevice* device) const noexcept; };
     std::unique_ptr<NativeDevice,DeviceDeleter> windowsDevice_;
     WindowsAudioFailure windowsFailure_;
+#else
+    struct SoftwareDevice;
+    struct SoftwareDeleter { void operator()(SoftwareDevice* device) const noexcept; };
+    std::unique_ptr<SoftwareDevice,SoftwareDeleter> softwareDevice_;
+    WindowsAudioFailure softwareFailure_;
 #endif
     struct BankResource;
     static constexpr size_t bankCapacity=32;

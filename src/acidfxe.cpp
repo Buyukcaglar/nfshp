@@ -1661,10 +1661,15 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
         static thread_local std::vector<ProjectedGroup> scratch;
         auto& projected=scratch;
         if(projected.size()<inputs.size())projected.resize(inputs.size());
+        // Slots past this frame's groups give their storage back.
+        for(std::size_t index=inputs.size();index<projected.size();++index)
+            if(projected[index].quads.capacity())std::vector<EcstasyParticleQuad>().swap(projected[index].quads);
         RunNativeSceneJobs(inputs.size(),[&](std::size_t index) {
             auto& output=projected[index];
             output.stats={};
             output.depth=projectGroup(*inputs[index].group,output.quads,output.stats);
+            // A slot keeps at most a few times what this group used.
+            if(output.quads.capacity()>output.quads.size()*4+64)output.quads.shrink_to_fit();
         },8,workers);
         for(std::size_t index=0;index<inputs.size();++index) {
             const auto& output=projected[index];

@@ -13,6 +13,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "bware/inc/bPlatformPath.hpp"
 
 struct ReplayIntegerLog;
 
@@ -24,6 +25,9 @@ namespace hp2 {
 class RandomAccessFile final {
 public:
     explicit RandomAccessFile(std::filesystem::path path);
+    ~RandomAccessFile();
+    RandomAccessFile(const RandomAccessFile&) = delete;
+    RandomAccessFile& operator=(const RandomAccessFile&) = delete;
     std::uint64_t Size() const noexcept { return size_; }
     const std::filesystem::path& Path() const noexcept { return path_; }
     void Read(std::uint64_t offset, void* buffer, std::size_t length) const;
@@ -31,8 +35,14 @@ public:
 private:
     std::filesystem::path path_;
     std::uint64_t size_ = 0;
+#if defined(__vita__)
+    // The Vita's C library has 32-bit file offsets; the system's own calls
+    // take 64-bit ones and read at an offset without a shared file position.
+    int descriptor_ = -1;
+#else
     mutable std::ifstream stream_;
     mutable std::mutex lock_;
+#endif
 };
 
 class FileRange final {

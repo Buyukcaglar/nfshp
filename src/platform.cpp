@@ -287,6 +287,12 @@ void NativeSimulationClock::CompleteStep(std::uint32_t elapsedQuanta)
     deadline_+=std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(elapsed));
 }
 
+bool NativeSimulationClock::LimitLag(Clock::time_point now,Clock::duration maximumLag) noexcept
+{
+    if(!initialized_ || maximumLag<=Clock::duration::zero() || now-deadline_<=maximumLag)return false;
+    deadline_=now-maximumLag;remainder_=0;return true;
+}
+
 bool NativeApplicationHost::WaitForSourceRefresh(std::uint32_t)
 {
     return PollEvents();
@@ -334,6 +340,12 @@ std::filesystem::path nativeExecutablePath()
     }
 #elif defined(__linux__)
     return std::filesystem::read_symlink("/proc/self/exe");
+#elif defined(__vita__)
+    // Installed applications always start from their package mount.
+    return std::filesystem::path("app0:/eboot.bin");
+#elif defined(__PPU__)
+    // PKG-installed applications live in their HDD game folder.
+    return std::filesystem::path("/dev_hdd0/game/NFHP30001/USRDIR/EBOOT.BIN");
 #else
     throw std::runtime_error("Executable-directory lookup is unavailable on this host");
 #endif

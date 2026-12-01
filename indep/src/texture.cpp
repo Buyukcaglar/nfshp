@@ -8,6 +8,7 @@
 #include "bware/inc/bWare.hpp"
 #include "bware/inc/bFile.hpp"
 #include "bware/inc/bMath.hpp"
+#include "bware/inc/bAligned.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -78,7 +79,8 @@ TextureAnimPack::TextureAnimPack(TexturePackRegistry& registry,EditorMarkerResou
         Require(count>0 && count<=static_cast<std::uint32_t>(INT32_MAX) &&
             entryIndex<=children[2].size/16 && count<=children[2].size/16-entryIndex,
             "Texture animation entries leave their authored sequence");
-        std::memcpy(&animation.rate,record+0x20,4);std::memcpy(&animation.clock,record+0x24,4);
+        animation.rate=static_cast<std::int32_t>(ReadU32(record+0x20));
+        animation.clock=static_cast<std::int32_t>(ReadU32(record+0x24));
         animation.entries.resize(count);animation.enabled=true;
         // Complete InitAnims1ABC78: missing real frames disable this authored
         // animation, with no synthetic replacement. Snapshot original views
@@ -152,23 +154,13 @@ TexturePixelStorage::TexturePixelStorage(std::size_t bytes,std::size_t alignment
 {
     Require(bytes && alignment>=sizeof(void*) && !(alignment&(alignment-1)),
         "Texture read allocation has invalid size/alignment");
-#ifdef _WIN32
-    data_=static_cast<std::uint8_t*>(_aligned_malloc(bytes,alignment));
-#else
-    void* allocation=nullptr;
-    if (posix_memalign(&allocation,alignment,bytes)!=0)allocation=nullptr;
-    data_=static_cast<std::uint8_t*>(allocation);
-#endif
+    data_=static_cast<std::uint8_t*>(hp2::platform::AlignedAllocate(bytes,alignment));
     if (!data_)throw std::bad_alloc();
 }
 
 TexturePixelStorage::~TexturePixelStorage()
 {
-#ifdef _WIN32
-    _aligned_free(data_);
-#else
-    std::free(data_);
-#endif
+    hp2::platform::AlignedRelease(data_);
 }
 
 class TextureMetadataStorage final {

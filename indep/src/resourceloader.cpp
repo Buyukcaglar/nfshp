@@ -1,3 +1,12 @@
+#if defined(__PPU__)
+#include <malloc.h>
+#include <cstddef>
+#include <cstdint>
+// PS3 host allocator counters (src/host/ps3/ps3_sbrk.c, ps3_large_alloc.c).
+extern "C" volatile std::uint64_t hp2LargeBytes,hp2LargeBlocks,hp2LargeFailures,hp2HeapFailures,hp2HeapFailedIncrement,
+    hp2LargeFailStep,hp2LargeFailCode,hp2LargeFailBytes,hp2LargeFailFreeKb;
+extern "C" std::size_t hp2LargeDescribe(char* out,std::size_t size);
+#endif
 #include "bware/inc/bChunk.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/Flags.hpp"
@@ -621,6 +630,29 @@ std::size_t ResourceLoader::ServiceResourceLoading()
         } catch (...) {
             file.failure=std::current_exception();
             const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
+#if defined(__PPU__)
+            { // PS3: record the heap state with a failed decode (fragmentation vs. exhaustion).
+                const struct mallinfo heap=mallinfo();char detail[400];
+                std::snprintf(detail,sizeof(detail),"file=%s used_kb=%u arena_kb=%u free_kb=%u free_chunks=%u "
+                    "large_kb=%llu large_blocks=%llu large_failures=%llu sbrk_failures=%llu last_failed_bytes=%llu "
+                    "large_fail_step=%llu large_fail_code=%08llx large_fail_bytes=%llu user_free_kb_at_fail=%llu",
+                    file.filename.c_str(),static_cast<unsigned>(heap.uordblks/1024),static_cast<unsigned>(heap.arena/1024),
+                    static_cast<unsigned>(heap.fordblks/1024),static_cast<unsigned>(heap.ordblks),
+                    static_cast<unsigned long long>(hp2LargeBytes/1024),static_cast<unsigned long long>(hp2LargeBlocks),
+                    static_cast<unsigned long long>(hp2LargeFailures),static_cast<unsigned long long>(hp2HeapFailures),
+                    static_cast<unsigned long long>(hp2HeapFailedIncrement),
+                    static_cast<unsigned long long>(hp2LargeFailStep),static_cast<unsigned long long>(hp2LargeFailCode),
+                    static_cast<unsigned long long>(hp2LargeFailBytes),static_cast<unsigned long long>(hp2LargeFailFreeKb));
+                platform::RecordSessionEvent("resource.decode.heap",detail);
+                static char blocks[2048];
+                const std::size_t length=hp2LargeDescribe(blocks,sizeof(blocks));
+                for (std::size_t at=0;at<length;at+=240) {
+                    char part[248];
+                    std::snprintf(part,sizeof(part),"%.240s",blocks+at);
+                    platform::RecordSessionEvent("resource.decode.large",part);
+                }
+            }
+#endif
             try {std::rethrow_exception(file.failure);}
             catch (const std::exception& error) {
                 logResourceEvent("resource.decode.failed",file.filename,file.bindings.kind,file.type,file.flags,

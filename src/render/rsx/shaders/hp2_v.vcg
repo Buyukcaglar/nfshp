@@ -1,0 +1,100 @@
+// RSX vertex program (compiled at build time by PSL1GHT's cgcomp). Colour rides in
+// TEXCOORD1/3 because COLOR outputs are clamped to [0,1] and the engine's colours use
+// 128 = 1.0. uMode is the per-draw state (texture function, alpha test, untextured, Select
+// Car premultiply): a vertex-program constant is loaded through the command stream, so it
+// is ordered with the draws that use it.
+//
+// Two paths, chosen per draw by uResident.x:
+//  0  draw-list vertices, already in clip space (aPosition xyzw, aTexcoord uvq, aColor).
+//  1  resident solid strip (render/common/draw_list.hpp, ResidentStrip): aPosition.xyz is
+//     the local position, aNormal the normal, aTexcoord.xy the uv, aColor.rgb the authored
+//     colour (5-bit channel / 16). Transform, diffuse and specular lighting follow the CPU
+//     path (EvaluateNativeVertexColor through EcstasyGpuLighting), including its truncation;
+//     specular uses pow where the CPU interpolates a 1025-sample table of the same curve.
+//
+// uResident: x path, y alphaScale, zw texture scroll. uColumn0..3: model-to-clip columns.
+// uUnit: eUnitVector4 (added to the position; w is the position's w). uLight: x lit,
+// y alpha replaced, z colour scale, w alpha specular scale. uAmbient, uDiffuse0..2 and
+// uSpecular0..2 (per light, per channel), uDirection0..2 (per light, xyz). uEye: local eye.
+// uShine: x exponent, y amplitude, z alpha exponent, w alpha amplitude. uShine2: x minimum
+// base, y lit specular, z alpha specular, w alpha base.
+// uReflect: x environment-map pass (EcstasyReflectVertex), y base colour (else white),
+// z alpha scale. uEnvironment0..2: signed environment rows. uEnvironmentAlpha: x base, y scale.
+void main(float4 aPosition : POSITION, float3 aTexcoord : TEXCOORD0, float4 aColor : TEXCOORD1,
+    float3 aNormal : TEXCOORD2,
+    uniform float4 uMode, uniform float4 uResident,
+    uniform float4 uColumn0, uniform float4 uColumn1, uniform float4 uColumn2, uniform float4 uColumn3,
+    uniform float4 uUnit, uniform float4 uLight, uniform float4 uAmbient,
+    uniform float4 uDiffuse0, uniform float4 uDiffuse1, uniform float4 uDiffuse2,
+    uniform float4 uDirection0, uniform float4 uDirection1, uniform float4 uDirection2,
+    uniform float4 uSpecular0, uniform float4 uSpecular1, uniform float4 uSpecular2,
+    uniform float4 uEye, uniform float4 uShine, uniform float4 uShine2,
+    uniform float4 uReflect, uniform float4 uEnvironment0, uniform float4 uEnvironment1,
+    uniform float4 uEnvironment2, uniform float4 uEnvironmentAlpha,
+    out float4 vPosition : POSITION, out float3 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1,
+    out float4 vMode : TEXCOORD2, out float4 vExtra : TEXCOORD3)
+{
+    float4 position = aPosition;
+    float3 texcoord = aTexcoord;
+    float4 colour = aColor;
+    if (uResident.x > 0.5) {
+        const float4 local = float4(aPosition.xyz + uUnit.xyz, uUnit.w);
+        position = uColumn0 * local.x;
+        position = position + uColumn1 * local.y;
+        position = position + uColumn2 * local.z;
+        position = position + uColumn3 * local.w;
+        texcoord = float3(aTexcoord.xy + uResident.zw, 1.0);
+
+        // Reflection of the eye ray about the normal (unnormalised when degenerate: zero).
+        const float3 relative = aPosition.xyz - uEye.xyz;
+        const float twice = 2.0 * dot(relative, aNormal);
+        float3 reflection = relative - aNormal * twice;
+        const float squared = dot(reflection, reflection);
+        reflection = reflection * (squared > 0.0 ? rsqrt(squared) : 0.0);
+        const float3 reflected = float3(dot(uDirection0.xyz, reflection), dot(uDirection1.xyz, reflection),
+            dot(uDirection2.xyz, reflection));
+        // pow(0, e) through log2 is 0 for e > 0; the tiny floor keeps log2 finite.
+        const float3 base = max(max(reflected, uShine2.xxx), 1e-30);
+        const float3 specular = uShine.y * pow(base, uShine.xxx) * uShine2.y;
+        const float alphaSpecular = uShine.w * pow(base.x, uShine.z) * uShine2.z;
+
+        // value = ambient + diffuse products + specular products, in the CPU's order.
+        float4 value = uAmbient;
+        value = value + uDiffuse0 * max(dot(uDirection0.xyz, aNormal), 0.0);
+        value = value + uDiffuse1 * max(dot(uDirection1.xyz, aNormal), 0.0);
+        value = value + uDiffuse2 * max(dot(uDirection2.xyz, aNormal), 0.0);
+        value = value + uSpecular0 * specular.x;
+        value = value + uSpecular1 * specular.y;
+        value = value + uSpecular2 * specular.z;
+        value.rgb = value.rgb * (1.0 + (aColor.rgb * 128.0 - 255.0) * uLight.z);
+        const float4 lit = floor(clamp(value, 0.0, 255.0)) / 128.0;
+        const float alpha = floor(clamp(uShine2.w + uLight.w * alphaSpecular, 0.0, 255.0)) / 128.0;
+
+        colour = float4(aColor.rgb, 1.0);
+        colour = lerp(colour, lit, uLight.x);
+        colour.a = lerp(colour.a, alpha, uLight.y) * uResident.y;
+
+        if (uReflect.x > 0.5) {
+            const float3 mapped = float3(dot(uEnvironment0.xyz, reflection), dot(uEnvironment1.xyz, reflection),
+                dot(uEnvironment2.xyz, reflection));
+            const float lifted = mapped.z + 1.0;
+            const float sphere = mapped.x * mapped.x + mapped.y * mapped.y + lifted * lifted;
+            const float inverse = sphere > 0.0 ? rsqrt(sphere) : 0.0;
+            texcoord = float3(0.5 + mapped.x * inverse * 0.5, 0.5 + mapped.y * inverse * 0.5, 1.0);
+            // (uint32_t)(int32_t)value & 255: truncate toward zero, then wrap into 0..255.
+            float wrapped = uEnvironmentAlpha.x + uEnvironmentAlpha.y * mapped.z;
+            wrapped = sign(wrapped) * floor(abs(wrapped));
+            wrapped = wrapped - 256.0 * floor(wrapped * (1.0 / 256.0));
+            colour.rgb = lerp(float3(1.0, 1.0, 1.0), colour.rgb, uReflect.y);
+            colour.a = wrapped / 128.0 * uReflect.z;
+        }
+    }
+    // vExtra.z is a constant 0 that the fragment programs add to each input before using it
+    // (cgcomp drops perspective correction for inputs read by MUL/DIV; see hp2_f.fcg). The
+    // constant 1s in w are only for the fragment program's bring-up views.
+    vPosition = position;
+    vTexcoord = texcoord;
+    vColor = float4(colour.rgb, 1.0);
+    vMode = float4(uMode.xyz, 1.0);
+    vExtra = float4(colour.a, uMode.w, 0.0, 1.0); // alpha, Select Car premultiply
+}

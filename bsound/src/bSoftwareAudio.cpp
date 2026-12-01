@@ -1,0 +1,738 @@
+// Console audio device: the Windows XAudio2 device's request handling (bDriverLowPS2.cpp)
+// on a software mixer. The owner thread applies the retained request queue to 48 voices;
+// the host's output thread calls MixSoftwareDevice for 48 kHz interleaved stereo float.
+//
+// Behaviour kept from the Windows device: the same voice reservation and identity checks,
+// resident bank PCM with authored loops, file/chain/movie streams with three queued
+// buffers, the authored attack/release envelope in output time, stream key-off holding
+// the last input, pitch as a frequency ratio, NativeVoiceMix gain/pan coefficients, and
+// the same observation/readiness callbacks. Not reproduced: the reverb submix (effect
+// commands are validated and their state kept, but there is no wet signal) and the
+// Windows-only controller speaker route.
+#ifndef _WIN32
+#include "bsound/include/bSound.h"
+#include "bsound/include/NativeEnvelope.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+namespace {
+uint32_t LittleWord(const uint8_t* bytes,size_t at) noexcept
+{
+    return uint32_t{bytes[at]} | uint32_t{bytes[at+1]}<<8 | uint32_t{bytes[at+2]}<<16 | uint32_t{bytes[at+3]}<<24;
+}
+constexpr double kMaximumRatio=1024.0;
+// Held by the output thread while it mixes and by Open/Close while the device changes,
+// so a mix never runs against a device being destroyed.
+std::mutex g_lifetime;
+}
+
+struct bSound::SoftwareDevice {
+    // One queued PCM buffer. Resident cues share the bank cache's decoded PCM.
+    struct Buffer {
+        std::shared_ptr<const hp2::audio::PcmWave> pcm;
+        bool loop{};
+    };
+    struct Voice {
+        bool active{};
+        WorldAudioVoiceRef sample{};
+        uint64_t sequence{};
+        const WorldAudioBank* bank{};
+        uint32_t rate{};
+        hp2::audio::NativeVoiceMix mix{};
+        // Mixer state, shared with the output thread under the device lock.
+        std::deque<Buffer> queued;
+        double position{}; // source frame inside queued.front()
+        double step{1.0};  // source frames per output frame
+        hp2::audio::NativeEnvelope envelope{};
+        std::array<float,2> lastInput{};
+        bool holdInput{};
+        // Owner-thread stream sources.
+        std::unique_ptr<hp2::audio::NativeJukeboxStream> fileStream;
+        bool fileEnd{};
+        const WorldAudioStreamSource* movieSource{};
+        hp2::audio::Ps2AdpcmHistory movieHistory{};
+        int effectCore{-1};
+        bool started{},paused{},muted{},opened{},releaseTail{},releaseAfterTail{};
+    };
+    struct EffectBus {
+        uint16_t volume{};
+        int8_t pan{};
+        bool enabled{true};
+    };
+    struct Failure { WorldAudioResult result;int32_t system;std::string reason; };
+
+    bSound& library;
+    WorldAudioRequestQueue& queue;
+    uint64_t generation;
+    std::thread::id thread{std::this_thread::get_id()};
+    bool initialized{};
+    uint8_t mode{2};
+    float masterGain{1.0f};
+    uint64_t outputFrames{}; // output clock, advanced by Mix
+    std::array<EffectBus,2> effects{};
+    std::array<Voice,48> voices{};
+    std::map<const WorldAudioBank*,hp2::audio::NativeSoundBankCache> banks;
+    hp2::audio::NativeAudioCommandPump commands;
+    std::mutex lock; // guards every Voice mixer field and outputFrames
+
+    explicit SoftwareDevice(bSound& owner):library(owner),queue(*owner.Driver()),generation(queue.generation) {}
+
+    static void required(WorldAudioResult result,const char* reason)
+    {
+        if (result!=WORLD_AUDIO_OK)throw Failure{result,-1,reason};
+    }
+    static Failure invalid(const char* reason) { return Failure{WORLD_AUDIO_INVALID_BINDING,-1,reason}; }
+
+    // ------------------------------------------------------------ output thread
+    void Mix(float* output,size_t frames) noexcept
+    {
+        std::memset(output,0,frames*2*sizeof(float));
+        std::lock_guard<std::mutex> guard(lock);
+        uint32_t mixed=0;
+        for (auto& voice:voices) {
+            if (!voice.active || (!voice.started && !voice.releaseTail) || voice.paused)continue;
+            MixVoice(voice,output,frames);++mixed;
+        }
+        for (size_t at=0;at<frames*2;++at) {
+            output[at]=std::clamp(output[at]*masterGain,-1.0f,1.0f);
+            const float magnitude=std::fabs(output[at]);
+            if (!(magnitude<=peak))peak=magnitude; // a NaN sticks, so it shows in the statistics
+        }
+        maximumVoices=std::max(maximumVoices,mixed);
+        outputFrames+=frames;
+    }
+    float peak{};             // largest output sample since the last statistics read
+    uint32_t maximumVoices{}; // most voices mixed in one block since the last read
+    // Reads the next source frame (both channels) and advances; false at the queue's end.
+    bool Fetch(Voice& voice,std::array<float,2>& frame) noexcept
+    {
+        while (!voice.queued.empty()) {
+            auto& buffer=voice.queued.front();
+            const auto& pcm=*buffer.pcm;
+            const size_t channels=pcm.channels;
+            const size_t count=pcm.samples.size()/channels;
+            size_t loopEnd=count,loopStart=0;
+            if (buffer.loop && pcm.loopEndFrame>pcm.loopStartFrame && pcm.loopEndFrame<=count) {
+                loopStart=pcm.loopStartFrame;loopEnd=pcm.loopEndFrame;
+            }
+            if (buffer.loop && voice.position>=static_cast<double>(loopEnd)) {
+                const double span=static_cast<double>(loopEnd-loopStart);
+                voice.position=loopStart+std::fmod(voice.position-static_cast<double>(loopStart),span);
+            }
+            if (voice.position<static_cast<double>(count)) {
+                const size_t index=static_cast<size_t>(voice.position);
+                const float fraction=static_cast<float>(voice.position-static_cast<double>(index));
+                size_t next=index+1;
+                if (buffer.loop && next>=loopEnd)next=loopStart;
+                const bool haveNext=next<count;
+                for (size_t channel=0;channel<channels;++channel) {
+                    const float a=pcm.samples[index*channels+channel]*(1.0f/32768.0f);
+                    const float b=haveNext ? pcm.samples[next*channels+channel]*(1.0f/32768.0f):a;
+                    frame[channel]=a+(b-a)*fraction;
+                }
+                if (channels==1)frame[1]=frame[0];
+                voice.position+=voice.step;
+                return true;
+            }
+            voice.position-=static_cast<double>(count);
+            voice.queued.pop_front();
+        }
+        return false;
+    }
+    void MixVoice(Voice& voice,float* output,size_t frames) noexcept
+    {
+        const auto& mix=voice.mix;
+        const size_t channels=mix.channels==2 ? 2:1;
+        constexpr size_t kGainStep=16;
+        for (size_t start=0;start<frames;start+=kGainStep) {
+            const size_t end=std::min(frames,start+kGainStep);
+            voice.envelope.AdvanceTo(outputFrames+start);
+            const float from=voice.envelope.Gain();
+            voice.envelope.AdvanceTo(outputFrames+end);
+            const float to=voice.envelope.Gain();
+            if (voice.envelope.Silent() && from==0.0f) {
+                // Keep the source cursor moving so a silent voice still drains its buffers.
+                std::array<float,2> skip{};
+                for (size_t frame=start;frame<end && !voice.holdInput;++frame)
+                    if (!Fetch(voice,skip))break;
+                continue;
+            }
+            for (size_t frame=start;frame<end;++frame) {
+                std::array<float,2> input{};
+                if (!voice.holdInput) {
+                    if (!Fetch(voice,input)) { voice.lastInput={};break; }
+                    voice.lastInput=input;
+                } else input=voice.lastInput;
+                const float gain=from+(to-from)*static_cast<float>(frame-start+1)/static_cast<float>(end-start);
+                float left=0.0f,right=0.0f;
+                for (size_t source=0;source<channels;++source) {
+                    left+=input[source]*mix.output[source][0];
+                    right+=input[source]*mix.output[source][1];
+                }
+                output[frame*2]+=left*gain;
+                output[frame*2+1]+=right*gain;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ owner thread
+    void destroy(Voice& voice)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        voice=Voice{};
+    }
+    Voice* find(const WorldAudioRequest& operation)
+    {
+        for (auto& voice:voices)
+            if (voice.active && voice.sample.instance==operation.instance &&
+                voice.sample.generation==operation.instanceGeneration)return &voice;
+        return nullptr;
+    }
+    Voice& requireVoice(const WorldAudioRequest& operation)
+    {
+        if (auto* voice=find(operation))return *voice;
+        throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"Command has no matching physical voice"};
+    }
+    bool usesEffect(const WorldAudioRequest& operation) const
+    {
+        if (operation.instance && operation.instance->sampleType==1)return false;
+        if (!operation.cue || !operation.cue->metadata)return false;
+        if (operation.cue->metadataSize!=52)
+            throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Effect route has no actual52-byte MSH record"};
+        return operation.cue->metadata[0x26] || operation.cue->metadata[0x27];
+    }
+    void create(Voice& voice,const WorldAudioRequest& operation,uint32_t rate,uint16_t channels,bool assign=true)
+    {
+        if (!initialized || rate<1000 || rate>200000 || (channels!=1 && channels!=2))
+            throw invalid("Invalid physical PCM voice format");
+        destroy(voice);
+        const auto envelope=hp2::audio::CaptureVoiceEnvelope(operation);
+        const int core=usesEffect(operation) ? static_cast<int>((&voice-voices.data())/24):-1;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            voice.active=true;
+            voice.sample={operation.instance,operation.instanceGeneration};
+            voice.envelope=hp2::audio::NativeEnvelope(envelope);
+            voice.effectCore=core;
+            voice.sequence=operation.sequence;voice.bank=operation.bank;
+            voice.rate=rate;voice.step=static_cast<double>(rate)/SoftwareOutputRate;
+            voice.mix.Initialize(channels,operation.instance && !operation.instance->sampleType,0x3FFF,0,mode);
+        }
+        if (assign)required(library.Voices().Assign(operation,static_cast<uint16_t>(&voice-voices.data())),
+            "Physical voice assignment rejected the retained operation");
+    }
+    Voice& allocate(const WorldAudioRequest& operation,uint32_t rate,uint16_t channels)
+    {
+        const size_t id=operation.reservedVoiceId;
+        if (id>=voices.size() || operation.reservedVoiceChannels!=channels ||
+            channels>voices.size()-id || (channels!=1 && channels!=2))
+            throw invalid("PLAY/PRIME has no captured source channel reservation");
+        auto& selected=voices[id];
+        for (size_t other=0;other<voices.size();++other) {
+            auto& held=voices[other];if (!held.active)continue;
+            const bool same=other==id && held.sample.instance==operation.instance &&
+                held.sample.generation==operation.instanceGeneration;
+            if (same)continue;
+            if (other<id+channels && id<other+held.mix.channels) {
+                if (held.releaseTail && held.releaseAfterTail) { destroy(held);continue; }
+                throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"Captured source channel is still owned by another physical voice before its ordered STOP"};
+            }
+        }
+        create(selected,operation,rate,channels);
+        return selected;
+    }
+    void setMix(Voice& voice,const std::function<void(hp2::audio::NativeVoiceMix&)>& change)
+    {
+        // The mixer reads the coefficients; publish them under the lock.
+        auto mix=voice.mix;change(mix);
+        std::lock_guard<std::mutex> guard(lock);
+        voice.mix=mix;
+    }
+    void pitch(Voice& voice,uint32_t frequency)
+    {
+        const double ratio=static_cast<double>(frequency)/static_cast<double>(voice.rate);
+        if (!(ratio>=1.0/kMaximumRatio) || ratio>kMaximumRatio)
+            throw invalid("Authored sound pitch exceeds device range");
+        std::lock_guard<std::mutex> guard(lock);
+        voice.step=static_cast<double>(frequency)/SoftwareOutputRate;
+    }
+    void submit(Voice& voice,std::shared_ptr<const hp2::audio::PcmWave> pcm,bool loop)
+    {
+        if (!pcm || pcm->sampleRate!=voice.rate || pcm->channels!=voice.mix.channels || pcm->samples.empty())
+            throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"PCM buffer does not match its retained physical voice"};
+        std::lock_guard<std::mutex> guard(lock);
+        voice.queued.push_back({std::move(pcm),loop});
+    }
+    size_t queuedCount(Voice& voice)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        return voice.queued.size();
+    }
+    static size_t cueOffset(const WorldAudioBank& bank,const WorldAudioCue& cue)
+    {
+        const uintptr_t begin=reinterpret_cast<uintptr_t>(bank.metadata);
+        const uintptr_t address=reinterpret_cast<uintptr_t>(cue.metadata);
+        if (!bank.metadata || !cue.metadata || cue.metadataSize!=52 || address<begin ||
+            address-begin>bank.metadataSize || bank.metadataSize-(address-begin)<52)
+            throw invalid("Cue does not borrow its retained bank metadata");
+        return static_cast<size_t>(address-begin);
+    }
+    void load(const WorldAudioRequest& operation)
+    {
+        const auto* bank=operation.bank;
+        if (!bank || banks.count(bank))throw invalid("Invalid physical bank load");
+        banks.emplace(bank,hp2::audio::NativeSoundBankCache(*bank));
+        required(library.CompleteRegion(operation,true),"Real bank completion was rejected");
+    }
+    bool liveFile(const Voice& voice) const noexcept { return voice.fileStream && !voice.fileEnd; }
+    void refillFile(Voice& voice)
+    {
+        // Decode happens here, outside the lock; the mixer only sees finished buffers.
+        while (voice.fileStream && !voice.fileEnd && queuedCount(voice)<3) {
+            auto chunk=voice.fileStream->Read();
+            voice.fileEnd=chunk.last;
+            submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
+        }
+    }
+    bool liveMovie(const Voice& voice) const noexcept
+    {
+        const auto* sample=voice.sample.instance;
+        return sample && sample->occupied && !sample->retiring &&
+            sample->generation==voice.sample.generation && voice.movieSource &&
+            sample->streamSource==voice.movieSource && voice.movieSource->movie;
+    }
+    void refillMovie(Voice& voice)
+    {
+        if (!liveMovie(voice))return;
+        while (queuedCount(voice)<3) {
+            hp2::audio::PcmWave pcm;
+            if (!hp2::audio::ReadMoviePcmChunk(*voice.movieSource,voice.movieHistory,pcm))break;
+            submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(pcm)),false);
+        }
+    }
+    bool openMovie(const WorldAudioRequest& operation)
+    {
+        const auto* source=operation.streamSource;
+        if (!source || !source->movie || !operation.instance || operation.instance->sampleType!=3 ||
+            operation.instance->streamSource!=source || operation.streamOffset || operation.streamSize!=0x7fffffffu)
+            throw invalid("Movie OPEN lost its exact callback source");
+        auto* voice=find(operation);
+        if (!voice || voice->movieSource!=source) {
+            voice=&allocate(operation,source->sampleRate,2);
+            voice->movieSource=source;
+        }
+        refillMovie(*voice);
+        if (!queuedCount(*voice))return false;
+        voice->opened=true;voice->sequence=operation.sequence;
+        return true;
+    }
+    void observe(const WorldAudioRequest& operation)
+    {
+        bVoiceStatusSnapshot snapshot{};
+        for (uint16_t id=0;id<voices.size();++id) {
+            auto& voice=voices[id];if (!voice.active)continue;
+            if (voice.releaseTail) {
+                bool done;
+                {
+                    std::lock_guard<std::mutex> guard(lock);
+                    done=voice.queued.empty() || voice.envelope.Silent();
+                }
+                if (done) {
+                    if (voice.releaseAfterTail) { destroy(voice);continue; }
+                    std::lock_guard<std::mutex> guard(lock);
+                    voice.queued.clear();voice.position=0;voice.releaseTail=false;voice.holdInput=false;
+                }
+                snapshot[id]={voice.sample,voice.sequence,false,false,voice.mix.channels};
+                continue;
+            }
+            refillMovie(voice);refillFile(voice);
+            const bool buffered=queuedCount(voice)!=0;
+            const bool running=voice.started && (buffered || liveMovie(voice) || liveFile(voice));
+            snapshot[id]={voice.sample,voice.sequence,running,voice.opened && buffered,voice.mix.channels};
+        }
+        required(library.Voices().CompleteUpdate(operation,snapshot),"Matched physical voice observation was rejected");
+        for (uint16_t id=0;id<voices.size();++id) {
+            auto& voice=voices[id];if (!voice.active)continue;
+            const bool buffered=snapshot[id].prebuffered;
+            auto* sample=voice.sample.instance;
+            if (buffered && voice.opened && sample && sample->occupied && !sample->retiring &&
+                sample->generation==voice.sample.generation && !sample->prebuffered &&
+                sample->playSequence==voice.sequence) {
+                const auto ready=sample->sampleType==1 ?
+                    worldAudioSpeechEvent(&queue,voice.sample,voice.sequence,4):
+                    worldAudioStreamEvent(&queue,voice.sample,voice.sequence,4);
+                required(ready,"Real stream readiness callback failed");
+            }
+        }
+    }
+    EffectBus& effectBus(const WorldAudioRequest& operation)
+    {
+        if (operation.effectCore<0 || operation.effectCore>=static_cast<int32_t>(effects.size()))
+            throw invalid("Effect command has no physical core submix");
+        return effects[static_cast<size_t>(operation.effectCore)];
+    }
+    void effectAttribute(const WorldAudioRequest& operation)
+    {
+        auto& effect=effectBus(operation);
+        switch (operation.effectParameter) {
+        case 1:
+            if (operation.effectPreset!=6)
+                throw Failure{WORLD_AUDIO_BACKEND_FAILURE,-1,"Only the game's actual reverb mode6 has a native mapping"};
+            effect.enabled=false;return;
+        case 2:effect.volume=static_cast<uint16_t>(operation.effectPreset);return;
+        case 3: {
+            const auto bits=static_cast<uint8_t>(static_cast<uint8_t>(operation.effectPreset)-127u);
+            std::memcpy(&effect.pan,&bits,sizeof(bits));return;
+        }
+        case 4:
+        case 5:
+            if (operation.effectPreset!=0)
+                throw Failure{WORLD_AUDIO_BACKEND_FAILURE,-1,"Nonzero legacy reverb timing has no verified native mapping"};
+            return;
+        default:throw invalid("Unknown retained effect attribute");
+        }
+    }
+    void keyOn(Voice& voice)
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        voice.envelope.KeyOn(outputFrames);voice.holdInput=false;voice.lastInput={};
+        voice.started=true;voice.paused=false;voice.releaseTail=false;voice.releaseAfterTail=false;
+    }
+    void apply(const WorldAudioRequest& operation)
+    {
+        if (operation.kind==WORLD_AUDIO_INITIALIZE_DEVICE) {
+            if (initialized)throw invalid("Device was initialized twice");
+            initialized=true;
+            return;
+        }
+        if (!initialized)throw invalid("No software audio endpoint");
+        switch (operation.kind) {
+        case WORLD_AUDIO_LOAD_REGION:load(operation);return;
+        case WORLD_AUDIO_UNLOAD_BANK:
+            for (auto& voice:voices)if (voice.active && voice.bank==operation.bank) {
+                const auto sample=voice.sample;
+                destroy(voice);
+                library.Voices().ReleaseSample(sample);
+            }
+            if (banks.erase(operation.bank)!=1)
+                throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"Unknown physical bank release"};
+            return;
+        case WORLD_AUDIO_SET_REGION_PATH:
+            if (!std::memchr(operation.resourcePath,0,sizeof(operation.resourcePath)))
+                throw invalid("Unterminated retained resource path");
+            return;
+        case WORLD_AUDIO_SET_CHANNEL_VOLUME:
+            if (operation.channel<0 || operation.channel>=16 || !std::isfinite(operation.parameterValue))
+                throw invalid("Invalid mixer publication barrier");
+            return;
+        case WORLD_AUDIO_DRIVER_UPDATE:observe(operation);return;
+        case WORLD_AUDIO_PRIME: {
+            auto* sample=operation.instance;
+            if (!sample)throw invalid("Prime has no retained source");
+            uint32_t rate=0;uint16_t channels=1;
+            if (sample->sampleType) {
+                if (!sample->streamSource)throw invalid("Stream prime has no retained format owner");
+                rate=sample->streamSource->sampleRate;
+                channels=sample->sampleType==3 ? 2:1;
+            } else {
+                if (!operation.cue || !operation.cue->metadata || operation.cue->metadataSize!=52)
+                    throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Prime has no actual MSH record"};
+                rate=LittleWord(operation.cue->metadata,0x20)>>16;
+                channels=static_cast<uint16_t>(hp2::audio::GetChannelNum(operation.cue->metadata[0x21])+1);
+            }
+            (void)allocate(operation,rate,channels);return;
+        }
+        case WORLD_AUDIO_PLAY: {
+            required(worldAudioValidateVoice(&queue,{operation.instance,operation.instanceGeneration}),
+                "Retained PLAY has no live sample owner");
+            Voice* voice=find(operation);
+            if (!operation.instance->sampleType) {
+                const auto bank=banks.find(operation.bank);
+                if (bank==banks.end() || !operation.cue)
+                    throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Sample bank is not physically loaded"};
+                auto pcm=bank->second.Acquire(cueOffset(*operation.bank,*operation.cue));
+                voice=&allocate(operation,pcm->sampleRate,pcm->channels);
+                submit(*voice,std::move(pcm),hp2::audio::GetLoop(operation.cue->metadata[0x21])!=0);
+            } else if (!voice || !voice->opened) {
+                throw invalid("Stream PLAY has no actual prebuffered device source");
+            }
+            setMix(*voice,[&](hp2::audio::NativeVoiceMix& mix) {
+                mix.Initialize(mix.channels,!operation.instance->sampleType,operation.sampleVolume,operation.samplePan,mode);
+            });
+            pitch(*voice,operation.samplePitch);
+            keyOn(*voice);
+            voice->sequence=operation.sequence;
+            required(library.Voices().Assign(operation,static_cast<uint16_t>(voice-voices.data())),
+                "PLAY physical operation identity was rejected");
+            return;
+        }
+        case WORLD_AUDIO_OPEN_STREAM:
+        case WORLD_AUDIO_APPEND_CHAIN:
+        case WORLD_AUDIO_OPEN_CHAIN: {
+            const auto* source=operation.streamSource;
+            if (!source || source->movie)
+                throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Movie OPEN must use its retained callback pump"};
+            if (operation.kind==WORLD_AUDIO_OPEN_STREAM && operation.instance &&
+                operation.instance->completionKind==WORLD_AUDIO_COMPLETION_JUKEBOX) {
+                // Music: a bounded file cursor, decoded chunk by chunk on this thread.
+                auto prepared=hp2::audio::PrepareJukeboxStream(hp2::audio::CaptureStreamDecodeRange(operation));
+                auto& chunk=prepared.first;
+                auto& voice=allocate(operation,chunk.pcm.sampleRate,chunk.pcm.channels);
+                voice.fileStream=std::move(prepared.stream);voice.fileEnd=chunk.last;
+                submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
+                voice.opened=true;voice.sequence=operation.sequence;
+                return;
+            }
+            auto pcm=hp2::audio::DecodeSoundStreamRange(operation);
+            Voice* voice=find(operation);
+            const size_t queuedBuffers=voice ? queuedCount(*voice):0;
+            const bool append=operation.kind!=WORLD_AUDIO_OPEN_STREAM && voice &&
+                !voice->releaseTail && queuedBuffers;
+            if (!append && operation.kind==WORLD_AUDIO_APPEND_CHAIN) {
+                if (!voice)throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"Chain append lost its primed physical voice"};
+                const auto sequence=voice->sequence;
+                create(*voice,operation,pcm.sampleRate,pcm.channels,false);
+                voice->sequence=sequence;
+            } else if (!append)voice=&allocate(operation,pcm.sampleRate,pcm.channels);
+            if (queuedCount(*voice)>=64)
+                throw Failure{WORLD_AUDIO_CAPACITY,-1,"Chain exceeds actual device buffer capacity"};
+            submit(*voice,std::make_shared<const hp2::audio::PcmWave>(std::move(pcm)),false);
+            if (operation.kind!=WORLD_AUDIO_APPEND_CHAIN) {
+                voice->opened=true;voice->sequence=operation.sequence;
+                required(library.Voices().Assign(operation,static_cast<uint16_t>(voice-voices.data())),
+                    "OPEN physical operation identity was rejected");
+            }
+            return;
+        }
+        case WORLD_AUDIO_STOP: {
+            auto* voice=find(operation);
+            if (!voice) {
+                for (const auto& binding:library.Voices().Voices())
+                    if (binding.GetSample().instance==operation.instance &&
+                        binding.GetSample().generation==operation.instanceGeneration)
+                        throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"STOP lost a still-bound physical voice"};
+                required(library.Voices().CompleteStop(operation),"Matched stopped voice identity was rejected");
+                return;
+            }
+            bool tail;
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                tail=voice->started && !voice->paused && !voice->queued.empty();
+                if (tail) {
+                    // Resident voices key off into their authored release; a stream stop
+                    // holds its last input through the short rate-0 release.
+                    const bool stream=operation.instance->sampleType!=0;
+                    voice->envelope.KeyOff(stream);voice->holdInput=stream;
+                    voice->releaseTail=true;voice->releaseAfterTail=operation.releaseDeviceVoice!=0;
+                } else {
+                    voice->queued.clear();voice->position=0;
+                }
+                voice->started=false;voice->paused=false;
+            }
+            voice->opened=false;voice->movieSource=nullptr;voice->movieHistory={};
+            voice->fileStream.reset();voice->fileEnd=false;
+            if (operation.releaseDeviceVoice) {
+                if (tail) { std::lock_guard<std::mutex> guard(lock);voice->sample={}; }
+                else destroy(*voice);
+            }
+            required(library.Voices().CompleteStop(operation),"Matched stopped voice identity was rejected");
+            return;
+        }
+        case WORLD_AUDIO_SET_SAMPLE_VOLUME: {
+            auto& voice=requireVoice(operation);
+            setMix(voice,[&](hp2::audio::NativeVoiceMix& mix) { mix.SetVolume(operation.sampleVolume,mode); });
+            return;
+        }
+        case WORLD_AUDIO_SET_PITCH_OFFSET:pitch(requireVoice(operation),operation.samplePitch);return;
+        case WORLD_AUDIO_SET_CONTROL_CODE: {
+            auto& voice=requireVoice(operation);
+            setMix(voice,[&](hp2::audio::NativeVoiceMix& mix) { mix.SetAzimuth(operation.controlCode,mode); });
+            return;
+        }
+        case WORLD_AUDIO_SET_PAUSED: {
+            auto& voice=requireVoice(operation);
+            std::lock_guard<std::mutex> guard(lock);
+            voice.paused=operation.parameterValue!=0.0f;
+            return;
+        }
+        case WORLD_AUDIO_SET_MUTED: {
+            auto& voice=requireVoice(operation);
+            setMix(voice,[&](hp2::audio::NativeVoiceMix& mix) {
+                mix.Mute(operation.muted!=0,operation.instance->savedMuteVolume,mode);
+            });
+            voice.muted=operation.muted!=0;return;
+        }
+        case WORLD_AUDIO_FADE_VOLUME:
+            if (!std::isfinite(operation.parameterValue) || operation.durationMilliseconds<=32)
+                throw invalid("Invalid CPU fade publication");
+            return;
+        case WORLD_AUDIO_SET_CORE_EFFECT_VOLUME:effectBus(operation).volume=operation.effectCoreVolume;return;
+        case WORLD_AUDIO_SET_CORE_EFFECT_PAN:effectBus(operation).pan=operation.effectCorePan;return;
+        case WORLD_AUDIO_SET_CORE_EFFECT_ATTRIBUTE:effectAttribute(operation);return;
+        case WORLD_AUDIO_SET_CORE_EFFECT_ENABLED:
+            if (operation.effectPreset!=0 && operation.effectPreset!=1)
+                throw invalid("Invalid retained effect enable value");
+            effectBus(operation).enabled=operation.effectPreset!=0;return;
+        case WORLD_AUDIO_SET_AUDIO_MODE:
+            if (operation.audioMode<0 || operation.audioMode>2)throw invalid("Invalid retained audio output mode");
+            mode=static_cast<uint8_t>(operation.audioMode+1);
+            for (auto& voice:voices)if (voice.active)
+                setMix(voice,[&](hp2::audio::NativeVoiceMix& mix) { mix.SetMode(mode); });
+            return;
+        default:
+            throw Failure{WORLD_AUDIO_BACKEND_FAILURE,-1,"This retained SDK DSP/device operation has no software mapping"};
+        }
+    }
+    WorldAudioResult pump(size_t maximum)
+    {
+        if (std::this_thread::get_id()!=thread || queue.generation!=generation)return WORLD_AUDIO_STALE_REFERENCE;
+        if (library.softwareFailure_.result!=WORLD_AUDIO_OK)return library.softwareFailure_.result;
+        const auto fail=[&](WorldAudioResult result,const std::string& reason) {
+            const auto& operation=commands.Current();
+            library.softwareFailure_={result,operation ? operation->kind:WORLD_AUDIO_INITIALIZE_DEVICE,
+                operation ? operation->sequence:0,-1,reason};
+            return result;
+        };
+        try {
+            for (auto& voice:voices)if (voice.active && !voice.releaseTail)refillFile(voice);
+            const auto result=commands.Pump(queue,maximum,[&](const WorldAudioRequest& operation) {
+                using Applied=hp2::audio::NativeAudioApply;
+                if (operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP)
+                    return Applied::Cancelled;
+                if (operation.kind==WORLD_AUDIO_OPEN_STREAM && operation.streamSource && operation.streamSource->movie) {
+                    if (!openMovie(operation))return Applied::Blocked;
+                } else apply(operation);
+                return Applied::Applied;
+            });
+            required(result,"Completed physical request acknowledgement failed");
+        } catch (const Failure& failure) {
+            return fail(failure.result,failure.reason);
+        } catch (const std::bad_alloc&) {
+            return fail(WORLD_AUDIO_CAPACITY,"Native audio allocation failed");
+        } catch (const std::exception& error) {
+            const auto& operation=commands.Current();
+            std::string context;
+            if (operation && operation->kind==WORLD_AUDIO_LOAD_REGION)
+                context=std::string("Bank '")+operation->regionName+"': ";
+            else if (operation && operation->streamSource)
+                context=std::string("Stream '")+operation->streamSource->path+"': ";
+            else if (operation && operation->cue && operation->cue->name)
+                context=std::string("Cue '")+operation->cue->name+"': ";
+            return fail(WORLD_AUDIO_RESOURCE_FAILURE,context+error.what());
+        }
+        return WORLD_AUDIO_OK;
+    }
+};
+
+void bSound::SoftwareDeleter::operator()(SoftwareDevice* device) const noexcept { delete device; }
+
+WorldAudioResult bSound::OpenSoftwareDevice()
+{
+    if (!queue_ || !status_ || softwareDevice_ || !queue_->count ||
+        queue_->retainedCount!=queue_->count ||
+        queue_->requests[queue_->readIndex].kind!=WORLD_AUDIO_INITIALIZE_DEVICE)
+        return WORLD_AUDIO_INVALID_BINDING;
+    softwareFailure_={};
+    try {
+        auto device=std::unique_ptr<SoftwareDevice,SoftwareDeleter>(new SoftwareDevice(*this));
+        std::lock_guard<std::mutex> guard(g_lifetime);
+        softwareDevice_=std::move(device);
+    } catch (const std::bad_alloc&) { return WORLD_AUDIO_CAPACITY; }
+    const auto result=softwareDevice_->pump(1);
+    if (result!=WORLD_AUDIO_OK) {
+        const auto failure=softwareFailure_;
+        const auto closed=CloseSoftwareDevice();
+        softwareFailure_=failure;
+        if (softwareDevice_)return closed;
+    }
+    return result;
+}
+
+WorldAudioResult bSound::PumpSoftwareDevice(size_t maximumOperations)
+{
+    if (!softwareDevice_)return WORLD_AUDIO_INVALID_BINDING;
+    return softwareDevice_->pump(maximumOperations);
+}
+
+void bSound::MixSoftwareDevice(float* interleavedStereo,size_t frames) noexcept
+{
+    std::lock_guard<std::mutex> guard(g_lifetime);
+    if (softwareDevice_)softwareDevice_->Mix(interleavedStereo,frames);
+    else std::memset(interleavedStereo,0,frames*2*sizeof(float));
+}
+
+bool bSound::TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames) noexcept
+{
+    std::lock_guard<std::mutex> lifetime(g_lifetime);
+    if (!softwareDevice_)return false;
+    auto& device=*softwareDevice_;
+    std::lock_guard<std::mutex> guard(device.lock);
+    voices=device.maximumVoices;peak=device.peak;frames=device.outputFrames;
+    device.maximumVoices=0;device.peak=0.0f;
+    return true;
+}
+
+std::string bSound::DescribeSoftwareVoices() const
+{
+    std::lock_guard<std::mutex> lifetime(g_lifetime);
+    if (!softwareDevice_)return "closed";
+    auto& device=*softwareDevice_;
+    std::lock_guard<std::mutex> guard(device.lock);
+    std::string text="master="+std::to_string(device.masterGain);
+    for (size_t index=0;index<device.voices.size();++index) {
+        const auto& voice=device.voices[index];
+        if (!voice.active)continue;
+        int maximum=0;
+        if (!voice.queued.empty())
+            for (const auto sample:voice.queued.front().pcm->samples)maximum=std::max(maximum,std::abs(static_cast<int>(sample)));
+        char entry[200];
+        std::snprintf(entry,sizeof(entry)," v%zu{st=%d pa=%d mu=%d env=%u/%d mix=%.3f,%.3f,%.3f,%.3f vol=%u q=%zu max=%d pos=%.0f step=%.3f}",
+            index,voice.started,voice.paused,voice.muted,static_cast<unsigned>(voice.envelope.Level()),
+            static_cast<int>(voice.envelope.State()),voice.mix.output[0][0],voice.mix.output[0][1],
+            voice.mix.output[1][0],voice.mix.output[1][1],static_cast<unsigned>(voice.mix.volume),voice.queued.size(),
+            maximum,voice.position,voice.step);
+        text+=entry;
+    }
+    return text;
+}
+
+void bSound::SetSoftwareMasterVolume(float gain) noexcept
+{
+    if (!softwareDevice_ || !std::isfinite(gain))return;
+    std::lock_guard<std::mutex> guard(softwareDevice_->lock);
+    softwareDevice_->masterGain=std::clamp(gain,0.0f,1.0f);
+}
+
+WorldAudioResult bSound::CloseSoftwareDevice()
+{
+    if (!softwareDevice_ || std::this_thread::get_id()!=softwareDevice_->thread)
+        return WORLD_AUDIO_INVALID_BINDING;
+    auto& device=*softwareDevice_;
+    if (queue_->generation!=device.generation)return WORLD_AUDIO_STALE_REFERENCE;
+    for (auto& voice:device.voices) {
+        const auto sample=voice.sample;
+        device.destroy(voice);
+        if (sample.instance && sample.instance->occupied && sample.instance->generation==sample.generation) {
+            sample.instance->hasHandle=0;sample.instance->playing=0;
+            voices_.ReleaseSample(sample);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> guard(g_lifetime);
+        softwareDevice_.reset();
+    }
+    return CancelDeviceRequestsAfterClose();
+}
+#endif

@@ -551,6 +551,8 @@ WorldAudioResult bSound::Shutdown()
 {
 #ifdef _WIN32
     if (windowsDevice_) return WORLD_AUDIO_INVALID_BINDING;
+#else
+    if (softwareDevice_) return WORLD_AUDIO_INVALID_BINDING;
 #endif
     if (!queue_) return WORLD_AUDIO_OK;
     // A LOAD can have completed on the device immediately before startup
@@ -604,6 +606,11 @@ WorldAudioResult bSound::ShutdownAfterOwnersRetired() noexcept
             const auto closed=CloseWindowsDevice();
             if (closed!=WORLD_AUDIO_OK)return remember(closed);
         }
+#else
+        if (softwareDevice_) {
+            const auto closed=CloseSoftwareDevice();
+            if (closed!=WORLD_AUDIO_OK)return remember(closed);
+        }
 #endif
         // This rejects a live physical voice association. No payload is
         // released until the real consumer and all retained requests end.
@@ -640,6 +647,8 @@ WorldAudioResult bSound::CancelDeviceRequestsAfterClose()
 {
 #ifdef _WIN32
     if (windowsDevice_) return WORLD_AUDIO_INVALID_BINDING;
+#else
+    if (softwareDevice_) return WORLD_AUDIO_INVALID_BINDING;
 #endif
     if (!queue_) return WORLD_AUDIO_OK;
     for (const auto& voice:voices_.Voices())

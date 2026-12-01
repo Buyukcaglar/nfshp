@@ -125,6 +125,7 @@ struct MemcardScreens::Storage {
         if(!menus || !menus->screens || !menus->ui || showingError)return;
         popupMessage=std::string(retryOperation==Operation::Load ? "Cannot load the native profile. " :
             "Cannot write the native profile. ")+error+"\nRetry?";
+        platform::RecordSessionEvent("profile.error",popupMessage.c_str());
         FlailerPopupConfig popup;popup.sourceNode=menus->screens->active;popup.screenKey=0x037f3133;
         popup.buttonCount=2;popup.flags=3;popup.message=popupMessage.c_str();
         popup.buttonLanguageIds={{0x38277,0x38278,0}};popup.buttonResults={{1,0,0}};

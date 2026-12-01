@@ -1,5 +1,6 @@
 #include "inc/memorycard.hpp"
 #include "indep/inc/Flags.hpp"
+#include "bware/inc/bPlatformPath.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -9,6 +10,17 @@
 #include <cstring>
 #include <stdexcept>
 #include <system_error>
+#if defined(__PPU__)
+#include <ppu-lv2.h>
+namespace {
+// lv2 syscall 840, sys_fs_disk_free(path, total bytes, available bytes).
+s32 ps3DiskFree(const char* path,u64* total,u64* available)
+{
+    lv2syscall3(840,reinterpret_cast<u64>(path),reinterpret_cast<u64>(total),reinterpret_cast<u64>(available));
+    return_to_user_prog(s32);
+}
+}
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -18,6 +30,17 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+// Hardening flags of the desktop POSIX hosts. The console C libraries do not
+// define them, and their save directories cannot contain links.
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_DIRECTORY
+#define O_DIRECTORY 0
+#endif
 #endif
 
 namespace {
@@ -35,8 +58,30 @@ cMC::cMC(const char* directory)
     :root_(directory && *directory ? std::filesystem::u8path(directory) : DefaultDirectory())
 {
     std::error_code ec;
-    root_=std::filesystem::absolute(root_,ec).lexically_normal();
+    root_=hp2::platform::AbsolutePath(root_,ec).lexically_normal();
     if(ec)throw std::system_error(ec,"Resolve native save directory");
+}
+
+namespace {
+#if defined(__PPU__)
+// PS3 only: where MCWrite keeps the previous save while it publishes a new one.
+// A leading dot keeps it out of the save list, like the pending transfer files.
+std::filesystem::path PreviousSavePath(const std::filesystem::path& target)
+{
+    return target.parent_path()/("."+target.filename().u8string()+".previous");
+}
+#endif
+// A replacement interrupted after the old save was moved aside leaves no save but a
+// previous one: put it back before the save is looked up.
+void RecoverPreviousSave([[maybe_unused]] const std::filesystem::path& target) noexcept
+{
+#if defined(__PPU__)
+    std::error_code ec;
+    const auto previous=PreviousSavePath(target);
+    if(!std::filesystem::exists(target,ec) && std::filesystem::exists(previous,ec))
+        std::filesystem::rename(previous,target,ec);
+#endif
+}
 }
 
 std::filesystem::path cMC::FilePath(const char* name) const
@@ -84,15 +129,25 @@ cMC::Result cMC::MCGetInfo(std::uint64_t& freeBytes)
     freeBytes=0;error_.clear();std::error_code ec;
     std::filesystem::create_directories(root_,ec);
     if(ec)return Fail("Prepare native save directory",ec);
+#if defined(__PPU__)
+    // newlib has no statvfs, so std::filesystem::space is unimplemented on the PS3.
+    // lv2 reports free space per mounted device; ask for the save path, then its drive.
+    u64 total=0,available=0;
+    if(ps3DiskFree(root_.c_str(),&total,&available)!=0 && ps3DiskFree("/dev_hdd0",&total,&available)!=0)
+        return Fail("Read available save space",std::make_error_code(std::errc::io_error));
+    freeBytes=available;return Ok;
+#else
     const auto space=std::filesystem::space(root_,ec);
     if(ec)return Fail("Read available save space",ec);
     freeBytes=space.available;return Ok;
+#endif
 }
 
 cMC::Result cMC::FileExists(const char* name,bool& exists) const
 {
     exists=false;error_.clear();
     try {
+        RecoverPreviousSave(FilePath(name));
         const auto path=FilePath(name);std::error_code ec;
         const auto status=std::filesystem::symlink_status(path,ec);
         if(ec)return Fail("Inspect save file",ec);
@@ -107,6 +162,7 @@ cMC::Result cMC::MCReadFile(const char* name,std::vector<std::uint8_t>& destinat
     error_.clear();
     if(!maximumBytes || maximumBytes>MaximumSaveBytes){error_="Invalid maximum native save size";return InvalidSize;}
     try {
+        RecoverPreviousSave(FilePath(name));
         const auto path=FilePath(name);std::vector<std::uint8_t> image;std::size_t size=0;int failure=0;
 #ifdef _WIN32
         const HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,
@@ -216,6 +272,27 @@ cMC::Result cMC::MCWrite(const char* name,const void* source,std::size_t bytes,b
         if(!failure && fsync(file))failure=errno;
         if(close(file) && !failure)failure=errno;
         if(!failure) {
+#if defined(__PPU__)
+            // lv2 has no hard links and its rename never replaces an existing file
+            // (EEXIST: "Cannot write the native profile ... File exists"). Move the old
+            // save aside, publish the new one, then drop the old one; a failure puts the
+            // old save back, and RecoverPreviousSave restores it after an interruption.
+            const auto previous=PreviousSavePath(target);
+            bool hadTarget=false;
+            if(replaceExisting) {
+                std::error_code ignored;
+                hadTarget=std::filesystem::exists(target,ignored);
+                if(hadTarget) {
+                    std::filesystem::remove(previous,ignored);
+                    if(rename(target.c_str(),previous.c_str()))failure=errno;
+                }
+            }
+            if(!failure && rename(temporary.c_str(),target.c_str())) {
+                failure=errno;
+                if(hadTarget)rename(previous.c_str(),target.c_str());
+            }
+            if(!failure && hadTarget)unlink(previous.c_str());
+#else
             if(replaceExisting) {if(rename(temporary.c_str(),target.c_str()))failure=errno;}
             else {
                 // link is an atomic create-if-absent publication on the same
@@ -223,12 +300,16 @@ cMC::Result cMC::MCWrite(const char* name,const void* source,std::size_t bytes,b
                 if(link(temporary.c_str(),target.c_str()))failure=errno;
                 else if(unlink(temporary.c_str()))failure=errno;
             }
+#endif
         }
+#if !defined(__PPU__)
+        // lv2 cannot open a directory as a file (EISDIR) and persists the rename itself.
         if(!failure) {
             const int directory=open(root_.c_str(),O_RDONLY|O_DIRECTORY);
             if(directory<0)failure=errno;
             else {if(fsync(directory))failure=errno;if(close(directory) && !failure)failure=errno;}
         }
+#endif
 #endif
         if(failure){std::error_code ignored;std::filesystem::remove(temporary,ignored);return Fail("Commit atomic native save",failure);}
         error_.clear();return Ok;

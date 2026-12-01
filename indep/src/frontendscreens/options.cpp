@@ -7,6 +7,9 @@
 #include "CarLoader.hpp"
 #include "Timer.hpp"
 #include <tuple>
+#include <cstring>
+#include <unordered_map>
+#include <utility>
 #include "bware/inc/bWare.hpp"
 #include "bware/inc/bMath.hpp"
 
@@ -846,6 +849,7 @@ private:
         resources.SetObjectVisibility(state_->screen,0xedf2e4eeu,offset_>0);
         resources.SetObjectVisibility(state_->screen,0x20d73d01u,offset_+RowCount()<OptionCount());
         if(page_==PcPage::Gamepad || page_==PcPage::PlayerTwo)UpdateGamepadRows();
+        ShowRowBars(resources);
         for(std::size_t row=0;row<RowCount();++row) {
             const auto option=OptionAt(offset_+row);
             auto value=Value(option,*settings);
@@ -874,6 +878,36 @@ private:
             SetFittedText(ValueKey(row),value,valueScale_[row],steps?96.0f:168.0f);
         }
     }
+    // Every option row has bitmaps of its own: a highlight strip attached to the row's
+    // parent and a separator bar (0xaa5d7d3f, rows 37 canvas pixels apart from y=100).
+    // A page keeps the objects of every row it can show; when fewer rows are in use (the
+    // Profiles page before profiles exist) the unused rows' bitmaps would draw as bands
+    // over the movie, so only the bitmaps of rows in use stay visible.
+    void ShowRowBars(FlailerResources& resources)
+    {
+        auto* screen=resources.FindScreen(state_->screen);
+        if(!screen)return;
+        constexpr std::uint32_t firstLabel=0x52e039f3u;
+        std::array<std::uint32_t,7> rowParents{};
+        for(auto* object=screen->objects.next;object!=&screen->objects;object=object->next)
+            if(object->kind==1 && object->key>=firstLabel && object->key<firstLabel+7)
+                rowParents[object->key-firstLabel]=object->parentKey;
+        const std::size_t used=RowCount();
+        const float lastRow=100.0f+37.0f*static_cast<float>(used>0?used-1:0);
+        for(auto* object=screen->objects.next;object!=&screen->objects;object=object->next) {
+            if(object->kind!=2)continue;
+            bool rowObject=false,inUse=false;
+            if(object->key==0xaa5d7d3fu) {rowObject=true;inUse=object->topLeftY<=lastRow;}
+            for(std::size_t row=0;row<rowParents.size();++row)
+                if(rowParents[row] && object->parentKey==rowParents[row]) {rowObject=true;inUse=row<used;}
+            if(!rowObject)continue;
+            // Rows in use get back their authored visibility (the row count can change,
+            // as on the gamepad pages), which is recorded the first time it is seen.
+            const auto authored=authoredRowVisibility_.emplace(object,object->visible).first->second;
+            object->visible=inUse?authored:0;
+        }
+    }
+    std::unordered_map<const FlailerObjectChunk*,std::uint8_t> authoredRowVisibility_;
     void UpdateGamepadRows()
     {
         auto& services=state_->services;
@@ -1516,7 +1550,8 @@ void FrontendPlayerManager::AppendMissingMusicTracks(const CarSoundBindings& sou
         for(std::size_t track=0;track<soundJukeboxPlayer.groups[group].tunes.size();++track) {
             bool present=false;
             for(std::int32_t i=0;i<musicSettings.count;++i)
-                if(musicSettings.rows[i].group==group && musicSettings.rows[i].track==track){present=true;break;}
+                if(static_cast<std::size_t>(musicSettings.rows[i].group)==group &&
+                   static_cast<std::size_t>(musicSettings.rows[i].track)==track){present=true;break;}
             if(present)continue;
             Require(musicSettings.count>=0 && static_cast<std::size_t>(musicSettings.count)<musicSettings.rows.size(),
                 "Saved playlist exceeds its native track storage");

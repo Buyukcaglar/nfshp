@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include "bware/inc/bAligned.hpp"
 
 #if defined(_WIN32)
 #include <malloc.h>
@@ -41,12 +42,7 @@ extern "C" void* bMalloc(int size, const char* name, int, int pool)
     const std::size_t bytes = size ? static_cast<std::size_t>(size) : 1;
     const std::size_t prefix=(sizeof(NativeMemoryHeader)+alignment-1)&~(alignment-1);
     const std::size_t allocatedBytes=prefix+bytes;
-#if defined(_WIN32)
-    void* allocation = _aligned_malloc(allocatedBytes, alignment);
-#else
-    void* allocation = nullptr;
-    if (posix_memalign(&allocation, alignment, allocatedBytes) != 0) allocation = nullptr;
-#endif
+    void* allocation = hp2::platform::AlignedAllocate(allocatedBytes, alignment);
     if (!allocation) {
         std::fprintf(stderr, "bMalloc: %d bytes for %s\n", size, name ? name : "(null)");
         std::abort();
@@ -71,9 +67,5 @@ extern "C" void bFree(void* pointer)
     const auto allocatedBytes=header->allocatedBytes;
     header->signature=0;
     fillReleasedMemory(allocation,0xEE,allocatedBytes);
-#if defined(_WIN32)
-    _aligned_free(allocation);
-#else
-    std::free(allocation);
-#endif
+    hp2::platform::AlignedRelease(allocation);
 }

@@ -157,7 +157,7 @@ CarDefinition ReadCar(const std::uint8_t* bytes, std::uint32_t offset) {
     car.bodyCategory = static_cast<std::int32_t>(ReadU32(bytes + 0x538));
     car.challengeAvailability = static_cast<std::int32_t>(ReadU32(bytes + 0x53c));
     car.pursuitAvailability = static_cast<std::int32_t>(ReadU32(bytes + 0x540));
-    std::memcpy(&car.routeVehicleClass, bytes + 0xE6, sizeof(car.routeVehicleClass));
+    car.routeVehicleClass = static_cast<std::int8_t>(bytes[0xE6]);
     Require(car.routeVehicleClass >= 0 && car.routeVehicleClass <= 9,
             "Car type has an invalid authored road class");
     for (unsigned layout = 0; layout < 2; ++layout) {

@@ -252,6 +252,9 @@ public:
     void Reset(Clock::time_point now) noexcept;
     bool UpdateDue(Clock::time_point now) const noexcept;
     void CompleteStep(std::uint32_t elapsedQuanta=60);
+    // Drops logical time older than maximumLag (a host too slow to ever catch up).
+    // Returns true when time was dropped.
+    bool LimitLag(Clock::time_point now,Clock::duration maximumLag) noexcept;
     Clock::time_point Deadline() const noexcept {return deadline_;}
 private:
     Clock::time_point deadline_{};
@@ -293,6 +296,14 @@ public:
     // Changes only when a physical window resumes from minimization. Long
     // active frames remain measured; they are never discarded by a dt cap.
     virtual std::uint64_t PresentationTimingEpoch() const noexcept {return 0;}
+    // Hosts whose logical updates can take longer than real time set a limit on
+    // how far the simulation may fall behind; zero keeps the whole debt.
+    virtual NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept {return {};}
+    // The movie player and other legacy consumers read the two video-blank
+    // counters (graphicsVBlankCount, platformVideoBlankCount). The Windows host
+    // publishes them from its window clock. Hosts that return true here let the
+    // runtime publish them each tick from FrameTime() at the game's 50/59.94 Hz.
+    virtual bool RuntimePublishesVideoBlanks() const noexcept {return false;}
     virtual bool PresentationDue(NativeFrameTiming::Clock::time_point) const noexcept {return true;}
     virtual NativeFrameTiming::Clock::time_point PresentationDeadline() const noexcept {
         return NativeFrameTiming::Clock::time_point::max();

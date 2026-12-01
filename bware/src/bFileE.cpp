@@ -428,7 +428,7 @@ std::vector<std::uint8_t> LoadDecoded(const FileRange& file) {
 
 GameResources::GameResources(const fs::path& input, GameResourceSource source) {
     Require(!input.empty(), "No game resource source was selected");
-    sourcePath_ = fs::absolute(input).lexically_normal();
+    sourcePath_ = platform::AbsolutePath(input).lexically_normal();
     Require(fs::exists(sourcePath_), "Game resource source does not exist: " + sourcePath_.u8string());
     if (source == GameResourceSource::LooseDirectory) {
         Require(fs::is_directory(sourcePath_),
@@ -589,7 +589,7 @@ std::vector<std::uint8_t> GameResources::Load(const std::string& logicalName) co
 void GameResources::MountAdditionalCars(const fs::path& directory) {
     Require(additionalCarsRoot_.empty(),"Additional car content is already mounted");
     Require(fs::is_directory(directory),"Additional car content directory is missing");
-    additionalCarsRoot_=fs::absolute(directory).lexically_normal();
+    additionalCarsRoot_=platform::AbsolutePath(directory).lexically_normal();
 }
 
 } // namespace hp2

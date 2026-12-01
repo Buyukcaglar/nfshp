@@ -19,6 +19,7 @@ uint32_t hp2NativeTickerSource(void);
 #include <cstddef>
 #include <cstdarg>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -53,6 +54,16 @@ inline std::uint32_t ReadU32(const std::uint8_t* data) noexcept
     return static_cast<std::uint32_t>(data[0])|(static_cast<std::uint32_t>(data[1])<<8)|
         (static_cast<std::uint32_t>(data[2])<<16)|(static_cast<std::uint32_t>(data[3])<<24);
 }
+// Authored data stores IEEE floats little-endian; read them by value so big-endian
+// hosts (PS3) get the same numbers.
+inline float ReadF32(const std::uint8_t* data) noexcept
+{
+    const std::uint32_t bits=ReadU32(data);
+    float value;std::memcpy(&value,&bits,sizeof(value));
+    return value;
+}
+inline void ReadF32Array(float* output,const std::uint8_t* data,std::size_t count) noexcept
+{for(std::size_t i=0;i!=count;++i)output[i]=ReadF32(data+i*4);}
 inline void PutU32(std::uint8_t* data,std::uint32_t value) noexcept
 {for(unsigned i=0;i!=4;++i)data[i]=static_cast<std::uint8_t>(value>>(8u*i));}
 inline bool Inside(std::uint64_t begin,std::uint64_t length,std::uint64_t capacity) noexcept

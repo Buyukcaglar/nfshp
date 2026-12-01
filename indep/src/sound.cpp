@@ -150,6 +150,9 @@ WorldAudioResult soundJukeboxStop(const CarSoundBindings& bindings)
 {
     // PAL1AEC90: the music enable cell alone gates the original Stop.
     if (!applicationLaunchOptions.musicEnabled) return WORLD_AUDIO_OK;
+    // Without an output device no jukebox voice was ever started (see the
+    // matching gate in the start path), so there is nothing to stop.
+    if (!bindings.globals || !bindings.globals->policy.audioSystemEnabled) return WORLD_AUDIO_OK;
     if (!bindings.audio || soundJukeboxPlayer.audio!=bindings.audio)
         return WORLD_AUDIO_INVALID_BINDING;
     return soundJukeboxPlayer.Stop();

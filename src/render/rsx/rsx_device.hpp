@@ -1,0 +1,54 @@
+// PS3 RSX renderer: draws the engine's EcstasyFrame through PSL1GHT's librsx (GCM).
+//
+// The frame is turned into a plain draw list by render::DrawListBuilder (shared with the
+// Vita GXM renderer), then drawn with one pass-through vertex program and one fragment
+// program that implements the PS2 texture functions and alpha tests. Both programs are
+// compiled at build time by cgcomp (src/render/rsx/shaders). Textures are decoded to
+// A8R8G8B8 in RSX local memory and cached across frames; geometry is written to RSX
+// local memory each frame. See docs/RENDERER_CONTRACT.md for what is not drawn yet.
+#ifndef NFSHP2_RENDER_RSX_DEVICE_HPP
+#define NFSHP2_RENDER_RSX_DEVICE_HPP
+
+#include <memory>
+
+namespace hp2 {
+class EcstasyFrame;
+
+namespace render {
+namespace rsx {
+
+using LogFunction = void (*)(const char* event, const char* detail);
+
+class RsxDevice {
+public:
+    // Returns null (after logging why) when the RSX or video output cannot be set up;
+    // the host then keeps running without a picture.
+    static std::unique_ptr<RsxDevice> Create(LogFunction log);
+    ~RsxDevice();
+    RsxDevice(const RsxDevice&) = delete;
+    RsxDevice& operator=(const RsxDevice&) = delete;
+
+    // Draws and presents one frame. Retires the frame (MarkSubmitted + Complete) once its
+    // geometry and textures are in RSX memory. Paced by the vsync flip.
+    void Render(EcstasyFrame& frame);
+
+    // Writes the next presented frame to a 24-bit BMP at path (read back from RSX memory
+    // once the GPU is idle). For remote checks: webMAN can only capture the XMB. flags are
+    // rsx_debug.txt-style switches applied to that one frame only (empty: none).
+    void RequestScreenshot(const char* path, const char* flags = "");
+
+    unsigned Width() const noexcept;
+    unsigned Height() const noexcept;
+
+    struct Impl;
+
+private:
+    explicit RsxDevice(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace rsx
+} // namespace render
+} // namespace hp2
+
+#endif

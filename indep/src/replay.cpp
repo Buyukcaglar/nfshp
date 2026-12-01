@@ -142,6 +142,20 @@ void replaySnapshotInitialize(ReplaySnapshot* snapshot,const char* name,const Ga
     snapshot->sourcePlayerTokens[0]=0;snapshot->sourcePlayerTokens[1]=0;
 }
 
+namespace {
+// A value transferred narrower than it is (bytes < maximumBytes) is an integer whose low
+// `bytes` bytes are stored. They lead the value on a little-endian CPU (the PS2 and PC)
+// and trail it on a big-endian one (the PS3 PPU); this is their offset in the value.
+int32_t NarrowPayloadOffset(int32_t bytes,int32_t maximumBytes) noexcept
+{
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+    return maximumBytes>bytes ? maximumBytes-bytes : 0;
+#else
+    (void)bytes;(void)maximumBytes;return 0;
+#endif
+}
+}
+
 uint32_t replaySnapshotChecksum(const ReplaySnapshot* snapshot,const void* values,int32_t bytes,int32_t ignored)
 {
     (void)snapshot;(void)ignored;
@@ -160,15 +174,16 @@ void replaySnapshotWriteData(ReplaySnapshot* snapshot,const void* values,int32_t
         snapshot->overflowReported=1;snapshot->result=REPLAY_SNAPSHOT_CAPACITY;return;
     }
     const auto* source=static_cast<const uint8_t*>(values);
-    int32_t index=0,cursor=snapshot->cursor;uint8_t last=0;
+    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
+    int32_t index=0,cursor=snapshot->cursor;
     // Preserve the source's bytewise forward order, including aliases into
     // this same stream. memmove would change its overlapping-write behavior.
-    for (;index<bytes;++index) {
-        last=source[index];snapshot->bytes[cursor++]=last;
-    }
-    const uint8_t extension=signedExtension && (last&0x80u) ? 0xffu : 0;
-    for (;index<maximumBytes;++index) {
-        if (source[index]!=extension) {
+    for (;index<bytes;++index)snapshot->bytes[cursor++]=source[offset+index];
+    // The payload's most significant byte decides a signed extension.
+    const uint8_t top=bytes>0 ? source[offset ? offset:bytes-1] : 0;
+    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
+    for (int32_t pad=0;pad<maximumBytes-bytes;++pad) {
+        if (source[offset ? pad:bytes+pad]!=extension) {
             // Source250AB0 is the noncanonical-width diagnostic. Keep a
             // readable native result; all already-written bytes remain.
             snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;snapshot->cursor=cursor;return;
@@ -190,12 +205,12 @@ void replaySnapshotReadData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
         snapshot->result=REPLAY_SNAPSHOT_READ_BOUNDS;return;
     }
     auto* destination=static_cast<uint8_t*>(values);
-    int32_t index=0,cursor=snapshot->cursor;uint8_t last=0;
-    for (;index<bytes;++index) {
-        last=snapshot->bytes[cursor++];destination[index]=last;
-    }
-    const uint8_t extension=signedExtension && (last&0x80u) ? 0xffu : 0;
-    for (;index<maximumBytes;++index)destination[index]=extension;
+    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
+    int32_t index=0,cursor=snapshot->cursor;
+    for (;index<bytes;++index)destination[offset+index]=snapshot->bytes[cursor++];
+    const uint8_t top=bytes>0 ? destination[offset ? offset:bytes-1] : 0;
+    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
+    for (int32_t pad=0;pad<maximumBytes-bytes;++pad)destination[offset ? pad:bytes+pad]=extension;
     snapshot->cursor=cursor;
 }
 
@@ -212,10 +227,10 @@ void replaySnapshotMoveData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
     if (snapshot->recording)replaySnapshotWriteData(snapshot,values,bytes,maximum,signedExtension);
     else if (snapshot->restoring)replaySnapshotReadData(snapshot,values,bytes,maximum,signedExtension);
     else if (snapshot->recordingChecksums) {
-        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,values,bytes,signedExtension));
+        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,static_cast<const uint8_t*>(values)+NarrowPayloadOffset(bytes,maximum),bytes,signedExtension));
         replaySnapshotWriteData(snapshot,&checksum,2,2,0);
     } else if (snapshot->verifyingChecksums) {
-        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,values,bytes,signedExtension));
+        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,static_cast<const uint8_t*>(values)+NarrowPayloadOffset(bytes,maximum),bytes,signedExtension));
         uint16_t recorded=0;
         replaySnapshotReadData(snapshot,&recorded,2,2,0);
         if (snapshot->result==REPLAY_SNAPSHOT_OK && checksum!=recorded) {

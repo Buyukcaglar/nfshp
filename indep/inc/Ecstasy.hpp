@@ -846,6 +846,46 @@ struct EcstasyDrawCommand {
 std::array<float,4> EcstasyLitVertexColor(const SceneLightContext& context,
     const EditorMarkerLightMaterial& material,const float position[3],const float normal[3],
     std::uint16_t color,std::uint32_t flags);
+// The same evaluation for `count` vertices of one strip (selected by `order`), with the
+// material/light products prepared once instead of once per vertex. Results are equal to
+// EcstasyLitVertexColor for each vertex.
+void EcstasyLitVertexColors(const SceneLightContext& context,const EditorMarkerLightMaterial& material,
+    std::uint32_t flags,std::size_t count,const std::uint8_t* order,const std::array<float,3>* positions,
+    const std::array<float,3>* normals,const std::uint16_t* colors,std::array<float,4>* output);
+// Lighting inputs for evaluating EcstasyLitVertexColor on a GPU (the PS3 vertex program),
+// in the same products and order. Returns false when the GPU cannot follow the CPU path
+// (the caller keeps it). The environment-map pass (EcstasyReflectVertex) is not covered.
+//   value[axis] = ambient[axis] + sum over lights of diffuse[light][axis] *
+//                 max(dot(direction[light].xyz, normal), 0) + sum of specular[light][axis] * s
+//   rgb: value *= 1 + (authored*8 - 255) * colourScale, then floor(clamp(value,0,255))/128
+//   alpha: the same truncation; with flags & 0x40 it is replaced (below).
+// Specular: r = normalize(rel - 2(rel.n)n) with rel = position - eye; per light
+// s = amplitude * pow(max(r.direction, minimumBase), exponent) when litSpecular (the CPU
+// samples the same curve in a 1025-entry table). The flags & 0x40 alpha is
+// floor(clamp(alphaBase + alphaSpecularScale * sA)) / 128 with sA the light-0 response on the
+// alpha curve when alphaSpecular, else 0.
+struct EcstasyGpuLighting {
+    bool lit{};          // flags & 0x80: diffuse evaluation, else the authored colour
+    bool alphaLit{};     // flags & 0x40: alpha replaced (see above)
+    bool litSpecular{}, alphaSpecular{};
+    std::array<float,4> ambient{};
+    std::array<std::array<float,4>,3> diffuse{};   // per light, per output channel
+    std::array<std::array<float,4>,3> specular{};  // per light, per output channel
+    std::array<std::array<float,4>,3> direction{};  // per light, xyz (w = 0)
+    std::array<float,4> eye{};                      // local eye, xyz
+    float colourScale{};
+    float exponent{}, amplitude{};                  // lit specular curve
+    float alphaExponent{}, alphaAmplitude{};        // alpha curve
+    float minimumBase{};
+    float alphaBase{}, alphaSpecularScale{};
+    // Environment-map pass (EcstasyReflectVertex): mapped[axis] = dot(environment[axis].xyz, r)
+    // (the VU's column negation folded in), uv = 0.5 + mapped.xy / |mapped + (0,0,1)| * 0.5,
+    // alpha = (trunc(environmentAlphaBase + environmentAlphaScale * mapped.z) & 255) / 128.
+    std::array<std::array<float,4>,3> environment{};
+    float environmentAlphaBase{}, environmentAlphaScale{};
+};
+bool EcstasyPrepareGpuLighting(const SceneLightContext& context,const EditorMarkerLightMaterial* material,
+    std::uint32_t flags,EcstasyGpuLighting& output);
 struct EcstasyReflectionVertex {
     std::array<float,2> uv{};
     std::array<float,4> color{};
@@ -1404,7 +1444,9 @@ void graphicsNotifyPresentationComplete() noexcept;
 // source boundary. These are host adaptations, not additional PAL bodies.
 #include <algorithm>
 #include <atomic>
+#if !defined(__PPU__)
 #include <cfenv>
+#endif
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -1506,6 +1548,17 @@ inline bool& NativeSceneExecutingJobs() noexcept {
     return active;
 }
 
+#if defined(__PPU__)
+// The PS3's newlib has no <fenv.h>. The PPU floating-point environment is the FPSCR
+// (rounding mode, exception enables), saved and restored directly.
+struct NativeSceneFloatingPointState {
+    double fpscr{};
+    bool valid{};
+    NativeSceneFloatingPointState() noexcept { Capture(); }
+    void Capture() noexcept { __asm__ volatile("mffs %0" : "=f"(fpscr)); valid=true; }
+    void Apply() const noexcept { if(valid)__asm__ volatile("mtfsf 0xff,%0" : : "f"(fpscr)); }
+};
+#else
 struct NativeSceneFloatingPointState {
     std::fenv_t environment{};
     bool valid{};
@@ -1526,11 +1579,29 @@ struct NativeSceneFloatingPointState {
 #endif
     }
 };
+#endif
 
 // Render workers persist for the invoking thread's lifetime. The caller also
 // drains jobs. A nested dispatch executes inline in its existing worker:
 // it cannot create an oversubscribed per-worker pool or re-enter an active
 // batch. Every worker drains before borrowed scene data can be unwound.
+// PS3 bring-up: marks how far the current frame got, for the host's watchdog
+// (defined in indep/src/main.cpp). Compiles to nothing on other platforms.
+#if defined(__PPU__)
+extern std::atomic<int> hp2MainStage,hp2StageDetail;
+extern std::atomic<std::uintptr_t> hp2StackLow;
+inline void hp2NoteStack(const void* frame) noexcept {
+    const auto address=reinterpret_cast<std::uintptr_t>(frame);
+    auto low=hp2StackLow.load(std::memory_order_relaxed);
+    while((low==0 || address<low) && !hp2StackLow.compare_exchange_weak(low,address,std::memory_order_relaxed)) {}
+}
+#define HP2_STAGE(n) (::hp2::hp2MainStage.store((n),std::memory_order_relaxed),::hp2::hp2NoteStack(__builtin_frame_address(0)))
+#define HP2_STAGE_DETAIL(n) ::hp2::hp2StageDetail.store((n),std::memory_order_relaxed)
+#else
+#define HP2_STAGE(n) ((void)0)
+#define HP2_STAGE_DETAIL(n) ((void)0)
+#endif
+
 class NativeSceneWorkerPool final {
 public:
     NativeSceneWorkerPool()=default;

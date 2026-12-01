@@ -817,6 +817,7 @@ NativePcSettings loadNativePcSettings(const std::filesystem::path& file)
             }
         }
         else if(key=="maximum_detail")settings.render.maximumDetail=PcSettingBoolean(value,key);
+        else if(key=="original_lod")settings.render.originalLod=PcSettingBoolean(value,key);
         else if(key=="reflections")settings.render.reflections=PcSettingInteger(value,key);
         else if(key=="brightness")settings.render.brightness=PcSettingInteger(value,key);
         else if(key=="contrast")settings.render.contrast=PcSettingInteger(value,key);
@@ -958,7 +959,7 @@ void saveNativePcSettings(const std::filesystem::path& file,const NativePcSettin
         <<"\nmaster_volume="<<settings.masterVolume
         <<"\nfullscreen_width="<<settings.fullscreenSize.first<<"\nfullscreen_height="<<settings.fullscreenSize.second
         <<"\nrace_aspect="<<settings.raceAspect.first<<':'<<settings.raceAspect.second
-        <<"\nmaximum_detail="<<settings.render.maximumDetail
+        <<"\nmaximum_detail="<<settings.render.maximumDetail<<"\noriginal_lod="<<settings.render.originalLod
         <<"\nreflections="<<settings.render.reflections<<"\nbrightness="<<settings.render.brightness
         <<"\ncontrast="<<settings.render.contrast<<"\ngamma="<<settings.render.gamma
         <<"\ndraw_distance="<<settings.render.drawDistanceScale<<"\nmirror_distance="<<settings.render.mirrorDistanceScale

@@ -169,7 +169,7 @@ const std::vector<std::array<float,16>>& DriverPoseCache::Prepare(
         if(localChanged) {
             vectorQuaternionToMatrix(rotations[index],cache.local[index].data());
             for(std::size_t axis=0;axis<3;++axis)
-                std::memcpy(&cache.local[index][12+axis],cache.source.data()+index*96+0x40+axis*4,sizeof(float));
+                cache.local[index][12+axis]=ReadF32(cache.source.data()+index*96+0x40+axis*4);
             std::memcpy(cache.rotations[index].data(),rotations[index],4*sizeof(float));
             ++work_.quaternionMatrices;
         }
@@ -184,7 +184,7 @@ const std::vector<std::array<float,16>>& DriverPoseCache::Prepare(
         ++work_.parentMatrices;
     }
     for(std::size_t index=0;index<count;++index)if(dirty[index]) {
-        float inverseBind[16];std::memcpy(inverseBind,cache.source.data()+index*96,sizeof(inverseBind));
+        float inverseBind[16];ReadF32Array(inverseBind,cache.source.data()+index*96,16);
         auto& matrix=cache.matrices[index];matrix=cache.world[index];
         // Preserve the original aliasing and multiplication order exactly.
         eMulMatrix(matrix.data(),inverseBind,matrix.data());++work_.inverseBindMatrices;
@@ -259,7 +259,7 @@ std::size_t RenderAnimationPose(CarReplayAnimationController& animation,
         auto& matrix=matrices[index];
         vectorQuaternionToMatrix(rotations[index],matrix.data());
         for(std::size_t axis=0;axis<3;++axis)
-            std::memcpy(&matrix[12+axis],node+0x40+axis*4,sizeof(float));
+            matrix[12+axis]=ReadF32(node+0x40+axis*4);
         eMulMatrix(matrix.data(),matrix.data(),parent);
         if(nBoneScale>=0 && index==static_cast<std::size_t>(nBoneScale))
             for(std::size_t column=0;column<3;++column)
@@ -276,7 +276,7 @@ std::size_t RenderAnimationPose(CarReplayAnimationController& animation,
     float identity[16];eIdentity(identity);pose(pose,0,identity);
     for(std::size_t index=0;index<count;++index) {
         Require(visited[index],"Animation tree contains a bone outside its root hierarchy");
-        float inverseBind[16];std::memcpy(inverseBind,tree->authoredNodes+index*96,sizeof(inverseBind));
+        float inverseBind[16];ReadF32Array(inverseBind,tree->authoredNodes+index*96,16);
         eMulMatrix(matrices[index].data(),inverseBind,matrices[index].data());
     }
     // The caller's NIS hand-prop palette and the driver-owned local cache

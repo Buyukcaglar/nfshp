@@ -311,7 +311,7 @@ struct MainMenuScreenServices {
     FrontendDemoMode* demoMode{};
     NativeApplicationHost* pcHost{};
     MemcardScreens* profiles{};
-    std::function<void(const NativePcSettings&)> applyPcDisplay;
+    std::function<void(const NativePcSettings&)> applyPcDisplay{};
 };
 // Actual source GP-C0FC main-menu screen lifetime. Bindings borrow existing
 // services; activation owns one concrete NewMainMenu, never a second FRED.

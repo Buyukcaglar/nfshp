@@ -1,7 +1,9 @@
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
+#include <cstdlib>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <xmmintrin.h>
 #endif
@@ -119,7 +121,16 @@ unsigned NativeSceneEffectiveHardwareConcurrency() noexcept
         while(affinityMask) {affinityMask&=affinityMask-1;++count;}
         return count;
     }
+#elif defined(__PPU__)
+    // lv2 reports no processor count (hardware_concurrency() is 0); the Cell PPU
+    // has two hardware threads.
+    return 2;
 #elif defined(__linux__)
+    // Test override, e.g. to reproduce a console's core count under an emulator.
+    if(const char* forced=std::getenv("HP2_CPU_COUNT")) {
+        const int count=std::atoi(forced);
+        if(count>0)return static_cast<unsigned>(count);
+    }
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if(sched_getaffinity(0,sizeof(allowed),&allowed)==0) {
@@ -2015,7 +2026,9 @@ void EcstasyFrame::AddPolygon(const frontend::FlailerPoly& polygon,
 
 void EcstasyFrame::AttachSolidPolys()
 {
+    HP2_PROFILE(kProfileSolidAttach);
     Require(phase_==Phase::Building,"Cannot attach solid lists in a sealed graphics frame");
+    HP2_STAGE(440);
     // PAL10BB20 walks only the solid texture chains. The alpha arena/list
     // survives this call, including the two display calls1134A4/1135B8
     // between scenery/particles, environment remap and the later cars.
@@ -2032,6 +2045,7 @@ void EcstasyFrame::AttachSolidPolys()
         }
     }
     commands_.resize(output);
+    HP2_STAGE(441);
     if(output==pendingAlphaBegin_)return;
     // AddTexturesSorted PAL109358..109488 groups the first-use texture
     // list into priorities0..7. Linked textures insert immediately after
@@ -2042,8 +2056,14 @@ void EcstasyFrame::AttachSolidPolys()
     // The source uses temporary packet/list storage. Bulk native scratch
     // avoids allocating one heap node for every texture and list link.
     // Overflow still uses the ordinary allocator; no packet is truncated.
+#if defined(__PPU__)
+    // PS3 test: heap-backed scratch instead of a stack buffer.
+    std::pmr::monotonic_buffer_resource scratch(std::size_t{65536});
+#else
     std::array<std::byte,65536> localStorage;
     std::pmr::monotonic_buffer_resource scratch(localStorage.data(),localStorage.size());
+#endif
+    HP2_STAGE(442);
     struct TextureChain {
         const TextureInfo* texture{};
         const EcstasyRenderTarget* sampled{};
@@ -2059,7 +2079,9 @@ void EcstasyFrame::AttachSolidPolys()
     // than rescanning every texture's full command list for all15 targets.
     // These indices are scratch only; original frame/texture owners survive
     // until the ordered command values have been moved back below.
+    HP2_STAGE_DETAIL(static_cast<int>(output-pendingAlphaBegin_));
     std::pmr::vector<std::size_t> next(output-pendingAlphaBegin_,noCommand,&scratch);
+    HP2_STAGE(447);
     std::pmr::vector<TextureChain> chains{&scratch};
     using ChainKey=std::pair<const TextureInfo*,const EcstasyRenderTarget*>;
     struct ChainHash {
@@ -2100,6 +2122,7 @@ void EcstasyFrame::AttachSolidPolys()
         else next[chain.last[target]-pendingAlphaBegin_]=index;
         chain.last[target]=index;
     }
+    HP2_STAGE(443);
     std::array<std::pmr::list<std::size_t>,8> priorities{{
         std::pmr::list<std::size_t>{&scratch},std::pmr::list<std::size_t>{&scratch},
         std::pmr::list<std::size_t>{&scratch},std::pmr::list<std::size_t>{&scratch},
@@ -2137,6 +2160,7 @@ void EcstasyFrame::AttachSolidPolys()
     // value to a second command buffer and back is unnecessary. A cycle
     // moves each nonidentity command once plus one temporary per cycle.
     // No command or borrower can outlive this exact source flush.
+    HP2_STAGE(444);
     std::pmr::vector<std::size_t> order{&scratch};
     order.reserve(output-pendingAlphaBegin_);
     for(const auto& bucket:priorities)for(const auto chain:bucket) {
@@ -2147,6 +2171,7 @@ void EcstasyFrame::AttachSolidPolys()
             for(auto index=first;index!=noCommand;index=next[index-pendingAlphaBegin_])
                 order.push_back(index-pendingAlphaBegin_);
     }
+    HP2_STAGE(445);
     Require(order.size()==output-pendingAlphaBegin_,"Native solid command order lost a source command");
     static_assert(std::is_nothrow_move_constructible<EcstasyDrawCommand>::value &&
         std::is_nothrow_move_assignable<EcstasyDrawCommand>::value,
@@ -2164,6 +2189,7 @@ void EcstasyFrame::AttachSolidPolys()
         order[destination]=destination;
     }
     pendingAlphaBegin_=output;
+    HP2_STAGE(446);
 }
 
 void EcstasyFrame::RenderScreenPolygon(const frontend::FlailerPoly& polygon,
@@ -2213,11 +2239,14 @@ void EcstasyFrame::TransferZBufferRect(std::shared_ptr<SunDepthSamples> destinat
 
 void EcstasyFrame::AttachAlphaPolys()
 {
+    HP2_PROFILE(kProfileAlphaAttach);
     Require(phase_==Phase::Building,"Cannot attach alpha lists in a sealed graphics frame");
     // Finish any still-unattached native solid packets before the original
     // alpha list. Explicit earlier solid boundaries have already consumed
     // their ranges, so this never reorders across a source stage.
+    HP2_STAGE(430);
     AttachSolidPolys();
+    HP2_STAGE(431);
     // Earlier solid-only boundaries may have retained alpha packets. Insert
     // them before newer pending packets to preserve source insertion order,
     // including equal-key and grouped material-pass tie behavior below.
@@ -2238,10 +2267,17 @@ void EcstasyFrame::AttachAlphaPolys()
         std::int32_t target{};
         std::uint32_t priority{},key{},bits{};
     };
+#if defined(__PPU__)
+    // PS3 test: heap-backed scratch instead of a stack buffer.
+    std::pmr::monotonic_buffer_resource scratch(std::size_t{16384});
+#else
     std::array<std::byte,16384> localStorage;
     std::pmr::monotonic_buffer_resource scratch(localStorage.data(),localStorage.size());
+#endif
+    HP2_STAGE(432);
     std::pmr::vector<Packet> alpha{&scratch};
     alpha.reserve(commands_.size()-pendingAlphaBegin_);
+    HP2_STAGE(433);
     for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
         const auto& command=commands_[index];
         if(!command.depthSorted)continue;
@@ -2266,6 +2302,7 @@ void EcstasyFrame::AttachAlphaPolys()
         }
         alpha.push_back(packet);
     }
+    HP2_STAGE(434);
     if(!alpha.empty()) {
         std::sort(alpha.begin(),alpha.end(),[](const Packet& a,const Packet& b) {
             if(a.target!=b.target)return a.target<b.target;
@@ -2273,6 +2310,7 @@ void EcstasyFrame::AttachAlphaPolys()
             if(a.key!=b.key)return a.key>b.key;
             return (a.bits&0x80000000u) ? a.begin<b.begin:a.begin>b.begin;
         });
+        HP2_STAGE(436);
         auto& ordered=orderingScratch_;
         struct ClearScratch {std::vector<EcstasyDrawCommand>& value;~ClearScratch(){value.clear();}} clear{ordered};
         ordered.clear();
@@ -2285,6 +2323,7 @@ void EcstasyFrame::AttachAlphaPolys()
         std::move(ordered.begin(),ordered.end(),commands_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_));
     }
     pendingAlphaBegin_=commands_.size();
+    HP2_STAGE(435);
 }
 
 void EcstasyFrame::OverlayRVMImages(const CarCinematicServices& views,ResourceRegistry& resources)
@@ -2848,6 +2887,36 @@ static float NativeSpecularResponse(const EditorMarkerLightMaterial& material,
     return amplitude*std::pow(base,exponent);
 }
 
+// Vertex colours without integer/float register moves: on the PS3's PPU each one goes
+// through memory and stalls (load-hit-store), and the lit-vertex path did ~10 per vertex.
+// Both helpers give exactly the values of the casts they replace.
+namespace {
+struct NativeFiveBitTables {
+    float value[32];   // static_cast<float>(c)
+    float scaled[32];  // static_cast<float>(c*8u)
+    float sixteenth[32]; // static_cast<float>(c)/16.0f
+    NativeFiveBitTables()
+    {
+        for(std::uint32_t c=0;c<32;++c) {
+            value[c]=static_cast<float>(c);scaled[c]=static_cast<float>(c*8u);
+            sixteenth[c]=static_cast<float>(c)/16.0f;
+        }
+    }
+};
+const NativeFiveBitTables nativeFiveBit;
+// static_cast<float>(static_cast<std::int32_t>(value)) for 0 <= value < 2^23: adding
+// 2^23 rounds to an integer in float arithmetic; stepping down when that rounded up
+// gives the floor, which equals truncation for non-negative values.
+inline float NativeTruncateNonNegative(float value) noexcept
+{
+    // Exact only without fast-math reassociation (not enabled for this code).
+    float rounded=(value+8388608.0f)-8388608.0f;
+    if(rounded>value)rounded-=1.0f;
+    return rounded;
+}
+inline bool NativeFinite(float value) noexcept {return value-value==0.0f;}
+}
+
 // A material/light pair is immutable while its sealed frame is gathered.
 // Prepare these products once for a strip group; the vertex evaluator keeps
 // the original diffuse/specular addition and quantization order unchanged.
@@ -2909,8 +2978,8 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
         const float inverseLength=squared>0.0f ? 1.0f/std::sqrt(squared):0.0f;
         for(auto& axis:reflection)axis*=inverseLength;
     }
-    std::array<float,4> output{{static_cast<float>(color&31u)/16.0f,
-        static_cast<float>((color>>5)&31u)/16.0f,static_cast<float>((color>>10)&31u)/16.0f,1}};
+    std::array<float,4> output{{nativeFiveBit.sixteenth[color&31u],
+        nativeFiveBit.sixteenth[(color>>5)&31u],nativeFiveBit.sixteenth[(color>>10)&31u],1}};
     // Both released strip dispatchers gate VU1998 on bit0x80 (VU02B8
     // and04E0). Bit0x40 independently requests the alpha-only VU0618
     // pass below. Do not calculate a full three-light color only to replace
@@ -2938,11 +3007,11 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
             value+=lighting.specular[axis][light]*specular[light];
         }
         if(axis<3) {
-            const float authored=static_cast<float>(((color>>(axis*5))&31u)*8u);
+            const float authored=nativeFiveBit.scaled[(color>>(axis*5))&31u];
             value*=1.0f+(authored-255.0f)*coefficients[3];
         }
-        Require(std::isfinite(value),"Released material lighting produced a non-finite color");
-        output[axis]=static_cast<float>(static_cast<std::int32_t>(std::clamp(value,0.0f,255.0f)))/128.0f;
+        Require(NativeFinite(value),"Released material lighting produced a non-finite color");
+        output[axis]=NativeTruncateNonNegative(std::clamp(value,0.0f,255.0f))/128.0f;
       }
     }
     if(flags&0x40u) {
@@ -2953,8 +3022,8 @@ static std::array<float,4> EvaluateNativeVertexColor(const SceneLightContext& co
             for(std::size_t axis=0;axis<3;++axis)dot+=context.directionMatrix[axis*4]*reflection[axis];
         const float specularAlpha=alphaSpecular ? NativeSpecularResponse(material,dot,true):0.0f;
         const float alpha=coefficients[14]+coefficients[15]*specularAlpha;
-        Require(std::isfinite(alpha),"Released specular alpha is non-finite");
-        output[3]=static_cast<float>(static_cast<std::int32_t>(std::clamp(alpha,0.0f,255.0f)))/128.0f;
+        Require(NativeFinite(alpha),"Released specular alpha is non-finite");
+        output[3]=NativeTruncateNonNegative(std::clamp(alpha,0.0f,255.0f))/128.0f;
     }
     return output;
 }
@@ -2965,6 +3034,59 @@ std::array<float,4> EcstasyLitVertexColor(const SceneLightContext& context,
 {
     const auto lighting=PrepareNativeVertexLighting(context,material,flags);
     return EvaluateNativeVertexColor(context,material,position,normal,color,flags,lighting);
+}
+
+void EcstasyLitVertexColors(const SceneLightContext& context,const EditorMarkerLightMaterial& material,
+    std::uint32_t flags,std::size_t count,const std::uint8_t* order,const std::array<float,3>* positions,
+    const std::array<float,3>* normals,const std::uint16_t* colors,std::array<float,4>* output)
+{
+    const auto lighting=PrepareNativeVertexLighting(context,material,flags);
+    for(std::size_t ordinal=0;ordinal<count;++ordinal) {
+        const auto index=order[ordinal];
+        output[ordinal]=EvaluateNativeVertexColor(context,material,positions[index].data(),normals[index].data(),
+            colors[index],flags,lighting);
+    }
+}
+
+bool EcstasyPrepareGpuLighting(const SceneLightContext& context,const EditorMarkerLightMaterial* material,
+    std::uint32_t flags,EcstasyGpuLighting& output)
+{
+    if(!material)return false;
+    const auto lighting=PrepareNativeVertexLighting(context,*material,flags);
+    const auto* coefficients=material->NativeCoefficients();
+    output=EcstasyGpuLighting{};
+    output.lit=(flags&0x80u)!=0;
+    output.alphaLit=(flags&0x40u)!=0;
+    output.litSpecular=lighting.litSpecular;
+    output.alphaSpecular=lighting.alphaSpecular;
+    output.ambient=lighting.ambient;
+    for(std::size_t light=0;light<3;++light) {
+        for(std::size_t axis=0;axis<4;++axis) {
+            output.diffuse[light][axis]=lighting.diffuse[axis][light];
+            output.specular[light][axis]=lighting.specular[axis][light];
+        }
+        for(std::size_t axis=0;axis<3;++axis)output.direction[light][axis]=context.directionMatrix[axis*4+light];
+    }
+    for(std::size_t axis=0;axis<3;++axis)output.eye[axis]=context.localEye[axis];
+    output.colourScale=coefficients[3];
+    // NativeSpecularResponse: the lit terms use the alpha curve for alpha materials.
+    output.exponent=coefficients[lighting.materialAlpha ? 12:0];
+    output.amplitude=coefficients[lighting.materialAlpha ? 13:1];
+    output.alphaExponent=coefficients[12];
+    output.alphaAmplitude=coefficients[13];
+    output.minimumBase=coefficients[2];
+    output.alphaBase=coefficients[14];
+    output.alphaSpecularScale=coefficients[15];
+    for(std::size_t axis=0;axis<3;++axis) {
+        const float sign=axis==1 ? 1.0f:-1.0f;
+        for(std::size_t column=0;column<3;++column)
+            output.environment[axis][column]=context.environmentMatrix[column*4+axis]*sign;
+    }
+    output.environmentAlphaBase=coefficients[7];
+    output.environmentAlphaScale=coefficients[11];
+    // A negative floor would take pow of a negative base, which the CPU path rejects.
+    if((lighting.needReflection && output.minimumBase<0.0f) || !NativeFinite(output.alphaBase))return false;
+    return true;
 }
 
 static EcstasyReflectionVertex ReflectNativeVertex(const SceneLightContext& context,
@@ -3008,8 +3130,8 @@ static EcstasyReflectionVertex ReflectNativeVertex(const SceneLightContext& cont
             Require(lighting!=nullptr,"Reflected vertex lost its prepared material lighting");
             output.color=EvaluateNativeVertexColor(context,material,position,normal,color,flags,*lighting,reflection);
         }
-        else output.color={{static_cast<float>(color&31u)/16.0f,
-            static_cast<float>((color>>5)&31u)/16.0f,static_cast<float>((color>>10)&31u)/16.0f,1}};
+        else output.color={{nativeFiveBit.sixteenth[color&31u],
+            nativeFiveBit.sixteenth[(color>>5)&31u],nativeFiveBit.sixteenth[(color>>10)&31u],1}};
     }
     const auto* coefficients=material.NativeCoefficients();
     const float alpha=coefficients[7]+coefficients[11]*mapped[2];
@@ -3240,12 +3362,14 @@ void EcstasyDisplayFrameRate(frontend::FlailerResources& resources,
 
 void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
 {
+    HP2_PROFILE(kProfileCapture);
     // PAL112858: retain original environment/world/car/filter/HUD phases.
     // Native packets capture the state that the console consumed immediately;
     // the GPU endpoint owns only images, dependencies and completion fences.
     Require(frame.State()==EcstasyFrame::Phase::Building && scene.clock &&
         scene.ui.resources && scene.ui.render,"eDisplayFrame lacks its live frame/UI owners");
     frame.SetPresentationAdvance(scene.advancePresentation);
+    HP2_STAGE(401);
     frame.CaptureDisplayOffsets(*scene.clock); // original ePutDisplayEnvironment reads both source offsets
     auto& views=scene.views;auto& render=*scene.ui.render;
     // PAL11293C..1129C8 writes the physical screen Z format before
@@ -3266,8 +3390,10 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     if(scene.advancePresentation && scene.environmentMap && scene.environmentMap->enabled)
         UpdateEnvironmentMapCameras(*scene.environmentMap,views,simulation ? simulation->world:nullptr,
             scene.track ? scene.track->Players():nullptr,applicationState,scene.clock->realTimeElapsed);
+    HP2_STAGE(402);
     frame.CaptureEnvironment(scene.environmentMap,*resources,applicationState,views.renderFrameCounter,
         scene.flow && scene.flow->inGameFlag!=0);
+    HP2_STAGE(403);
     ecstasyViewsUpdateMode(&views);
     ecstasyViewsApplyMode(&views);
     if(applicationState==3 && views.screens[0].target) {
@@ -3295,8 +3421,10 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // CompleteSubmissions must not erase newly generated clipped text.
         scene.frontendFrame->Clear();
     }
+    HP2_STAGE(404);
     render.BeginFrame(*scene.ui.resources,scene.ui.language,
         static_cast<float>(scene.clock->realTimer)*0.0002500000118743628f);
+    HP2_STAGE(405);
     if(scene.screens)scene.screens->RenderModels(scene.advancePresentation);
     // PAL112C1C: opaque frontend cars precede the sky/background. Their
     // owner targets player view1/2; view0 remains the Flailer camera.
@@ -3306,7 +3434,9 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             RenderFrontEndCars(views.screens[i],frame,scene.clock->worldTimeFrames,
                 views.presentationLayout,true,false,true,false);
         }
+    HP2_STAGE(426);
     frame.AttachAlphaPolys();
+    HP2_STAGE(427);
     auto& frontend=views.screens[0];
     const auto renderFlailerLayer=[&](std::int32_t layer) {
         // PAL112F78/113B58/113B98/113BE0: each nonempty UI layer
@@ -3314,10 +3444,14 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // Texture priorities apply within that boundary. Deferring all UI
         // until one final flush moves the priority7 preview fade after the
         // nearer logo/help/thumbnail layers and makes the whole shop blink.
+        HP2_STAGE(450);HP2_STAGE_DETAIL(layer);
         if(render.RenderLayer(layer,frontend,frame)) {
+            HP2_STAGE(451);
             frame.AttachSolidPolys();frame.AttachAlphaPolys();
         }
+        HP2_STAGE(452);
     };
+    HP2_STAGE(406);
     const auto* sky=scene.track ? scene.track->Sky():nullptr;
     // PAL112E38 disables Z writes for the sky packet group; PAL112F24
     // restores them after its flush. Depth testing remains enabled, so
@@ -3331,6 +3465,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     }
     frame.AttachAlphaPolys();
     frame.SetZWriteState(1);
+    HP2_STAGE(407);
     if(active(frontend))for(std::int32_t layer=24;layer>=20;--layer)
         renderFlailerLayer(layer);
     frame.AttachAlphaPolys();
@@ -3338,6 +3473,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     // scenery views. A decoded track file alone does not enable drawing:
     // textures/fixups and enabled sound owners are still loading then.
     // EndGameFlowLoadingTrackSpecific owns publication of this same flag.
+    HP2_STAGE(408);
     Require(!scene.track || scene.flow,"Track drawing has no original GameFlow owner");
     auto* scenery=scene.flow && scene.flow->inGameFlag && scene.track &&
         scene.track->trackFile && scene.track->trackFile->Loaded() ?
@@ -3358,11 +3494,13 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             Require(scene.parameters,"Scenery source filter has no live RaceParameters");
             if(scene.parameters->reverse==0)mask|=8u;
             if(scene.parameters->reverse==1)mask|=4u;
+            HP2_PROFILE(i>=4 ? kProfileEnvironment:kProfileScenery);
             scenery->Render(view,frame,mask,scene.clock->worldTimeFrames,
                 scene.retainPausedScenery,scene.emitSceneryGeometry);
         }
         // PAL113250 follows StuffScenery11321C and precedes the sun and
         // active camera mover. NIS actors retain their actual replay poses.
+        HP2_PROFILE(kProfileSceneExtras);
         if(i<4 && scene.track && scene.track->NisManagers())
             (void)DrawNisObjects(*scene.track->NisManagers(),view,frame);
         // PAL113284 follows NIS and precedes RenderClans. Only the source
@@ -3395,10 +3533,12 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // PAL11334C: the original WorldObject list follows scenery on the
         // primary views1..3 and precedes RenderFlailerModels. Fern shakers
         // hide their authored static placement while this very model lives.
+        HP2_PROFILE_SWITCH(kProfileWorldObjects);
         if(i<4 && simulation && simulation->world)
             (void)RenderWorldObjects(WorldObjects(*simulation->world),view,frame,
                 scene.clock->worldTimeFrames);
         // PAL11335C follows world objects with the authored light-flare pack.
+        HP2_PROFILE_SWITCH(kProfileSceneExtras);
         if(i<4 && scene.track && scene.flow)
             (void)RenderWorldLightFlares(scene.track->files.Registry().Lights(),
                 scene.track->files.Registry(),view,frame,scene.flow->inGameFlag!=0);
@@ -3406,6 +3546,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     // The source RenderFlailerModels stage follows background/scenery and
     // precedes RenderCars. Each queued model retains its actual view; the
     // view0 Flailer projection must not replace the track/car preview camera.
+    HP2_STAGE(410);
     if(scene.frontendFrame && !scene.frontendFrame->models.empty()) {
         for(const auto& request:scene.frontendFrame->models) {
             Require(request.model && request.viewNumber>=0 && request.viewNumber<10,
@@ -3424,6 +3565,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         auto& catalogue=resources->Effects();
         for(std::size_t i=1;i<4;++i)if(active(views.screens[i])) {
             ecstasyViewSetCurrent(&views,&views.screens[i]);
+            HP2_PROFILE(kProfileParticles);
             (void)RenderWorldParticles(scene.effects->FrameParticles(),catalogue,views.screens[i],frame);
             (void)RenderWorldParticles(scene.effects->Particles(),catalogue,views.screens[i],frame);
         }
@@ -3434,9 +3576,14 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     // cars read the current update. Capture that version in each packet.
     frame.AttachSolidPolys();
     if(scene.environmentMap && scene.environmentMap->enabled && scene.flow && scene.flow->inGameFlag &&
-        active(frontend))scene.environmentMap->CreatePrimitives(frame);
+        active(frontend)) {
+        HP2_PROFILE(kProfileEnvironment);
+        scene.environmentMap->CreatePrimitives(frame);
+    }
+    HP2_STAGE(411);
     frame.AttachSolidPolys(); // PAL1135B8: remap solid chain only.
     if(simulation && simulation->world && std::any_of(views.screens+1,views.screens+4,active)) {
+        HP2_PROFILE(kProfileCars);
         Require(scene.parameters && scene.applicationState && scene.track->Players(),
             "RenderCars damage pass lacks the original race/player owners");
         Require(scene.track->Session(),"Car damage display has no canonical RaceCoordinator");
@@ -3453,6 +3600,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         RenderFrontEndCars(views.screens[i],frame,scene.clock->worldTimeFrames,
             views.presentationLayout,true,false,false,true);
     }
+    HP2_STAGE(412);
     frame.AttachSolidPolys(); // PAL113714 completes the car solid chains.
     // PAL1137CC flushes the shared world alpha list after particles AND cars.
     // OverlayRVMImages1137F4 has its own following solid/alpha flush, before
@@ -3471,6 +3619,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         frame.AttachFog(views);
         frame.AttachDepthOfField(views);
     }
+    HP2_STAGE(413);
     frame.AttachBlackAndWhite(views); // PAL113900, before DisplayFilter113A44.
     // PAL1139F0..113A8C: mask alpha precedes destination-alpha history blend.
     frame.SetZWriteState(0);
@@ -3487,8 +3636,10 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             ecstasyViewSetCurrent(&views,&frontend);
             // PAL113AEC..113B48 disables Z writes around DisplayRVMs, flushes
             // that target-texture polygon, then restores writes before the HUD.
+            HP2_STAGE(414);
             frame.SetZWriteState(0);frame.DisplayRVMs(views,frontend);frame.AttachAlphaPolys();frame.SetZWriteState(1);
             for(std::int32_t layer=15;layer>=0;--layer)renderFlailerLayer(layer);
+            HP2_STAGE(415);
             for(std::int32_t layer=19;layer>=16;--layer)renderFlailerLayer(layer);
             for(std::int32_t layer=28;layer>=25;--layer)renderFlailerLayer(layer);
             // Final113C1C..113C50 visits pPlayersByIndex after the HUD layers
@@ -3505,9 +3656,11 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             }
         }
         if(active(frontend)) {
+            HP2_STAGE(416);
             EcstasyDisplayFrameRate(*scene.ui.resources,render,frontend,frame);
             frame.AttachAlphaPolys();
         }
+        HP2_STAGE(417);
         render.EndFrame();
     } catch(...) {
         // Native allocation/resource errors must not leave Stomper suspended
@@ -3522,6 +3675,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     if(scene.advancePresentation && !scene.deferPresentationUpdates) {
         if(scene.effects)Require(worldParticlesAdvance(&scene.effects->FrameParticles(),scene.clock->realTimeElapsed)==WORLD_SERVICES_OK,
             "FrameEffects lost its original real-time update owner");
+        HP2_STAGE(418);
         frame.AdvanceTextureAnimationsAfterCompletion(*resources,*scene.clock);
     }
     ++views.renderFrameCounter; // PAL11405C/114064/114090 eFrameCounter, not VBlank/GameTime.
@@ -3537,7 +3691,7 @@ void EcstasyFrame::RetireStripAfterCompletion(frontend::FlailerStrip& strip)
 void EcstasyFrame::Seal()
 {
     Require(phase_==Phase::Building,"Graphics frame was already sealed");
-    AttachAlphaPolys();phase_=Phase::Ready;
+    AttachAlphaPolys();HP2_STAGE(437);phase_=Phase::Ready;
 }
 void EcstasyFrame::MarkSubmitted()
 {
@@ -3581,7 +3735,14 @@ void EcstasyFrame::Release() noexcept
         chunk.commands.clear();chunk.animatedStrips.clear();chunk.alphaGroups=0;
     }
     worldPolygons_.clear();
-    for(std::size_t index=0;index<liveParticleGroups_;++index)particleGroups_[index]->clear();
+    // Groups keep their storage for the next frame, but not storage a past smoke burst
+    // grew far beyond this frame's use, and unused groups give theirs back.
+    for(std::size_t index=0;index<particleGroups_.size();++index) {
+        auto& group=*particleGroups_[index];
+        const bool oversized=index>=liveParticleGroups_ || group.capacity()>group.size()*4+64;
+        group.clear();
+        if(oversized && group.capacity())group.shrink_to_fit();
+    }
     liveParticleGroups_=0;
     for(std::size_t index=0;index<liveWorldStrips_;++index)worldStrips_[index]->clear();
     liveWorldStrips_=0;

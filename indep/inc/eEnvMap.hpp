@@ -28,7 +28,9 @@ public:
         std::int32_t applicationState,float realTimeElapsed);
     // Canceled logical captures retain their scheduled faces. A successfully
     // submitted native frame retires exactly the faces that it captured.
-    std::uint32_t PendingCameraFaces() const noexcept {return pendingCameraFaces_;}
+    // Faces whose cameras are enabled for the frame being built (a subset of the pending
+    // faces when nativeEnvironmentFaceBudget limits the work per frame).
+    std::uint32_t PendingCameraFaces() const noexcept {return enabledCameraFaces_;}
     void CompleteCameraCapture(std::uint32_t capturedFaces) noexcept;
     void CreatePrimitives(EcstasyFrame& frame) const;
     const std::array<float,16>& BodyMatrix() const noexcept {return bodyMatrix_;}
@@ -50,7 +52,7 @@ private:
     // image is rendered more than once in one PC frame.
     double scheduleRemainder_{};
     std::uint32_t schedulePhase_{};
-    std::uint32_t pendingCameraFaces_{};
+    std::uint32_t pendingCameraFaces_{},enabledCameraFaces_{},faceCursor_{};
     bool scheduleInitialized_{},previousPrimary_{};
     std::array<float,6> cameraElapsed_{};
     std::array<std::array<EnvironmentReflectionSample,49>,6> samples_{};

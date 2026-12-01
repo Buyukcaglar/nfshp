@@ -50,6 +50,7 @@
 #include <cstring>
 #include <cstdio>
 #include <thread>
+#include "indep/inc/NativeProfile.hpp"
 
 // Native terminal lifetime API in the proven weatherman.cpp definition path.
 // WeatherMan.hpp retains its inherited scope; no new header identity is claimed.
@@ -232,6 +233,7 @@ struct ApplicationRuntime::Storage {
     GameResources& files;NativeApplicationHost& host;
     std::filesystem::path profileDirectory,legacyProfileDirectory;
     GameTime clock{};ReplayIntegerLog joylog{};ApplicationChecksumState checksum{};
+    NativeRefreshClock videoBlanks;
     DemoDiscManager& demo{TheDemoDiscManager};
     CarCinematicServices cameras{};
     std::array<CarCinematicView,4> views{};
@@ -741,9 +743,13 @@ struct ApplicationRuntime::Storage {
     }
     void ServiceFrameResources()
     {
+        HP2_PROFILE(hp2::kProfileResources);
         pendingFrameResources=false;
+        HP2_STAGE(475);
         texturePackRegistry.ServiceReads();
+        HP2_STAGE(476);
         resources->Loader().ServiceResourceLoading();
+        HP2_STAGE(477);
         replayAvailableBytes=host.AvailableMemory();
     }
     void RememberPreparedScene()
@@ -773,9 +779,12 @@ struct ApplicationRuntime::Storage {
         // keeps process-lifetime services; subsequent banks refresh the
         // borrowed pointers above when the frontend is loaded again.
         if(setup.events && !mainMenuBound) {
+            HP2_STAGE(480);
             frontend::BindMainMenuScreen(menus);mainMenuBound=true;
         }
+        HP2_STAGE(481);
         const auto result=frontend::ServiceGameFlow(flow,flowBindings);
+        HP2_STAGE(482);
         if(result.status!=frontend::GameFlowServiceStatus::Complete &&
            result.status!=frontend::GameFlowServiceStatus::PendingRenderCompletion)
             throw std::runtime_error("Original GameFlow failed at "+std::to_string(result.sourceFunction)+
@@ -1030,10 +1039,24 @@ void ApplicationRuntime::Initialize(const std::filesystem::path& configFile)
     ChangeGameFlow(s.flow,1,0);s.initialized=true;
 }
 
+// PS3 bring-up: the last frame stage reached (HP2_STAGE), reported by the host's watchdog.
+#if defined(__PPU__)
+std::atomic<int> hp2MainStage{0},hp2StageDetail{0};
+std::atomic<std::uintptr_t> hp2StackLow{0};
+#endif
+
 bool ApplicationRuntime::Tick()
 {
     using namespace frontend;auto& s=*storage_;Require(s.initialized,"Application frame precedes initialization");
+    HP2_PROFILE(hp2::kProfileTick);
     const auto tickStarted=s.host.FrameTime();
+    if(s.host.RuntimePublishesVideoBlanks()) {
+        const auto nanoseconds=std::chrono::duration_cast<std::chrono::nanoseconds>(
+            tickStarted.time_since_epoch()).count();
+        const auto blanks=s.videoBlanks.Observe(static_cast<std::uint64_t>(nanoseconds),1000000000u,
+            gameTimeGetVideoMode(&s.clock));
+        for(std::uint64_t i=0;i<blanks;++i) {graphicsNotifyPresentationComplete();platformNotifyVideoBlank();}
+    }
     if(!s.frameTimingStarted) {
         s.frameTiming.Reset(tickStarted);s.simulationClock.Reset(tickStarted);
         applicationFrameTiming={};s.frameTimingStarted=true;
@@ -1047,6 +1070,9 @@ bool ApplicationRuntime::Tick()
         s.frameTiming.Reset(resumed);s.simulationClock.Reset(resumed);applicationFrameTiming={};
     }
     auto observed=s.host.FrameTime();
+    // A host that cannot run logical steps at real-time speed would otherwise
+    // only catch up and never present; it gives up the time beyond its limit.
+    s.simulationClock.LimitLag(observed,s.host.MaximumSimulationLag());
     const bool updateDue=s.simulationClock.UpdateDue(observed);
     if(updateDue && s.frame->State()==EcstasyFrame::Phase::Ready)s.InvalidatePreparedScene();
     const bool captureReady=s.frame->State()==EcstasyFrame::Phase::Ready;
@@ -1069,9 +1095,11 @@ bool ApplicationRuntime::Tick()
     std::uint32_t updates=0,captures=0;
     double captureMilliseconds=0.0,sealMilliseconds=0.0;
     if(!captureReady && !reusedPreparation)for(;;) {
+        HP2_STAGE(460);
         advancedPresentation=s.simulationClock.UpdateDue(observed);
         if(advancedPresentation) {
             s.InvalidatePreparedScene();
+            HP2_STAGE(461);
             // The previous logical frame stayed unchanged while additional
             // presentations borrowed it. Retire its post-draw mutations once.
             if(s.pendingClockAdvance) {
@@ -1083,7 +1111,9 @@ bool ApplicationRuntime::Tick()
                 gameTimeAdvanceNativeWorldTime(&s.clock);
                 s.pendingClockAdvance=false;
             }
+            HP2_STAGE(462);
             if(s.memcards)s.memcards->Service();
+            HP2_STAGE(463);
             if(s.launchDisplay)s.profilesOwner.nativeDisplay=*s.launchDisplay;
             const auto& display=s.profilesOwner.nativeDisplay;
             s.host.ApplyDisplaySettings(display.width,display.height,display.fullscreen,display.vsync);
@@ -1091,7 +1121,9 @@ bool ApplicationRuntime::Tick()
             if(s.language.currentLanguage!=s.profilesOwner.currentLanguage)s.language.SetLanguage(s.profilesOwner.currentLanguage);
             const auto* previousSimulation=s.Simulation();
             const bool previouslyInGame=s.flow.inGameFlag!=0;
+            HP2_STAGE(464);
             s.ServiceFlow();
+            HP2_STAGE(465);
             s.host.SetRacePresentation(s.flow.inGameFlag!=0);
             s.RefreshNativeDisplayGeometry();
             if(auto* session=s.Session()) {
@@ -1100,7 +1132,9 @@ bool ApplicationRuntime::Tick()
                 Require(session->result==RC_RESULT_OK,"RaceCoordinator demo timeout failed");
                 Require(raceCoordinatorSendMessage(session,3,0)!=0,"RaceCoordinator frame message failed");
             }
+            HP2_STAGE(466);
             s.ServiceFlow();
+            HP2_STAGE(467);
             auto* simulation=s.Simulation();auto* session=s.Session();
             if(simulation!=previousSimulation || previouslyInGame!=(s.flow.inGameFlag!=0)) {
                 // Loading/retirement is an explicit lifecycle boundary. Its
@@ -1110,11 +1144,13 @@ bool ApplicationRuntime::Tick()
                 s.replayStepSeconds=1.0f/60.0f;
             }
             s.RecordLifecycle(simulation,session);
+            HP2_STAGE(468);
             // PAL12F40C gates the application checksum on the live InGameFlag.
             // World owns the in-race checksum; do not duplicate it or consume a
             // second Joylog channel3 record during the same gameplay frame.
             if(!s.flow.inGameFlag)
                 applicationVerifyJoylogChecksum(s.checksum,s.joylog,simulation,&s.screens,s.flow);
+            HP2_STAGE(469);
             auto* players=s.trackPhase->Players();carFramePlayerDetermineAllInputMaps(players);
             auto* replay=session && session->bindings && session->bindings->replayOwner?&session->bindings->replayOwner->State():nullptr;
             if(replay)replay->owner->DoFancyJoylogDebugging(s.clock,s.joylog);
@@ -1140,6 +1176,7 @@ bool ApplicationRuntime::Tick()
                 gameTimePrepareNativeRealTimestep(&s.clock,elapsed,&s.joylog))!=0,"Native real timestep preparation failed");
             s.scheduledStepQuanta=s.clock.realTimeQuantized>0 ? static_cast<std::uint32_t>(s.clock.realTimeQuantized):60u;
             if(!restoringFrame)s.replayStepSeconds=1.0f/60.0f;
+            HP2_STAGE(10);HP2_PROFILE_SWITCH(hp2::kProfileSimulation);
             if(IsGameFlowPaused(session)) {gameTimeSetWorldElapsed(&s.clock,0.0f);s.GenerateInput(replay);}
             else if(!session) {gameTimeSetWorldElapsed(&s.clock,s.clock.realTimeElapsed);s.GenerateInput(nullptr);}
             else {
@@ -1269,8 +1306,11 @@ bool ApplicationRuntime::Tick()
                     replayManagerEndFrame(replay,&s.clock);
                 }
             }
+            HP2_STAGE(20);HP2_PROFILE_SWITCH(hp2::kProfileMenusCameras);
             s.soundClock.ticks=static_cast<uint32_t>(s.clock.realTimer);
+            HP2_STAGE(21);
             MenuSystemTick(&s.screens);
+            HP2_STAGE(22);
             s.trackPhase->ServicePresentation(s.flow,s.profilesOwner);
             carFramePlayerUpdateNonGameStateAll(players);
             // PAL12F58C..12F5A8 updates the existing RC+2C ReplayScreen after the
@@ -1282,8 +1322,10 @@ bool ApplicationRuntime::Tick()
             // views. C++ dispatch targets the actual owner, never a replacement pose.
             for(auto& screen:s.cameras.screens)if(screen.last)
                 Require(carCinematicAdvanceOwned(screen.last)==CAR_CINEMATIC_OK,"Active camera mover update failed");
+            HP2_STAGE(23);HP2_PROFILE_SWITCH(hp2::kProfileSound);
             s.AudioResult(soundUpdate(s.soundBindings,s.trackPhase->Simulation(),s.speechStream,s.profilesOwner,s.parameters,s.flow,&s.joylog),"Original sound frame");
             if(s.audioOpened)s.AudioResult(s.host.PumpAudio(s.sound),"Physical audio frame");
+            HP2_STAGE(24);HP2_PROFILE_SWITCH(hp2::kProfileTick);
             joystickUpdatePortRumblers(s.input,s.clock);
             for(int32_t port=0;port<2;++port)if(s.input.pendingMotorDirty[port]) {
                 s.host.SetRumble(port,s.input.pendingMotorBytes[port][0],s.input.pendingMotorBytes[port][1]);s.input.pendingMotorDirty[port]=0;
@@ -1297,11 +1339,13 @@ bool ApplicationRuntime::Tick()
                     if(auto* car=simulation->world->carTable[index])
                         if(car->visual)carDriverVisualAdvance(car->visual);
             s.pendingClockAdvance=true;
+            HP2_STAGE(25);
             s.simulationClock.CompleteStep(s.scheduledStepQuanta);
             ++updates;
         }
         // The same observed deadline controls both catch-up and submission.
         // A superseded step still runs ordered display-side state changes.
+        HP2_STAGE(30);
         const bool catchingUp=s.simulationClock.UpdateDue(observed);
         Require(s.frame->State()==EcstasyFrame::Phase::Complete || s.frame->Commands().empty(),"Previous CPU frame capture is still live");
         if(s.frame->State()==EcstasyFrame::Phase::Complete)s.frame->BeginNextFrame();
@@ -1315,9 +1359,12 @@ bool ApplicationRuntime::Tick()
         scene.retainPausedScenery=s.preparedSceneValid && renderSession->state==RC_STATE_PAUSE;
         scene.emitSceneryGeometry=!catchingUp;
         const auto captureStarted=std::chrono::steady_clock::now();
+        HP2_STAGE(40);
         EcstasyDisplayFrame(scene,*s.frame);
         const auto sealStarted=std::chrono::steady_clock::now();
+        HP2_STAGE(41);HP2_PROFILE_SWITCH(hp2::kProfileSeal);
         s.frame->Seal();
+        HP2_STAGE(438);HP2_PROFILE_SWITCH(hp2::kProfileTick);
         const auto sealCompleted=std::chrono::steady_clock::now();
         captureMilliseconds+=std::chrono::duration<double,std::milli>(sealStarted-captureStarted).count();
         sealMilliseconds+=std::chrono::duration<double,std::milli>(sealCompleted-sealStarted).count();
@@ -1325,13 +1372,17 @@ bool ApplicationRuntime::Tick()
         // Bound work per host call while carrying outstanding logical steps
         // forward. This capture cannot take the submission path below.
         if(catchingUp && updates<8u) {
+            HP2_STAGE(470);
             s.InvalidatePreparedScene();
+            HP2_STAGE(471);
             s.ServiceFrameResources();
+            HP2_STAGE(472);
             continue;
         }
         break;
     }
     sourceMeasure.Finish();
+    HP2_STAGE(45);
     const auto capturedUpdateMs=static_cast<double>(s.sourceUpdateTiming.totalNanoseconds-sourceBefore)*1.0e-6;
     const bool simulationBehind=s.simulationClock.UpdateDue(observed);
     if(!reusedPreparation && (simulationBehind || !s.host.PresentationDue(s.host.FrameTime()))) {
@@ -1351,7 +1402,9 @@ bool ApplicationRuntime::Tick()
         return !s.demo.ExitRequested();
     }
     if(!reusedPreparation) {
+        HP2_STAGE(50);HP2_PROFILE_SWITCH(hp2::kProfileSubmit);
         platform::ScopedNativeDuration measure(s.presentationTiming);s.host.SubmitFrame(*s.frame);
+        HP2_PROFILE_SWITCH(hp2::kProfileTick);
     }
     // Native timings have separate clock domains. CPU work includes capture,
     // Gather and recording/submission; waiting and presentation are reported

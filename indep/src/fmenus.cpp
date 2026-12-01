@@ -1324,8 +1324,11 @@ void FlailerScreen::RenderModels(bool advanceState)
         const bool advance=advanceState && ui->advancePresentation;
         ui->advancePresentation=advance;
         ScreenCallbackData data{static_cast<std::uint32_t>(screenId),joystickPort,0,0};
+        HP2_STAGE(422);HP2_STAGE_DETAIL(screenId);
         callback(ScreenMessage::RenderModels,&data);
+        HP2_STAGE(423);
         if(advance)ui->sound->Play(data.sound);
+        HP2_STAGE(424);
     }
 }
 
@@ -1336,7 +1339,13 @@ void FlailerScreenNode::Tick()
 
 void FlailerScreenNode::RenderModels(bool advanceState)
 {
-    for (auto* child=screenRoot.next;child!=&screenRoot;child=child->next) child->RenderModels(advanceState);
+    HP2_STAGE(421);
+    int visited=0;
+    for (auto* child=screenRoot.next;child!=&screenRoot;child=child->next) {
+        HP2_STAGE_DETAIL(++visited);
+        child->RenderModels(advanceState);
+    }
+    (void)visited;
 }
 
 std::uint32_t FlailerScreenNode::GetActiveMenuItem() const
@@ -1348,7 +1357,9 @@ std::uint32_t FlailerScreenNode::GetActiveMenuItem() const
 
 void FlailerScreenList::RenderModels(bool advanceState)
 {
+    HP2_STAGE(420);
     if (active) active->RenderModels(advanceState);
+    HP2_STAGE(425);
 }
 
 } // namespace hp2::frontend

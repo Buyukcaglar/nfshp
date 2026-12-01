@@ -1,0 +1,64 @@
+// RSX fragment program: PS2 texture functions in the engine's 128 = 1.0 colour units,
+// the same rules as the GXM and Vulkan shaders. vMode: x = TFX 0..3, y = alpha test
+// 0/1/2, z = untextured, w = Select Car env-map premultiply. GS "FIX" blends use the
+// RSX constant blend colour, so the alpha written here is always the real one.
+//
+// Written without branches or comparisons on purpose. cgc lowers those to half-precision
+// temporaries (H0..), and on RSX each H register shares bits with an R register; cgcomp
+// maps them as if they were separate, so an H write corrupted the colour output (R0).
+// Selections are lerps by on(), which saturates instead of comparing, so every temporary
+// stays at full precision (step() would still produce H registers). Check with
+// `cgc -profile fp40 hp2_f.fcg`: the output must list no "SHORT TEMP" (H) registers.
+
+// 1 when value > threshold, else 0, for the discrete mode values (0, 1, 2, 3).
+float on(float value, float threshold)
+{
+    return saturate((value - threshold) * 1024.0);
+}
+
+float4 main(float3 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    // PSL1GHT's cgcomp turns perspective correction off for MUL, DIV and DP instructions
+    // (IsPCDisablingInstruction), and an input read that way arrives as value / w. Far
+    // scenery then came out black. Read every input once with an ADD, which keeps the
+    // correction, and compute on those copies only. vExtra.z is a constant 0.
+    const float4 zero = vExtra.zzzz;
+    const float4 extra = vExtra + zero;
+    const float4 colourIn = vColorIn + zero;
+    const float4 modeIn = vModeIn + zero;
+    const float4 vColor = float4(colourIn.rgb, extra.x);
+    const float4 vMode = float4(modeIn.xyz, extra.y);
+
+    const float3 texcoord = vTexcoord + zero.xyz;
+    float4 s = tex2D(uTexture, texcoord.xy / texcoord.z);
+    s.a = s.a * (255.0 / 128.0);
+
+    // Texture functions: 0 modulate, 1 decal, 2 highlight, 3 highlight2.
+    float4 modulate = s * vColor;
+    float4 highlight = float4(s.rgb * vColor.rgb + vColor.a, s.a + vColor.a);
+    float4 highlight2 = float4(highlight.rgb, s.a);
+    float atLeast1 = on(vMode.x, 0.5), atLeast2 = on(vMode.x, 1.5), atLeast3 = on(vMode.x, 2.5);
+    float4 r = lerp(modulate, s, atLeast1);
+    r = lerp(r, highlight, atLeast2);
+    r = lerp(r, highlight2, atLeast3);
+    r = lerp(r, float4(vColor.rgb * (128.0 / 255.0), vColor.a), on(vMode.z, 0.5));
+
+    // Alpha test 1: discard a <= 0. Alpha test 2: discard floor(a*128) <= 48.
+    // clip() discards when its argument is negative; inactive tests pass +1.
+    float test1 = on(vMode.y, 0.5) * (1.0 - on(vMode.y, 1.5));
+    float test2 = on(vMode.y, 1.5);
+    clip(lerp(1.0, r.a - 1.0 / 65536.0, test1));
+    clip(lerp(1.0, floor(clamp(r.a * 128.0, 0.0, 255.0)) - 48.5, test2));
+
+    // Select Car env-map premultiply.
+    float3 source = floor(clamp(r.rgb * 255.0, 0.0, 255.0)) / 255.0;
+    float3 premultiplied = source * (floor(clamp(r.a * 128.0, 0.0, 255.0)) / 128.0);
+    r.rgb = lerp(r.rgb, premultiplied, on(vMode.w, 0.5) * (1.0 - on(vMode.w, 1.5)));
+
+    // Bring-up views (rsx_debug 'C' = 2, 'W' = 3): the colour varying as it arrives, and
+    // the w of three varyings (0.5 grey when they arrive as the exact 1 the vertex program wrote).
+    r = lerp(r, float4(colourIn.rgb * 0.5, 1.0), on(vMode.w, 1.5) * (1.0 - on(vMode.w, 2.5)));
+    r = lerp(r, float4(colourIn.w * 0.5, extra.w * 0.5, modeIn.w * 0.5, 1.0), on(vMode.w, 2.5));
+    return r;
+}

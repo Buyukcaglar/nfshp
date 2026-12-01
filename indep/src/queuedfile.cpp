@@ -90,7 +90,13 @@ void QueuedFileService::BeginRead(QueuedFile& request)
         request.operation_=s.io.Read(file.range,offset,
             request.destination_ ? request.destination_+request.scheduled_ : nullptr,static_cast<std::size_t>(count));
         request.state_=QueuedFileState::Reading;request.scheduled_+=count;
-    } catch (...) {request.state_=QueuedFileState::Failed;}
+    } catch (const std::exception& error) {
+        platform::RecordSessionEvent("queued.read.failed",error.what());
+        request.state_=QueuedFileState::Failed;
+    } catch (...) {
+        platform::RecordSessionEvent("queued.read.failed","non-standard exception");
+        request.state_=QueuedFileState::Failed;
+    }
 }
 
 void QueuedFileService::ObserveRead(QueuedFile& request)

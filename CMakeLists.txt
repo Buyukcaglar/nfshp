@@ -4,7 +4,27 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+if(PS3)
+    # newlib hides C99/POSIX functions (snprintf, trunc, hypot...) under strict ANSI.
+    set(CMAKE_CXX_EXTENSIONS ON)
+    # One TOC for the whole program. With full TOCs the GOT (>64 KB) is split into
+    # several TOC groups, and libgcc's unwinder for this target (unlike Linux's) cannot
+    # restore r2 when a throw crosses groups: the catch block runs with the wrong TOC and
+    # the thread hangs or dies. -mminimal-toc gives each object one TOC slot pointing at
+    # its own address table, so the shared TOC stays well under 64 KB. (This target has
+    # no -mcmodel.)
+    add_compile_options(-mminimal-toc)
+    # Diagnostic build: record the game thread's call chain (src/host/ps3/ps3_trace.cpp)
+    # so a fault, which the retail kernel reports only as a vanished thread, can be located.
+    option(HP2_PS3_FUNCTION_TRACE "Instrument function entry/exit on PS3" OFF)
+    if(HP2_PS3_FUNCTION_TRACE)
+        add_compile_options(-finstrument-functions
+            "-finstrument-functions-exclude-file-list=/usr/local/ps3dev,src/host/ps3/ps3_trace")
+        add_compile_definitions(HP2_PS3_FUNCTION_TRACE=1)
+    endif()
+else()
+    set(CMAKE_CXX_EXTENSIONS OFF)
+endif()
 
 if(MSVC)
     # C++ implementations behind the retained C ABI propagate exceptions.
@@ -248,6 +268,7 @@ target_sources(NFSHP2Engine PRIVATE
 target_sources(NFSHP2Engine PRIVATE
     bsound/src/bDriverLowPS2.cpp
     bsound/src/bDriverPS2.cpp
+    bsound/src/bSoftwareAudio.cpp
     src/logitechwheel.cpp
 )
 
@@ -256,6 +277,10 @@ target_sources(NFSHP2Engine PRIVATE
     indep/src/clans.cpp
     src/texturee.cpp
 )
+
+# API-neutral draw list shared by the console renderers (GXM, RSX). Built on every
+# platform so the PC build keeps it compiling against the engine's frame contract.
+target_sources(NFSHP2Engine PRIVATE src/render/common/draw_list.cpp)
 
 
 # Individually proven native save/database owners.
@@ -337,7 +362,10 @@ if(WIN32 AND HP2_ENABLE_VULKAN)
 endif()
 
 # Standalone resource utility: no renderer, audio runtime or Python dependency.
-add_subdirectory(tools/archive)
+# A desktop tool only; console builds do not include it.
+if(NOT VITA AND NOT PS3)
+    add_subdirectory(tools/archive)
+endif()
 
 # Verification is available only in a development checkout.
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/Development.cmake")
@@ -345,4 +373,92 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/Development.cmake")
     if(HP2_BUILD_TESTS)
         include(tests/Development.cmake)
     endif()
+endif()
+
+# PS Vita application (VitaSDK). Configure with the SDK's vita.toolchain.cmake.
+if(VITA)
+    include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
+    set(HP2_VITA_TITLE_ID "NFHP20001")
+    set(HP2_VITA_VERSION "00.01")
+    add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp)
+    target_compile_options(NFSHP2Vita PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(NFSHP2Vita PRIVATE
+        -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
+        SceGxm_stub SceShaccCg_stub_weak SceAudio_stub SceCtrl_stub SceDisplay_stub ScePower_stub SceAppMgr_stub SceLibKernel_stub SceSysmem_stub
+        # libstdc++ decides whether threads exist from weak pthread symbols;
+        # a static link must pull the whole library in for std::thread to work.
+        -Wl,--whole-archive pthread -Wl,--no-whole-archive m)
+    vita_create_self(eboot.bin NFSHP2Vita UNSAFE)
+    # GXM shaders compiled on a real Vita (ux0:data/nfshp2/shaders) and copied into
+    # the repository ship in the package, so the renderer also runs where the console's
+    # shader compiler is absent (Vita3K, consoles without libshacccg.suprx).
+    file(GLOB HP2_VITA_SHADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/render/gxm/shaders/*.gxp")
+    set(HP2_VITA_SHADER_FILES)
+    foreach(shader IN LISTS HP2_VITA_SHADERS)
+        get_filename_component(shader_name "${shader}" NAME)
+        list(APPEND HP2_VITA_SHADER_FILES FILE "${shader}" "shaders/${shader_name}")
+    endforeach()
+    vita_create_vpk(NFSHP2Vita.vpk ${HP2_VITA_TITLE_ID} eboot.bin
+        VERSION ${HP2_VITA_VERSION}
+        NAME "NFS Hot Pursuit 2"
+        # Home-screen bubble; generated from src/resources/AppIcon.png (128x128, 8-bit palette).
+        FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/resources/vita/icon0.png" sce_sys/icon0.png
+        ${HP2_VITA_SHADER_FILES})
+endif()
+
+# Headless host for regression runs on non-Windows desktops, chiefly big-endian PowerPC
+# Linux under QEMU (cmake/ppc64-linux.toolchain.cmake, tools/ppc64/run_headless.sh).
+if(UNIX AND NOT VITA AND NOT PS3)
+    add_executable(NFSHP2Headless src/host/headless/headless_main.cpp)
+    target_compile_options(NFSHP2Headless PRIVATE -Wall -Wextra -Werror)
+    find_package(Threads REQUIRED)
+    target_link_libraries(NFSHP2Headless PRIVATE
+        -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group Threads::Threads)
+endif()
+
+# PS3 application (ps3toolchain + PSL1GHT inside WSL). Configure with cmake/ps3.toolchain.cmake;
+# tools/ps3/build_ps3_wsl.sh builds it and packages build/ps3/game/NFHP30001.pkg.
+if(PS3)
+    # RSX shader programs: compiled at build time by PSL1GHT's cgcomp (needs the NVIDIA
+    # Cg runtime, Ubuntu package nvidia-cg-toolkit) and embedded as C arrays.
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(HP2_RSX_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/rsx_shaders)
+    set(HP2_RSX_SHADER_HEADERS)
+    foreach(shader hp2_v.vcg hp2_f.fcg hp2_fog_f.fcg)
+        get_filename_component(stem ${shader} NAME_WE)
+        get_filename_component(extension ${shader} EXT)
+        if(extension STREQUAL ".vcg")
+            set(kind -v)
+            set(blob ${HP2_RSX_SHADER_DIR}/${stem}.vpo)
+        else()
+            set(kind -f)
+            set(blob ${HP2_RSX_SHADER_DIR}/${stem}.fpo)
+        endif()
+        add_custom_command(OUTPUT ${HP2_RSX_SHADER_DIR}/${stem}_program.h
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${HP2_RSX_SHADER_DIR}
+            COMMAND $ENV{PS3DEV}/bin/cgcomp ${kind} ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader} ${blob}
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ps3/bin2header.py
+                ${blob} ${HP2_RSX_SHADER_DIR}/${stem}_program.h ${stem}_program
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader} tools/ps3/bin2header.py
+            VERBATIM)
+        list(APPEND HP2_RSX_SHADER_HEADERS ${HP2_RSX_SHADER_DIR}/${stem}_program.h)
+    endforeach()
+    add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c
+        src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/render/rsx/rsx_device.cpp
+        ${HP2_RSX_SHADER_HEADERS})
+    target_include_directories(NFSHP2PS3 PRIVATE ${HP2_RSX_SHADER_DIR})
+    # newlib lacks C99 %zu/%td/%jd; src/host/ps3/ps3_printf.c rewrites them for every caller.
+    target_link_options(NFSHP2PS3 PRIVATE
+        -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
+        -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
+        # Blocks of 1 MB and more get their own lv2 pages (src/host/ps3/ps3_large_alloc.c).
+        -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc)
+    set_target_properties(NFSHP2PS3 PROPERTIES SUFFIX ".elf")
+    target_compile_options(NFSHP2PS3 PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(NFSHP2PS3 PRIVATE
+        -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
+        # libstdc++ decides whether threads exist from weak pthread symbols;
+        # a static link must pull the whole library in for std::thread to work.
+        -Wl,--whole-archive pthread -Wl,--no-whole-archive
+        rsx gcm_sys io sysutil audio rt lv2 m)
 endif()

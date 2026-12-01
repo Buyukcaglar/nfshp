@@ -175,7 +175,7 @@ struct SceneryResources::PausedView {
         std::uint32_t mask{},renderEggs{};
         std::int32_t worldFrames{},applicationState{};
         std::array<int,4> targetState{};
-        bool maximumDetail{};
+        bool maximumDetail{},originalLod{};
         std::array<bool,5> materialState{};
         std::array<std::int32_t,5> reflectionBlend{};
         std::array<float,16> environmentMatrix{},cameraMatrix{};
@@ -187,7 +187,7 @@ struct SceneryResources::PausedView {
 
         auto Values() const noexcept {
             return std::tie(view,target,environment,specular,frontendEnvironment,bindingRevision,
-                mask,renderEggs,worldFrames,applicationState,targetState,maximumDetail,materialState,reflectionBlend,
+                mask,renderEggs,worldFrames,applicationState,targetState,maximumDetail,originalLod,materialState,reflectionBlend,
                 environmentMatrix,cameraMatrix,eye,forward,viewScales,sun,ambient,sunlightDirection,
                 sunlightColor,ambientSearchLimit);
         }
@@ -638,6 +638,7 @@ std::size_t sceneryNativeSelectDetailLod(const SceneryModel& model,
         if(originalPixels>=model.minimumPixels[visibleLod] && model.levels[visibleLod].solid)break;
     if(visibleLod==3)return visibleLod;
     if(nativeRenderSettings().maximumDetail && model.levels[0].solid)return 0;
+    if(nativeRenderSettings().originalLod)return visibleLod;
     const auto detailPixels=nativeDetailLodPixels(originalPixels,
         nativeSceneryDetailDistanceFactor);
     std::size_t lod=0;
@@ -700,6 +701,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         inputs.worldFrames=worldFrames;inputs.applicationState=frame.ApplicationState();
         inputs.targetState={{view.target->id,view.target->width,view.target->height,view.target->opaqueOnly}};
         inputs.maximumDetail=nativeRenderSettings().maximumDetail;
+        inputs.originalLod=nativeRenderSettings().originalLod;
         inputs.materialState={{frame.zWriteEnabled_,frame.dashboardProjection_,frame.inGameMaterials_,
             frame.environmentUpdated_,environmentMappingEnabled!=0}};
         inputs.reflectionBlend=nativeRenderPolicy.reflectionBlend;
@@ -785,6 +787,9 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // PVS list and publishes currentZoneNumber. Workers never visit that list.
     const auto sectionCapacity=distanceScale>1.0f ?
         std::max<std::size_t>(128,loadedSections_.size()+74u):128u;
+    // Watchdog stage details (PS3 profiling): 4100 sections, 4101 tree walk and LOD,
+    // 4102 extended-range dedupe, 4103 light contexts, 4104 strip capture.
+    HP2_STAGE_DETAIL(4100);
     const auto* selectedZone=CollectSections(view,sectionScratch_,sectionCapacity,&nativeRenderStatistics_.sourceSections);
     const auto sourceSections=nativeRenderStatistics_.sourceSections;
     nativeRenderStatistics_.extendedSections=sectionScratch_.size()-sourceSections;
@@ -844,7 +849,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             const bool canPromote=lod>0 && lod<3 && model.levels[0].solid;
             // View1 retains the full hysteresis history. Other views need
             // the distance test only when it could select the finer LOD.
-            if(viewId==1 || canPromote) {
+            if(!nativeRenderSettings().originalLod && (viewId==1 || canPromote)) {
                 const bool wasNear=viewId==1 && nearState[index]!=0;
                 const bool near=sceneryNativeNearDetailState(
                     sceneryNativeDistanceSquaredXY(instance,camera.eye),wasNear) ||
@@ -899,6 +904,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             }
         }
     };
+    HP2_STAGE_DETAIL(4101);
     if(preparationWork<512 || validSections<2 || NativeSceneEffectiveHardwareConcurrency()<2) {
         // Preserve direct owner execution for a small workload or one CPU:
         // no chunk copies, thread wakeups or temporary hysteresis arrays.
@@ -961,6 +967,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             draws.insert(draws.end(),chunk.draws.begin(),chunk.draws.end());
         }
     }
+    HP2_STAGE_DETAIL(4102);
     nativeRenderStatistics_.drawnInstances=draws.size();
     if(extendedRange) {
         const auto alreadyPresent=[&](const RenderDraw& draw) {
@@ -1023,6 +1030,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     }
     // StuffScenery publishes in the exact leaf traversal order. Fully inside
     // entries set eModel flag4; intersecting entries use strip-level culling.
+    HP2_STAGE_DETAIL(4103);
     std::optional<SceneLightContext> worldContext;
     const auto cpus=NativeSceneEffectiveHardwareConcurrency();
     const bool prepareInParallel=draws.size()>=128 && cpus>1;
@@ -1087,6 +1095,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             nullptr,true,prepared);
     };
 
+    HP2_STAGE_DETAIL(4104);
     for(std::size_t first=0;first<draws.size();) {
         if(!prepareInParallel || !stripVisibilityScratch_[first].solid ||
             stripVisibilityScratch_[first].solid!=draws[first].model->solid) {

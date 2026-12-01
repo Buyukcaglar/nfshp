@@ -171,15 +171,27 @@ void EnvironmentMap::UpdateCameras(const float viewEye[3],const float reflection
     }
     previousPrimary_=primary;
     if(nativeRenderSettings().reflections)due.fill(true);
+    if(!nativeEnvironmentFacesSupported) {due.fill(false);pendingCameraFaces_=0;enabledCameraFaces_=0;}
     // Several logical updates can precede one displayed frame. Keep the
     // union until native submission succeeds; replacing this mask on each
     // update can permanently skip alternating faces at30FPS with60Hz logic.
     for(std::size_t face=0;face<6;++face)
         if(due[face])pendingCameraFaces_|=std::uint32_t{1}<<face;
+    enabledCameraFaces_=pendingCameraFaces_;
+    if(nativeEnvironmentFaceBudget) {
+        // Host budget: take pending faces in turn; the rest stay pending.
+        std::uint32_t mask=0,kept=0;
+        for(std::uint32_t step=0;step<6 && kept<nativeEnvironmentFaceBudget;++step) {
+            const auto face=(faceCursor_+step)%6u;
+            if(!(pendingCameraFaces_&(1u<<face)))continue;
+            mask|=1u<<face;++kept;faceCursor_=(face+1u)%6u;
+        }
+        enabledCameraFaces_=mask;
+    }
     for(std::size_t face=0;face<6;++face) {
         cameraElapsed_[face]+=realTimeElapsed;
         auto& view=views_.screens[face+4];
-        view.enabled=static_cast<std::uint8_t>((pendingCameraFaces_&(std::uint32_t{1}<<face))!=0);
+        view.enabled=static_cast<std::uint8_t>((enabledCameraFaces_&(std::uint32_t{1}<<face))!=0);
         if(!view.view)continue;
         // Face2 additionally supplies the body's current environment matrix;
         // it must follow the car even between texture refresh intervals.

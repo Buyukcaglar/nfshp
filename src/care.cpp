@@ -85,8 +85,8 @@ std::size_t carRenderNativeDetailLod(const EditorMarkerModel* models,
 {
     if(hp2::nativeRenderSettings().maximumDetail)return 0;
     constexpr float minimumPixels[4]={120.0f,45.0f,20.0f,0.0f}; // PAL2AD0E8
-    const auto detailPixels=hp2::nativeDetailLodPixels(originalPixels,
-        hp2::nativeVehicleDetailDistanceFactor);
+    const auto detailPixels=hp2::nativeRenderSettings().originalLod ? originalPixels :
+        hp2::nativeDetailLodPixels(originalPixels,hp2::nativeVehicleDetailDistanceFactor);
     std::size_t lod=0;
     while(lod<3 && static_cast<float>(detailPixels)<minimumPixels[lod] &&
         models[lod+1].solid)++lod;
@@ -1437,8 +1437,10 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
             eMulMatrix(world.data(),local,drawTransform);
             wheelLighting[wheel]=lightContexts.Setup(world.data(),view.matrices.worldToView,
                 view.view->current.eye,view,applicationState);
-            submitted+=frame.RenderModel(render.models[4+wheelLod*2+(wheel>=2 ? 1:0)],world.data(),
+            auto& wheelModel=render.models[4+wheelLod*2+(wheel>=2 ? 1:0)];
+            const auto wheelStrips=frame.RenderModel(wheelModel,world.data(),
                 view,environmentFlags|sourceFlags,1.0f,worldFrames,&wheelLighting[wheel]);
+            submitted+=wheelStrips;
         }
         // PAL123024..1231B0: blur is an additional authored wheel model,
         // not a substitute mesh. Reuse each wheel's calculated matrix/light

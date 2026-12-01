@@ -6,9 +6,19 @@
 #include <cstdint>
 
 namespace hp2 {
+// The PC keeps finer scenery and vehicle meshes further away than the PS2 did, and the
+// finest mesh of any building near the camera (Ecstasy.hpp: nativeSceneryDetailDistanceFactor,
+// nativeVehicleDetailDistanceFactor, nativeSceneryHighDetailSurfaceDistance). The PS3 uses the
+// PS2's own LOD thresholds instead: those meshes cost capture, lighting and draw time it lacks.
+#if defined(__PPU__)
+inline constexpr bool kOriginalLodDefault = true;
+#else
+inline constexpr bool kOriginalLodDefault = false;
+#endif
 struct NativeRenderSettings {
     float drawDistanceScale{1.0f};       // World views: 1..4 times authored visibility.
     bool maximumDetail{};
+    bool originalLod{kOriginalLodDefault}; // PS2 LOD thresholds, no PC detail boost (above)
     std::int32_t reflections{},brightness{},contrast{100},gamma{100};
     float mirrorDistanceScale{1.0f};     // Rear view only: 0.5..4 times authored visibility.
 };
@@ -32,6 +42,14 @@ inline const NativeRenderSettings& nativeRenderSettings() noexcept
 {
     return nativeRenderSettingsStorage;
 }
+
+// Host capability, not a user setting: false when the renderer cannot draw the six
+// environment-cube faces (render targets 8..13), so the game does not build them.
+inline bool nativeEnvironmentFacesSupported=true;
+// Host capability: at most this many environment faces are rendered per frame (0 = no
+// limit). Faces that are due but not rendered stay pending and are taken in turn, so a
+// slow host refreshes the reflection gradually instead of rendering six extra views.
+inline std::uint32_t nativeEnvironmentFaceBudget=0;
 inline float nativeViewDistanceScale(std::int32_t viewId) noexcept
 {
     return viewId==3 ? nativeRenderSettings().mirrorDistanceScale :

@@ -808,7 +808,7 @@ static std::size_t nisRenderHandProp(CarLiveReplayContext& context,
     eMulVector3(root,rotation,translation);
     for(std::size_t axis=0;axis<3;++axis)world[12+axis]+=root[axis];
     world[15]=1.0f;
-    std::memcpy(inverseBind,tree->authoredNodes+bone*96,sizeof(inverseBind));
+    hp2::ReadF32Array(inverseBind,tree->authoredNodes+bone*96,16);
     carCameraInvertRigidTransform(bind,inverseBind);
     motionMatrixTranslate(bind,bind,nisHandOffsets[hand]);
     eMulMatrix(handMatrix,bind,posed[bone].data());

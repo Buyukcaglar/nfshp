@@ -1,0 +1,29 @@
+// RSX fragment program for the PS2 depth-palette passes (fog, TFX 5): the colour of each
+// pixel comes from a 256-entry palette indexed by that pixel's depth, then the GS blend of
+// the pass mixes it into the frame. Same rule as the Vulkan shader (src/ecstasy/ecstasye.cpp,
+// textureFunction 5): sourceDepth = round((1 - depth) * S), index = min(sourceDepth >> 8, 255),
+// with S = 16777215 for Z24 targets and 65535 for Z16 ones.
+//
+// uDepth is the live Z24S8 depth buffer read as A8R8G8B8: each texel word is
+// depth24 << 8 | stencil, so A, R, G hold the depth bytes from high to low. uPalette is the
+// pass palette, 256x1 A8R8G8B8 with the engine's raw alpha (128 = 1.0).
+// vTexcoord.xy is the depth texel of this pixel (the pass quad has w = 1); vMode.x is S.
+// No branches or comparisons, for the same reason as hp2_f.fcg (half-precision temporaries).
+float4 main(float3 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1, float4 vMode : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uDepth, uniform sampler2D uPalette) : COLOR
+{
+    // Read the input with an ADD: cgcomp drops perspective correction for MUL/DIV reads
+    // (see hp2_f.fcg). The pass quad has w = 1, so this only keeps the two programs alike.
+    const float4 mode = vMode + vExtra.zzzz;
+    const float3 texcoord = vTexcoord + vExtra.zzz;
+    const float4 d = tex2D(uDepth, texcoord.xy / texcoord.z);
+    const float depth24 = floor(d.a * 255.0 + 0.5) * 65536.0 + floor(d.r * 255.0 + 0.5) * 256.0 +
+        floor(d.g * 255.0 + 0.5);
+    // (16777215 - depth24) is an exact integer in fp32; scaling after the subtraction keeps
+    // the far end (where the palette changes) exact instead of losing it in 1 - depth.
+    const float source = floor((16777215.0 - depth24) * (mode.x / 16777215.0) + 0.5);
+    const float index = min(floor(source / 256.0), 255.0);
+    float4 p = tex2D(uPalette, float2((index + 0.5) / 256.0, 0.5));
+    p.a = p.a * (255.0 / 128.0);
+    return p;
+}

@@ -202,7 +202,7 @@ public:
         auto& ui=Ui();
         const auto caretIndex=std::min(editPosition_,limit_-1);
         for (std::int32_t i=0;i<limit_;++i) {
-            char objectName[16];std::snprintf(objectName,sizeof(objectName),"P%dC%d",player_+1,i+1);
+            char objectName[32];std::snprintf(objectName,sizeof(objectName),"P%dC%d",player_+1,i+1);
             const auto key=extendedName_?ProfileCell(i):hashString(objectName);
             ui.resources->Printf(screen_,key,"%c",edit_[static_cast<std::size_t>(i)]);
             auto* object=ui.resources->FindObject(screen_,key);

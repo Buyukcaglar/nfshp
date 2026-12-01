@@ -7,6 +7,7 @@
 #include "Fred.hpp"
 #include "indep/inc/Player.hpp"
 #include "indep/inc/EventTree.hpp"
+#include "indep/inc/CarSounds.hpp"
 #include "indep/inc/DemoModeReplay.hpp"
 #include "indep/inc/GameFlow.hpp"
 #include "indep/inc/CarDriver.hpp"
@@ -1118,6 +1119,9 @@ void FrontendPlayerManager::GetOptionsSetFromRace(const CarFramePlayerRegistry& 
     displaySettings=parameters.runtimeSettings->display;
     // GetOptionsFromGame1EEF60(forceMusicList=0) does not rebuild the song
     // catalogue. It captures seven actual mixer values and the audio mode.
+    // Without a running audio system the mixer holds no player choices, and
+    // capturing it would overwrite the saved volumes with silence.
+    if(!carSoundGlobals.policy.audioSystemEnabled)return;
     constexpr std::array<std::uint32_t,7> categories{{5,4,0,1,2,3,6}};
     for(std::size_t index=0;index<categories.size();++index)
         musicSettings.savedVolumes[index]=sounds.audio->library->GetCategoryVolume(categories[index]);

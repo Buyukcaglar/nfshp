@@ -28,6 +28,7 @@
 #include "indep/inc/RealDriver.hpp"
 #include "indep/inc/TerrainEffects.hpp"
 #include "indep/inc/Scenery.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/CameraMover.hpp"
 #include "indep/inc/Chopper.hpp"
 #include "bware/inc/bWare.hpp"
@@ -283,6 +284,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     if (!worldSimulationValidBinding(simulation)) return WORLD_SIMULATION_INVALID_BINDING;
     if (!worldSimulationValidCars(simulation)) return simulation->result = WORLD_SIMULATION_INVALID_CAR_TABLE;
     if (!isfinite(elapsed) || elapsed < 0.0f) return simulation->result = WORLD_SIMULATION_INVALID_BINDING;
+    HP2_PROFILE(hp2::kProfileSimulation);
     World* world = simulation->world;
     CollisionSystem* collisions = simulation->collisions;
     simulation->result = WORLD_SIMULATION_OK;
@@ -310,11 +312,13 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
             world->playerTrackDistances[seat] = 9999999.0f;
         }
     }
+    HP2_PROFILE_SWITCH(hp2::kProfileTrafficPursuit);
     if (simulation->traffic && trafficSchedulerUpdate(simulation->traffic, elapsed) != WORLD_SERVICES_OK)
         return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
     if (pursuitManagerPreThink(simulation->pursuitServices) != WORLD_SERVICES_OK)
         return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
 
+    HP2_PROFILE_SWITCH(hp2::kProfileThink);
     for (int32_t index = 0; index < world->secondGroupEnd - world->firstGroupEnd; ++index)
         if (worldSimulationThinkCar(simulation, world->firstGroupEnd + index, elapsed) != WORLD_SIMULATION_OK) return simulation->result;
     for (int32_t index = 0; index < world->totalCars - world->thirdGroupEnd; ++index)
@@ -324,6 +328,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     for (int32_t index = 0; index < world->thirdGroupEnd - world->secondGroupEnd; ++index)
         if (worldSimulationThinkCar(simulation, world->secondGroupEnd + index, elapsed) != WORLD_SIMULATION_OK) return simulation->result;
 
+    HP2_PROFILE_SWITCH(hp2::kProfileDrive);
     for (int32_t index = 0; index < world->firstGroupEnd; ++index)
         if (carFrameSetupForceFeedback(simulation->frames[index]) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
@@ -338,16 +343,20 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     if (collisions->result != COLLISION_SYSTEM_OK)
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
 
+    HP2_PROFILE_SWITCH(hp2::kProfilePreStep);
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePreStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
+    HP2_PROFILE_SWITCH(hp2::kProfileCollision);
     if (worldServicesAdvanceParticipants(collisions, elapsed) != COLLISION_SYSTEM_OK ||
         collisionSystemStep(collisions, elapsed) != COLLISION_SYSTEM_OK)
         return simulation->result = WORLD_SIMULATION_COLLISION_FAILURE;
+    HP2_PROFILE_SWITCH(hp2::kProfilePostStep);
     for (int32_t index = 0; index < world->totalCars; ++index)
         if (carFramePostStep(simulation->frames[index], elapsed) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
 
+    HP2_PROFILE_SWITCH(hp2::kProfileInteraction);
     worldSimulationResetContactElapsed(simulation);
     for (int32_t index = 0; index < world->totalCars; ++index) {
         if (worldGetDistanceToClosestPlayer3D(world, world->carTable[index]->position) < 100.0f &&
@@ -362,8 +371,10 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
                 return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
         }
     }
+    HP2_PROFILE_SWITCH(hp2::kProfileParticleAdvance);
     if (worldParticlesAdvance(simulation->particles, elapsed) != WORLD_SERVICES_OK)
         return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+    HP2_PROFILE_SWITCH(hp2::kProfileSurfaceEffects);
     for (int32_t index = 0; index < world->totalCars; ++index) {
         const float distance = worldGetDistanceToClosestPlayer3D(world, world->carTable[index]->position);
         CarMovement* movement = carFrameMovement(simulation->frames[index]);
@@ -376,6 +387,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
      * PAL12A158/1D9B60/1B52D0 are likewise exact empty tails. The separate
      * authoring editor is handled separately below: its mode3 is a live
      * Drive-camera/input producer, not an empty presentation tail. */
+    HP2_PROFILE_SWITCH(hp2::kProfileEventsRace);
     if (worldEventsDispatch(simulation->events) != WORLD_SERVICES_OK)
         return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
     worldSortCarList(world);
@@ -390,6 +402,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
     if(simulation->editor && simulation->editor->mode==3 &&
         trackRouteEditorTickCamera(simulation->editor)!=TRACK_ROUTE_EDITOR_OK)
         return simulation->result=WORLD_SIMULATION_SERVICE_FAILURE;
+    HP2_PROFILE_SWITCH(hp2::kProfileInspect);
     if(!worldInspectReplayState(world,simulation->clock,&simulation->stateFailure)) {
         simulation->failedCar=simulation->stateFailure.car;
         return simulation->result=WORLD_SIMULATION_NONFINITE_STATE;
