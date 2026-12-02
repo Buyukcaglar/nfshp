@@ -55,6 +55,13 @@ struct DrawBatch {
     std::uint8_t textureFunction{};     // GS TFX 0 modulate, 1 decal, 2 highlight, 3 highlight2
     std::uint8_t alphaTest{};           // 0 off, 1 discard a==0, 2 discard a <= 48/128
     std::int8_t minification{};         // -1 UI (linear, level 0), otherwise descriptor 0x70
+    // PS2 GS mip level of detail (TEX1), filled in only with DrawListOptions::textureLod
+    // (else 0): LOD = lodScale * log2(1 / |Q|) + lodK, the rule the PC renderer applies. Q is
+    // textureQScale / w for draws with a Q scale (3D views), else the interpolated q of uvq
+    // (screen packets carry Q there). LOD <= 0 magnifies; 0 for UI (minification -1).
+    float lodScale{};                   // 2^L (descriptor 0x71); 1 for sampled targets
+    float lodK{};                       // K in levels: descriptor 0x72, a solid strip's autoK, 0 for world draws
+    float textureQScale{};              // EcstasyDrawCommand::textureQScale
     bool depthTest{};
     bool depthWrite{};
     bool untextured{};
@@ -138,6 +145,9 @@ struct DrawListOptions {
     // Each resident strip gets its own transform and lighting, even when the previous strips
     // already prepared the same ones (A/B of the sharing).
     bool unsharedResidentState{};
+    // Fill in DrawBatch::lodScale, lodK and textureQScale (backends that sample the authored
+    // mip levels with the PS2 level-of-detail rule).
+    bool textureLod{};
 };
 
 struct DrawListStatistics {

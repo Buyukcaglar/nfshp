@@ -119,6 +119,7 @@ struct RsxDevice::Impl {
     u32* fragmentUcode{};
     u32 fragmentOffset{};
     const rsxProgramConst* modeConstant{};
+    const rsxProgramConst* lodConstant{}; // uLod: the PS2 mip level of detail (DrawBatch::lodScale)
     // Resident solid strips: the vertex program's transform/lighting constants (uResident,
     // uColumn0..3, uUnit, uLight, uAmbient, uDiffuse0..2, uDirection0..2) and each strip's
     // vertices and indices, kept in RSX memory until its vertex revision changes.
@@ -194,10 +195,15 @@ struct RsxDevice::Impl {
     unsigned textureBytes{};
     std::vector<std::uint8_t> textureStaging; // cached memory: RSX memory is written only by memcpy
     unsigned reuploadLogs{};                  // rsx.reupload lines left this period
+    unsigned mipFailureLogs{8};               // rsx.mip_failed lines left
+    std::vector<u32> swizzleX, swizzleY;      // Upload: swizzled offset bits of each column and row
     Texture white;
 
     std::string screenshotPath;
     std::string debugFlags; // bring-up switches from USRDIR/rsx_debug.txt
+    // rsx_debug P: textures as before the mip chains (level 0 only, linear layout), for A/B.
+    // Changing it drops every texture; each is uploaded again in the other layout when used.
+    bool linearTextures{};
     // M: Seal moves the commands into draw order (instead of the draw list following the
     // frame's index order). Read by the game thread before each Seal, hence atomic.
     std::atomic<bool> materializeOrder{false};
@@ -284,6 +290,7 @@ struct RsxDevice::Impl {
     bool EnsureOffscreen(int id, int targetWidth, int targetHeight);
     void Flip();
     bool Upload(const TextureInfo& texture, Texture& entry);
+    void DropTextures();
     void Evict(unsigned needed);
     Texture* ResolveTexture(const TextureInfo& texture);
     void BindTexture(const Texture& texture, bool interfaceFilter);
@@ -436,6 +443,7 @@ void RsxDevice::Impl::Initialize()
     }
     materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
     ApplyBoundsMode();
+    linearTextures = debugFlags.find('P') != std::string::npos;
     threaded = debugFlags.find('S') == std::string::npos; // S: render on the game thread
     ConfigureVideo();
 
@@ -476,6 +484,7 @@ void RsxDevice::Impl::Initialize()
         static_cast<const std::uint8_t*>(fragmentSource) + fragmentSize);
     rsxAddressToOffset(fragmentUcode, &fragmentOffset);
     modeConstant = rsxVertexProgramGetConst(vertexProgram, "uMode");
+    lodConstant = rsxVertexProgramGetConst(vertexProgram, "uLod");
     static const char* const residentNames[kResidentConstants] = {"uResident", "uColumn0", "uColumn1", "uColumn2",
         "uColumn3", "uUnit", "uLight", "uAmbient", "uDiffuse0", "uDiffuse1", "uDiffuse2", "uDirection0", "uDirection1",
         "uDirection2", "uSpecular0", "uSpecular1", "uSpecular2", "uEye", "uShine", "uShine2", "uReflect", "uEnvironment0",
@@ -491,8 +500,8 @@ void RsxDevice::Impl::Initialize()
     const auto* texcoord = rsxVertexProgramGetAttrib(vertexProgram, "aTexcoord");
     const auto* colour = rsxVertexProgramGetAttrib(vertexProgram, "aColor");
     const auto* sampler = rsxFragmentProgramGetAttrib(fragmentProgram, "uTexture");
-    if (!modeConstant || !position || !texcoord || !colour || !sampler)
-        throw std::runtime_error("RSX programs lack their inputs (uMode, aPosition, aTexcoord, aColor, uTexture)");
+    if (!modeConstant || !lodConstant || !position || !texcoord || !colour || !sampler)
+        throw std::runtime_error("RSX programs lack their inputs (uMode, uLod, aPosition, aTexcoord, aColor, uTexture)");
     positionAttribute = static_cast<u8>(position->index);
     texcoordAttribute = static_cast<u8>(texcoord->index);
     colorAttribute = static_cast<u8>(colour->index);
@@ -725,6 +734,15 @@ void RsxDevice::Impl::Evict(unsigned needed)
     }
 }
 
+void RsxDevice::Impl::DropTextures()
+{
+    EnsureGpuIdle();
+    for (auto& entry : textures)
+        if (entry.second.memory) rsxFree(entry.second.memory);
+    textures.clear();
+    textureBytes = 0;
+}
+
 void RsxDevice::Impl::EnsureGpuIdle()
 {
     if (gpuIdle) return;
@@ -786,13 +804,46 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     EnsureGpuIdle(); // frees, evicts and writes texture memory
     const auto* wire = texture.descriptor->authoredRecord;
     const auto baseBytes = static_cast<std::size_t>(ReadU32(wire + 0x44));
+    // The authored mip chain (descriptor 0x6E: levels - 1), as the PC renderer uploads it
+    // (DecodeTextureUpload): each level follows the previous one in the source, a quarter of
+    // its size. The RSX samples mip levels only from swizzled textures. rsx_debug P: level 0
+    // in the linear layout, the upload before the mip chains.
+    const unsigned authoredLevels = linearTextures ? 1u : std::min(static_cast<unsigned>(wire[0x6e]) + 1u, 7u);
+    std::array<std::vector<std::uint8_t>, 7> rgba;
     std::uint32_t textureWidth{}, textureHeight{};
-    const auto rgba = DecodeTextureMipRgba(texture, 0, 0, baseBytes, textureWidth, textureHeight, true);
+    rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, textureWidth, textureHeight, true);
     if (!textureWidth || !textureHeight || textureWidth > 4096 || textureHeight > 4096 ||
-        rgba.size() < static_cast<std::size_t>(textureWidth) * textureHeight * 4)
+        rgba[0].size() < static_cast<std::size_t>(textureWidth) * textureHeight * 4)
         return false;
-    const unsigned pitch = AlignUp(textureWidth * 4, 64);
-    const unsigned bytes = pitch * textureHeight;
+    unsigned levels = 1;
+    for (std::size_t sourceOffset = baseBytes; levels < authoredLevels; ++levels) {
+        const auto bytes = baseBytes >> (2u * levels);
+        std::uint32_t w{}, h{};
+        try {
+            rgba[levels] = DecodeTextureMipRgba(texture, levels, sourceOffset, bytes, w, h, true);
+        } catch (const std::exception& error) {
+            if (mipFailureLogs) {
+                --mipFailureLogs;
+                char detail[192];
+                std::snprintf(detail, sizeof(detail), "texture=%p level=%u of %u: %s", static_cast<const void*>(&texture),
+                    levels, authoredLevels, error.what());
+                log("rsx.mip_failed", detail);
+            }
+            break;
+        }
+        if (w != (textureWidth >> levels) || h != (textureHeight >> levels) || !w || !h ||
+            rgba[levels].size() < static_cast<std::size_t>(w) * h * 4)
+            break;
+        sourceOffset += bytes;
+    }
+    const bool swizzled = !linearTextures;
+    const unsigned pitch = swizzled ? textureWidth * 4 : AlignUp(textureWidth * 4, 64);
+    std::array<unsigned, 7> levelOffset{};
+    unsigned bytes = 0;
+    for (unsigned level = 0; level < levels; ++level) {
+        levelOffset[level] = bytes; // swizzled levels follow each other unpadded
+        bytes += swizzled ? (textureWidth >> level) * (textureHeight >> level) * 4u : pitch * textureHeight;
+    }
     if (entry.bytes != bytes || !entry.memory) {
         if (entry.memory) {
             rsxFree(entry.memory);
@@ -813,27 +864,58 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     }
     // A8R8G8B8 is one big-endian word per texel: bytes A, R, G, B. Built in cached memory:
     // the PPU maps RSX memory uncached, where four byte stores per texel are very slow.
+    // Swizzled: the low bits of x and y interleaved (x in the even bits), then the remaining
+    // high bits of the longer side.
     textureStaging.resize(bytes);
-    for (std::uint32_t row = 0; row < textureHeight; ++row) {
-        const auto* in = rgba.data() + static_cast<std::size_t>(row) * textureWidth * 4;
-        auto* out = textureStaging.data() + static_cast<std::size_t>(row) * pitch;
-        for (std::uint32_t x = 0; x < textureWidth; ++x, in += 4, out += 4) {
-            out[0] = in[3];
-            out[1] = in[0];
-            out[2] = in[1];
-            out[3] = in[2];
+    for (unsigned level = 0; level < levels; ++level) {
+        const std::uint32_t w = textureWidth >> level, h = textureHeight >> level;
+        if (swizzled) {
+            unsigned logW = 0, logH = 0;
+            while ((1u << logW) < w) ++logW;
+            while ((1u << logH) < h) ++logH;
+            const unsigned shared = std::min(logW, logH);
+            const auto spread = [shared](std::vector<u32>& table, std::uint32_t size, unsigned shift) {
+                table.resize(size);
+                for (std::uint32_t v = 0; v < size; ++v) {
+                    u32 bits = (v >> shared) << (2u * shared);
+                    for (unsigned bit = 0; bit < shared; ++bit) bits |= ((v >> bit) & 1u) << (2u * bit + shift);
+                    table[v] = bits;
+                }
+            };
+            spread(swizzleX, w, 0);
+            spread(swizzleY, h, 1);
+        }
+        auto* base = textureStaging.data() + levelOffset[level];
+        for (std::uint32_t row = 0; row < h; ++row) {
+            const auto* in = rgba[level].data() + static_cast<std::size_t>(row) * w * 4;
+            for (std::uint32_t x = 0; x < w; ++x, in += 4) {
+                auto* out = base + (swizzled ? static_cast<std::size_t>(swizzleX[x] | swizzleY[row]) * 4
+                                             : static_cast<std::size_t>(row) * pitch + x * 4);
+                out[0] = in[3];
+                out[1] = in[0];
+                out[2] = in[1];
+                out[3] = in[2];
+            }
         }
     }
     std::memcpy(entry.memory, textureStaging.data(), bytes);
     u32 offset = 0;
     rsxAddressToOffset(entry.memory, &offset);
     entry.gcm = white.gcm;
+    entry.gcm.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | (swizzled ? GCM_TEXTURE_FORMAT_SWZ : GCM_TEXTURE_FORMAT_LIN);
+    entry.gcm.mipmap = static_cast<u8>(levels);
     entry.gcm.width = static_cast<u16>(textureWidth);
     entry.gcm.height = static_cast<u16>(textureHeight);
     entry.gcm.pitch = pitch;
     entry.gcm.offset = offset;
+    // GS MMIN (descriptor 0x70): 0 nearest, 1 linear; 2..5 nearest or linear texels with the
+    // nearest or two blended levels, in the order of the GL filters of the same names.
     const auto minification = wire[0x70];
-    entry.minFilter = (minification == 1 || minification >= 4) ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
+    static constexpr u8 kMipFilters[4] = {GCM_TEXTURE_NEAREST_MIPMAP_NEAREST, GCM_TEXTURE_NEAREST_MIPMAP_LINEAR,
+        GCM_TEXTURE_LINEAR_MIPMAP_NEAREST, GCM_TEXTURE_LINEAR_MIPMAP_LINEAR};
+    entry.minFilter = levels > 1 && minification >= 2 && minification <= 5 ? kMipFilters[minification - 2]
+        : (minification == 1 || minification >= 4)                     ? GCM_TEXTURE_LINEAR
+                                                                        : GCM_TEXTURE_NEAREST;
     entry.magFilter = wire[0x6f] ? GCM_TEXTURE_LINEAR : GCM_TEXTURE_NEAREST;
     entry.wrapS = (wire[0x4c] & 1u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
     entry.wrapT = (wire[0x4c] & 2u) ? GCM_TEXTURE_REPEAT : GCM_TEXTURE_CLAMP_TO_EDGE;
@@ -1128,6 +1210,11 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             debugFlags = text;
             materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
             ApplyBoundsMode();
+            const bool linear = debugFlags.find('P') != std::string::npos;
+            if (linear != linearTextures) {
+                linearTextures = linear;
+                DropTextures();
+            }
             char detail[64];
             std::snprintf(detail, sizeof(detail), "frame=%llu flags=%s", static_cast<unsigned long long>(frameNumber),
                 debugFlags.c_str());
@@ -1149,6 +1236,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     options.residentSolidStrips = debugFlags.find('R') == std::string::npos; // R: CPU path (bring-up)
     options.residentGeneration = residentGeneration;
     options.unsharedResidentState = debugFlags.find('H') != std::string::npos; // H: A/B, no shared transforms/lighting
+    options.textureLod = true;
     if (!builderConfigured) {
         builder.KeepPartsSeparate(true);
         builderConfigured = true;
@@ -1453,6 +1541,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
           const Texture* boundTexture = nullptr;
           bool boundInterface = false;
           std::array<float, 4> boundMode{{-1.0f, -1.0f, -1.0f, -1.0f}}; // never a real mode
+          std::array<float, 4> boundLod{{-1.0f, -1.0f, -1.0f, -1.0f}};
         for (std::size_t i = 0; i < batches.size(); ++i) {
             const auto& batch = batches[i];
             if (batch.target != pass) continue;
@@ -1600,6 +1689,19 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             if (mode != boundMode) {
                 rsxSetVertexProgramParameter(context, vertexProgram, modeConstant, mode.data());
                 boundMode = mode;
+            }
+            // The GS level of detail, (log2(1/|Q|) << L) + K: Q = T / w with a Q scale T (3D
+            // views), so L*log2|w| - L*log2|T| + K; else the texture q. 0 for UI: level 0, magnified.
+            std::array<float, 4> lod{};
+            if (batch.lodScale > 0.0f && batch.textureQScale != 0.0f) {
+                const float log2Scale = static_cast<float>(std::log(std::fabs(batch.textureQScale)) * 1.4426950408889634);
+                lod = {{batch.lodScale, 0.0f, batch.lodK - batch.lodScale * log2Scale, 0.0f}};
+            } else if (batch.lodScale > 0.0f) {
+                lod = {{0.0f, -batch.lodScale, batch.lodK, 0.0f}};
+            }
+            if (lod != boundLod) {
+                rsxSetVertexProgramParameter(context, vertexProgram, lodConstant, lod.data());
+                boundLod = lod;
             }
             useResident(batch.resident >= 0);
             if (batch.resident >= 0) setResidentConstants(residents[static_cast<std::size_t>(batch.resident)]);
@@ -1777,16 +1879,18 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     if (end - periodStart >= std::chrono::seconds(5)) {
         const double n = periodFrames;
         const auto& s = builder.Statistics();
-        char detail[768];
+        unsigned mipmapped = 0;
+        for (const auto& entry : textures) mipmapped += entry.second.gcm.mipmap > 1 ? 1u : 0u;
+        char detail[800];
         std::snprintf(detail, sizeof(detail),
             "frames=%llu avg_frame_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u skipped_passes=%u skipped_targets=%u skipped_samples=%u skipped_blends=%u missing_textures=%u overflow=%u "
-            "textures=%u texture_kb=%u uploads=%u evictions=%u command_kb=%u command_wraps=%u gpu_wait_ms=%.2f "
+            "textures=%u mipmapped=%u texture_kb=%u uploads=%u evictions=%u command_kb=%u command_wraps=%u gpu_wait_ms=%.2f "
             "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
             "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
-            skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), textureBytes / 1024, uploadsThisPeriod,
+            skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), mipmapped, textureBytes / 1024, uploadsThisPeriod,
             evictionsThisPeriod, static_cast<unsigned>((context->current - context->begin) * 4 / 1024), commandWraps, waitMs / n,
             static_cast<unsigned>(residentDrawn / n), residentUploads, residentResets,
             static_cast<unsigned>((residentVertices * kResidentStride + residentIndices * 4u) / 1024u), s.litVertices,

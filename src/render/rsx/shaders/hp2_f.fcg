@@ -3,6 +3,12 @@
 // 0/1/2, z = untextured, w = Select Car env-map premultiply. GS "FIX" blends use the
 // RSX constant blend colour, so the alpha written here is always the real one.
 //
+// Mip levels follow the GS rule, as in the PC shader: LOD = (log2(1/|Q|) << L) + K per
+// pixel, not the derivative-based level tex2D would pick. The vertex program passes the
+// draw's coefficients in the w of vColor, vMode and vExtra (hp2_v.vcg, uLod) and the
+// pixel's clip w in vTexcoord.w. LOD <= 0 magnifies; the sampler's mip count and filters
+// do the rest (a texture uploaded without mips stays at level 0).
+//
 // Written without branches or comparisons on purpose. cgc lowers those to half-precision
 // temporaries (H0..), and on RSX each H register shares bits with an R register; cgcomp
 // maps them as if they were separate, so an H write corrupted the colour output (R0).
@@ -16,7 +22,7 @@ float on(float value, float threshold)
     return saturate((value - threshold) * 1024.0);
 }
 
-float4 main(float3 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
     float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
 {
     // PSL1GHT's cgcomp turns perspective correction off for MUL, DIV and DP instructions
@@ -30,8 +36,9 @@ float4 main(float3 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vM
     const float4 vColor = float4(colourIn.rgb, extra.x);
     const float4 vMode = float4(modeIn.xyz, extra.y);
 
-    const float3 texcoord = vTexcoord + zero.xyz;
-    float4 s = tex2D(uTexture, texcoord.xy / texcoord.z);
+    const float4 texcoord = vTexcoord + zero;
+    const float lod = colourIn.w * log2(abs(texcoord.w)) + modeIn.w * log2(abs(texcoord.z)) + extra.w;
+    float4 s = tex2Dlod(uTexture, float4(texcoord.xy / texcoord.z, 0.0, lod));
     s.a = s.a * (255.0 / 128.0);
 
     // Texture functions: 0 modulate, 1 decal, 2 highlight, 3 highlight2.
@@ -56,9 +63,9 @@ float4 main(float3 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vM
     float3 premultiplied = source * (floor(clamp(r.a * 128.0, 0.0, 255.0)) / 128.0);
     r.rgb = lerp(r.rgb, premultiplied, on(vMode.w, 0.5) * (1.0 - on(vMode.w, 1.5)));
 
-    // Bring-up views (rsx_debug 'C' = 2, 'W' = 3): the colour varying as it arrives, and
-    // the w of three varyings (0.5 grey when they arrive as the exact 1 the vertex program wrote).
+    // Bring-up views (rsx_debug 'C' = 2, 'W' = 3): the colour varying as it arrives, and the
+    // level of detail (red where magnified, cyan rising to full at level 6).
     r = lerp(r, float4(colourIn.rgb * 0.5, 1.0), on(vMode.w, 1.5) * (1.0 - on(vMode.w, 2.5)));
-    r = lerp(r, float4(colourIn.w * 0.5, extra.w * 0.5, modeIn.w * 0.5, 1.0), on(vMode.w, 2.5));
+    r = lerp(r, float4(saturate(-lod * 0.25), saturate(lod / 6.0), saturate(lod / 6.0), 1.0), on(vMode.w, 2.5));
     return r;
 }

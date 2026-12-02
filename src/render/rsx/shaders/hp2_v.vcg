@@ -20,9 +20,12 @@
 // base, y lit specular, z alpha specular, w alpha base.
 // uReflect: x environment-map pass (EcstasyReflectVertex), y base colour (else white),
 // z alpha scale. uEnvironment0..2: signed environment rows. uEnvironmentAlpha: x base, y scale.
+// uLod: the PS2 mip level of detail (DrawBatch::lodScale/lodK/textureQScale), passed on in the
+// w of three outputs for the fragment program: LOD = x * log2|w| + y * log2|q| + z, w the
+// clip w (vTexcoord.w) and q the texture q.
 void main(float4 aPosition : POSITION, float3 aTexcoord : TEXCOORD0, float4 aColor : TEXCOORD1,
     float3 aNormal : TEXCOORD2,
-    uniform float4 uMode, uniform float4 uResident,
+    uniform float4 uMode, uniform float4 uLod, uniform float4 uResident,
     uniform float4 uColumn0, uniform float4 uColumn1, uniform float4 uColumn2, uniform float4 uColumn3,
     uniform float4 uUnit, uniform float4 uLight, uniform float4 uAmbient,
     uniform float4 uDiffuse0, uniform float4 uDiffuse1, uniform float4 uDiffuse2,
@@ -31,7 +34,7 @@ void main(float4 aPosition : POSITION, float3 aTexcoord : TEXCOORD0, float4 aCol
     uniform float4 uEye, uniform float4 uShine, uniform float4 uShine2,
     uniform float4 uReflect, uniform float4 uEnvironment0, uniform float4 uEnvironment1,
     uniform float4 uEnvironment2, uniform float4 uEnvironmentAlpha,
-    out float4 vPosition : POSITION, out float3 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1,
+    out float4 vPosition : POSITION, out float4 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1,
     out float4 vMode : TEXCOORD2, out float4 vExtra : TEXCOORD3)
 {
     float4 position = aPosition;
@@ -90,11 +93,11 @@ void main(float4 aPosition : POSITION, float3 aTexcoord : TEXCOORD0, float4 aCol
         }
     }
     // vExtra.z is a constant 0 that the fragment programs add to each input before using it
-    // (cgcomp drops perspective correction for inputs read by MUL/DIV; see hp2_f.fcg). The
-    // constant 1s in w are only for the fragment program's bring-up views.
+    // (cgcomp drops perspective correction for inputs read by MUL/DIV; see hp2_f.fcg).
+    // Interpolated perspective-correct, the clip w in vTexcoord.w is the pixel's own w.
     vPosition = position;
-    vTexcoord = texcoord;
-    vColor = float4(colour.rgb, 1.0);
-    vMode = float4(uMode.xyz, 1.0);
-    vExtra = float4(colour.a, uMode.w, 0.0, 1.0); // alpha, Select Car premultiply
+    vTexcoord = float4(texcoord, position.w);
+    vColor = float4(colour.rgb, uLod.x);
+    vMode = float4(uMode.xyz, uLod.y);
+    vExtra = float4(colour.a, uMode.w, 0.0, uLod.z); // alpha, Select Car premultiply, 0, LOD bias
 }

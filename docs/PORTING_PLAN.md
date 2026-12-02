@@ -359,6 +359,43 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     draws take 36.8 ms for 1,243 draws (14.4 ms for 1,345 on scenario 24, similar triangle
     counts). RSX textures are level 0 only, in linear (pitch) layout; the PC path uploads the
     authored mip chain (`DecodeTextureUpload`).
+  - **Texture mip levels on the RSX (2 Dec, run 55).** Textures are
+    uploaded with their authored mip chain (descriptor 0x6E), swizzled (the RSX samples mips
+    only from swizzled textures), and the fragment program picks the level with the GS rule
+    the PC shader uses, `LOD = (log2(1/|Q|) << L) + K`, through `tex2Dlod` (TXL): the vertex
+    program passes the draw's coefficients (`uLod`, from `DrawBatch::lodScale/lodK/
+    textureQScale`, `DrawListOptions::textureLod`) and the pixel's clip w. GS MMIN maps to
+    the GCM filters of the same names. rsx_debug `P` keeps the old upload (level 0, linear;
+    switching drops every texture), `W` is now a level-of-detail view (red magnified, cyan
+    up to level 6). The fragment program has 9 registers (10 before) and 4 more instruction
+    slots. Swizzle tables checked against the masked-increment walk for all 144
+    power-of-two sizes. Headless audit (`HP2_LOD_CHECK=1`, demo race): only solid strips
+    reach levels above 0 (about half their vertices, LOD 1-3), and 2-29 % of their vertices
+    use textures that have mips; world strips (K 0), reflection, specular and particles
+    always magnify, as on the PS2. So most of any GPU saving has to come from the swizzled
+    layout. PS3 run 55 (scenario 64 again, the car held on the start line; phases `-`, `P`,
+    `-`, `w`, `-` of three 300-frame windows): every phase's screenshot matches `P`, `W`
+    shows the road and cars magnified and distant trees and sky at levels 1-6, and no
+    texture failed (`rsx.mip_failed`). GPU time of the first 2,000 draws of a timed frame
+    (the stamp limit; pass 0's solid draws), mean of 7 frames: 28.3 ms swizzled with mips in
+    all three `-` phases, 29.7 ms with `P`, 27.8 ms with `w` (white textures). Texture
+    fetches now cost about 0.5 ms of it, against 1.9 ms in linear layout. The same ~154
+    textures take 18.9 MB (63 with mips) against 16.1 MB linear (+18 %); re-uploading all of
+    them took as long in both layouts. Frame time did not move: 80.4 ms against 80.7 ms.
+  - **Where scenario 64's frame goes (run 55).** Between windows `gpu_wait_ms` ranged from
+    0.2 to 41 ms a frame while frames stayed at 70-88 ms (apart from re-uploads and
+    screenshots), with no relation between the two (70.4 ms at 40.9 ms of wait, 87.3 ms at
+    0.3 ms): the render thread waits for the RSX mostly after it has handed the frame back,
+    during the game thread's next frame, so that wait alone does not make a frame GPU-bound
+    (run 54's reading). The PPU sets the frame time. Game thread (watchdog stages, race
+    only): world views (408) 26 %, waiting in `SubmitFrame` (50) 24 %, simulation (10) 15 %,
+    cars and the environment map 8 % (listed as 446: `AttachSolidPolys` leaves that marker
+    for the code after it), sound (23) 4 %. While it waits, the render thread is in
+    per-command state (1100) 25 %, `PrepareResidents` (1004) 15 %, the scans before the
+    draw-list build (1001: offscreen targets, and `CommandCost`, which follows every
+    command's strip pointer) 13 %, texture lookups (2000xx) 10 %, resident transforms (1111)
+    10 %, the previous frame's commands (3000xx) 8 %. `collide` grows from 4.8 to 9.8 ms a
+    frame during the run while the player's car stands still (run 54: 4.3 to 6.5 ms).
   - Tools: `tools/ps3/console.py` (upload/select/press/shot/log/cleanup); `shot OUT FLAGS`
     renders one audited frame with rsx_debug-style flags (`u` untextured, `d` no depth test,
     `w` white textures, `f` no fog).

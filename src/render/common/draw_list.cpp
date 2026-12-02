@@ -212,6 +212,7 @@ bool DrawBatch::SameState(const DrawBatch& o) const noexcept
     return resident < 0 && o.resident < 0 && target == o.target && sampledTarget == o.sampledTarget && sampledPreviousFrame == o.sampledPreviousFrame &&
         texture == o.texture && blend == o.blend && blendConstant == o.blendConstant &&
         textureFunction == o.textureFunction && alphaTest == o.alphaTest && minification == o.minification &&
+        lodScale == o.lodScale && lodK == o.lodK && textureQScale == o.textureQScale &&
         depthTest == o.depthTest && depthWrite == o.depthWrite && untextured == o.untextured &&
         showcaseEnvironmentBlend == o.showcaseEnvironmentBlend && clampTopLeft == o.clampTopLeft &&
         lines == o.lines && depthPalette == o.depthPalette && depthScale == o.depthScale &&
@@ -469,6 +470,22 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
                                                                    : 0);
         batch.minification = static_cast<std::int8_t>(targetSample ? 2 : wire[0x70]);
         if (draw.kind == EcstasyDrawKind::FlailerPolygon) batch.minification = -1;
+        if (options.textureLod && batch.minification >= 0) {
+            // As the PC renderer (EcstasyVulkanDevice batch setup): sampled targets use L 0 and
+            // K 0; CalcAutoK's byte is a solid strip's K (SetMipMapK11C328 loads it unsigned),
+            // and the immediate world polygon and strip headers replicate K 0.
+            std::int32_t k = 0;
+            if (!targetSample && draw.kind == EcstasyDrawKind::SolidStrip) {
+                if (draw.strip) k = static_cast<std::uint8_t>(draw.strip->autoK);
+            } else if (!targetSample && draw.kind != EcstasyDrawKind::WorldPolygon &&
+                draw.kind != EcstasyDrawKind::WorldStrip) {
+                k = ReadU16(wire + 0x72) & 0xfff;
+                if (k & 0x800) k -= 0x1000;
+            }
+            batch.lodScale = targetSample ? 1.0f : static_cast<float>(1u << (wire[0x71] & 7u));
+            batch.lodK = static_cast<float>(k) * 0.0625f;
+            batch.textureQScale = draw.textureQScale;
+        }
         if (draw.kind == EcstasyDrawKind::SolidStrip || draw.kind == EcstasyDrawKind::WorldStrip ||
             draw.kind == EcstasyDrawKind::WorldPolygon || particle || mirrorOverlay || screenPolygon) {
             const auto alpha = wire[0x76];

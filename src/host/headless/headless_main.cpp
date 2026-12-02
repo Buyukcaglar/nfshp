@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -85,6 +86,7 @@ public:
         }
         LogEvent("audit.colors", line.c_str());
         if (residentCheck_) CheckResidents(frame, number);
+        if (lodCheck_) CheckLod(frame, number);
         // HP2_ORIGINAL_LOD=0/1: force NativeRenderSettings::originalLod from the next frame.
         if (const char* lod = std::getenv("HP2_ORIGINAL_LOD")) {
             auto settings = hp2::nativeRenderSettings();
@@ -97,6 +99,94 @@ public:
     }
 
 private:
+    // HP2_LOD_CHECK=1: the PS2 mip level of detail the RSX fragment program computes
+    // (DrawListOptions::textureLod, hp2_f.fcg), evaluated at each vertex of the frame as the
+    // RSX device builds it, by draw kind: how often the authored mip levels are reached.
+    bool lodCheck_{std::getenv("HP2_LOD_CHECK") != nullptr};
+    hp2::render::DrawListBuilder lodBuilder_;
+    void CheckLod(const hp2::EcstasyFrame& frame, std::uint64_t number)
+    {
+        hp2::render::DrawListOptions options;
+        options.width = 1280;
+        options.height = 720;
+        options.residentSolidStrips = true;
+        options.textureLod = true;
+        try {
+            lodBuilder_.Build(frame, options);
+        } catch (const std::exception& error) {
+            LogEvent("audit.lod_failed", error.what());
+            return;
+        }
+        // Buckets: magnified (<= 0), then (0,1], (1,2], (2,3], (3,4], above 4.
+        struct Tally { std::uint64_t n{}, bucket[6]{}, mipmapped{}, nonFinite{}, ui{}; double sum{}; };
+        std::map<int, Tally> kinds;
+        float minScale = 1e30f, maxScale = 0.0f;
+        std::set<std::tuple<float, float, float>> parameters;
+        const auto& vertices = lodBuilder_.Vertices();
+        const auto& indices = lodBuilder_.Indices();
+        const auto& residents = lodBuilder_.Residents();
+        const auto& transforms = lodBuilder_.ResidentTransforms();
+        for (const auto& batch : lodBuilder_.Batches()) {
+            if (!batch.texture && batch.sampledTarget < 0) continue;
+            auto& tally = kinds[batch.sourceKind];
+            if (batch.lodScale <= 0.0f) {
+                ++tally.ui;
+                continue;
+            }
+            parameters.insert({batch.lodScale, batch.lodK, batch.textureQScale});
+            if (batch.textureQScale != 0.0f) {
+                minScale = std::min(minScale, std::fabs(batch.textureQScale));
+                maxScale = std::max(maxScale, std::fabs(batch.textureQScale));
+            }
+            const std::uint8_t* wire = batch.texture && batch.texture->descriptor ? batch.texture->descriptor->authoredRecord : nullptr;
+            const bool mipmapped = wire && wire[0x6e] > 0 && wire[0x70] >= 2;
+            const auto lod = [&](float w, float q) {
+                return batch.textureQScale != 0.0f
+                    ? batch.lodScale * std::log2(std::fabs(w) / std::fabs(batch.textureQScale)) + batch.lodK
+                    : -batch.lodScale * std::log2(std::fabs(q)) + batch.lodK;
+            };
+            const auto add = [&](float value) {
+                ++tally.n;
+                if (!std::isfinite(value)) {
+                    ++tally.nonFinite;
+                    return;
+                }
+                tally.sum += value;
+                tally.mipmapped += mipmapped ? 1u : 0u;
+                ++tally.bucket[value <= 0.0f ? 0 : value <= 1.0f ? 1 : value <= 2.0f ? 2 : value <= 3.0f ? 3 : value <= 4.0f ? 4 : 5];
+            };
+            if (batch.resident >= 0) {
+                const auto& r = residents[static_cast<std::size_t>(batch.resident)];
+                const auto& t = transforms[r.transform];
+                for (const auto& p : r.strip->positions) {
+                    const float local[4] = {p[0] + t.unit[0], p[1] + t.unit[1], p[2] + t.unit[2], t.unit[3]};
+                    const float w = t.modelToClip[3] * local[0] + t.modelToClip[7] * local[1] +
+                        t.modelToClip[11] * local[2] + t.modelToClip[15] * local[3];
+                    if (w > 0.0f) add(lod(w, 1.0f));
+                }
+            } else {
+                for (std::uint32_t i = 0; i < batch.indexCount; ++i) {
+                    const auto& v = vertices[indices[batch.firstIndex + i]];
+                    if (v.position[3] > 0.0f) add(lod(v.position[3], v.uvq[2]));
+                }
+            }
+        }
+        std::string line = "frame=" + std::to_string(number) + " parameter_sets=" + std::to_string(parameters.size());
+        char part[256];
+        std::snprintf(part, sizeof(part), " q_scale=%.3g..%.3g", minScale, maxScale);
+        line += part;
+        for (const auto& [kind, t] : kinds) {
+            const double n = t.n ? static_cast<double>(t.n - t.nonFinite) : 1.0;
+            std::snprintf(part, sizeof(part), " k%d:n=%llu,ui=%llu,mean=%.2f,mag=%.0f%%,1=%.0f%%,2=%.0f%%,3=%.0f%%,4=%.0f%%,5+=%.0f%%,mip=%.0f%%,nan=%llu",
+                kind, static_cast<unsigned long long>(t.n), static_cast<unsigned long long>(t.ui), t.sum / n,
+                100.0 * t.bucket[0] / n, 100.0 * t.bucket[1] / n, 100.0 * t.bucket[2] / n, 100.0 * t.bucket[3] / n,
+                100.0 * t.bucket[4] / n, 100.0 * t.bucket[5] / n, 100.0 * t.mipmapped / n,
+                static_cast<unsigned long long>(t.nonFinite));
+            line += part;
+        }
+        LogEvent("audit.lod", line.c_str());
+    }
+
     // HP2_RESIDENT_CHECK=1: build the frame again with resident solid strips and evaluate
     // the RSX vertex program's arithmetic (src/render/rsx/shaders/hp2_v.vcg) on the CPU for
     // each one, against the CPU path's own transform and lighting of the same vertices.
