@@ -158,6 +158,8 @@ public:
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
 
+    // The shared draw list follows the frame's draw order; Seal need not move the commands.
+    bool ConsumesDrawOrder() const noexcept override { return true; }
     void SubmitFrame(hp2::EcstasyFrame& frame) override
     {
         if (device_) {

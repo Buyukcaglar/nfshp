@@ -24,6 +24,18 @@ namespace render {
 
 namespace {
 
+// Brings one command's cache lines in ahead of use (128-byte steps: the PPU's line size;
+// other CPUs' adjacent-line prefetch fills the rest).
+inline void PrefetchCommand(const EcstasyDrawCommand& draw) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const auto* bytes = reinterpret_cast<const char*>(&draw);
+    for (std::size_t offset = 0; offset < sizeof(EcstasyDrawCommand); offset += 128) __builtin_prefetch(bytes + offset);
+#else
+    (void)draw;
+#endif
+}
+
 std::uint16_t ReadU16(const std::uint8_t* bytes) noexcept
 {
     return static_cast<std::uint16_t>(bytes[0] | (bytes[1] << 8));
@@ -243,7 +255,74 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
     out.indices.clear();
     out.batches.clear();
     out.residents.clear();
+    out.transforms.clear();
+    out.lightings.clear();
+    out.lightings.emplace_back(); // 0: authored colour
+    out.missing.clear();
     out.statistics = {};
+
+    // Resident strips share lighting (same context, material and flags) and transforms (same
+    // target and matrix): the ones this range prepared, in small direct-mapped caches. The
+    // context and material are immutable while the frame is built, and the frame keeps them.
+    struct LightingSlot {
+        const SceneLightContext* context{};
+        const EditorMarkerLightMaterial* material{};
+        std::uint32_t flags{};
+        std::int32_t index{-1}; // ResidentLightings() index, -1: no GPU lighting (CPU path)
+    };
+    struct TransformSlot {
+        const EcstasyRenderTarget* target{};
+        std::array<float, 16> localToClip{};
+        std::uint32_t index{};
+    };
+    std::array<LightingSlot, 64> lightingSlots{};
+    std::array<TransformSlot, 32> transformSlots{};
+    const auto sharedLighting = [&](const EcstasyDrawCommand& draw) -> std::int32_t {
+        const auto* context = draw.lightContext.get();
+        const auto key = static_cast<std::uint32_t>((reinterpret_cast<std::uintptr_t>(context) >> 4) ^
+                             (reinterpret_cast<std::uintptr_t>(draw.lightMaterial) >> 2)) ^
+            (draw.drawFlags << 7);
+        auto& slot = lightingSlots[(key * 0x9e3779b1u) >> 26];
+        if (!options.unsharedResidentState && slot.context == context && slot.material == draw.lightMaterial &&
+            slot.flags == draw.drawFlags)
+            return slot.index;
+        EcstasyGpuLighting lighting;
+        std::int32_t index = -1;
+        if (EcstasyPrepareGpuLighting(*context, draw.lightMaterial, draw.drawFlags, lighting)) {
+            index = static_cast<std::int32_t>(out.lightings.size());
+            out.lightings.push_back(lighting);
+        }
+        slot = {context, draw.lightMaterial, draw.drawFlags, index};
+        return index;
+    };
+    // Folds the GS clip-Z remap and the display translation (mapClip) into the matrix: both are
+    // linear in the clip coordinates. For solid strips the raster depends on the target alone.
+    const auto sharedTransform = [&](const EcstasyDrawCommand& draw, const Raster& raster, bool translated) {
+        const float* m = draw.localToClip.data();
+        std::uint32_t bits[3];
+        std::memcpy(bits, m + 12, sizeof(bits));
+        const auto key = (bits[0] * 0x9e3779b1u) ^ (bits[1] * 0x85ebca6bu) ^ bits[2] ^
+            static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(draw.target) >> 4);
+        auto& slot = transformSlots[(key * 0x27d4eb2fu) >> 27];
+        if (!options.unsharedResidentState && slot.target == draw.target &&
+            std::memcmp(slot.localToClip.data(), m, sizeof(slot.localToClip)) == 0)
+            return slot.index;
+        ResidentTransform transform;
+        for (int column = 0; column < 4; ++column) {
+            const double x = m[column * 4], y = m[column * 4 + 1], z = m[column * 4 + 2], w = m[column * 4 + 3];
+            auto* folded = transform.modelToClip.data() + column * 4;
+            folded[0] = static_cast<float>(translated ? x * raster.clipScale[0] + w * raster.clipOffset[0] : x);
+            folded[1] = static_cast<float>(translated ? y * raster.clipScale[1] + w * raster.clipOffset[1] : y);
+            folded[2] = static_cast<float>((z + w) * 0.5);
+            folded[3] = static_cast<float>(w);
+        }
+        std::copy(eUnitVector4, eUnitVector4 + 4, transform.unit.begin());
+        slot.target = draw.target;
+        std::memcpy(slot.localToClip.data(), m, sizeof(slot.localToClip));
+        slot.index = static_cast<std::uint32_t>(out.transforms.size());
+        out.transforms.push_back(transform);
+        return slot.index;
+    };
 
     std::array<float, 2> lastDepthRange{};
     std::array<float, 5> lastDepthProjection{};
@@ -264,8 +343,12 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
     };
 
     const auto& commands = frame.Commands();
+    const auto& order = frame.DrawOrder();
     for (std::size_t commandIndex = begin; commandIndex < end; ++commandIndex) {
-        const auto& draw = commands[commandIndex];
+        // In draw order; the commands themselves are in capture order (EcstasyFrame::DrawOrder),
+        // so fetch the next ones while this one is built.
+        if (!order.empty() && commandIndex + 2 < end) PrefetchCommand(commands[order[commandIndex + 2]]);
+        const auto& draw = commands[order.empty() ? commandIndex : order[commandIndex]];
         ++out.statistics.commands;
         phase(1100); // per-command state
         if (draw.kind == EcstasyDrawKind::FogPass) {
@@ -530,12 +613,17 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
                 }
             }
             const bool needsLighting = lit || reflection;
-            if (options.residentSolidStrips && (draw.kind == EcstasyDrawKind::SolidStrip || reflection) &&
+            // The specular pass (SolidSpecularStrip) is the base strip again with the base's colour
+            // and ST (EcstasyDrawCommand capture, VU 0320), so it is resident the same way.
+            if (options.residentSolidStrips && (draw.kind == EcstasyDrawKind::SolidStrip || reflection || specular) &&
                 !batch.lines && strip.nativeVertexRevision && count <= 48 && strip.nativeTopologyCount == count &&
                 strip.nativeTopologyMask == strip.drawDisableMask && (!needsLighting || strip.normals.size() == count)) {
-                ResidentStrip resident;
-                if (!needsLighting || EcstasyPrepareGpuLighting(*draw.lightContext, draw.lightMaterial, draw.drawFlags,
-                                resident.lighting)) {
+                phase(1110); // resident lighting
+                const auto lighting = needsLighting ? sharedLighting(draw) : 0;
+                if (lighting >= 0) {
+                    phase(1111); // resident transform, residency
+                    ResidentStrip resident;
+                    resident.lighting = static_cast<std::uint32_t>(lighting);
                     resident.reflection = reflection;
                     resident.reflectionColour = (draw.drawFlags & 4u) != 0;
                     resident.reflectionAlphaScale = targetSample ? 128.0f / 255.0f : 1.0f;
@@ -546,19 +634,14 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
                     resident.command = &draw;
                     resident.alphaScale = draw.alphaScale;
                     resident.scroll = {{scroll[0], scroll[1]}};
-                    std::copy(eUnitVector4, eUnitVector4 + 4, resident.unit.begin());
-                    // Fold the GS clip-Z remap and the display translation (mapClip) into
-                    // the matrix: both are linear in the clip coordinates.
-                    const float* m = draw.localToClip.data();
-                    const bool translated = translation[0] != 0.0 || translation[1] != 0.0;
-                    for (int column = 0; column < 4; ++column) {
-                        const double x = m[column * 4], y = m[column * 4 + 1], z = m[column * 4 + 2],
-                                     w = m[column * 4 + 3];
-                        auto* folded = resident.modelToClip.data() + column * 4;
-                        folded[0] = static_cast<float>(translated ? x * raster.clipScale[0] + w * raster.clipOffset[0] : x);
-                        folded[1] = static_cast<float>(translated ? y * raster.clipScale[1] + w * raster.clipOffset[1] : y);
-                        folded[2] = static_cast<float>((z + w) * 0.5);
-                        folded[3] = static_cast<float>(w);
+                    resident.transform = sharedTransform(draw, raster, translation[0] != 0.0 || translation[1] != 0.0);
+                    const auto& residency = strip.residency;
+                    if (options.residentGeneration && residency.generation == options.residentGeneration &&
+                        residency.revision == strip.nativeVertexRevision && residency.indexCount) {
+                        resident.indexOffset = residency.indexOffset;
+                        resident.indexCount = residency.indexCount;
+                    } else {
+                        out.missing.push_back(static_cast<std::uint32_t>(out.residents.size()));
                     }
                     batch.resident = static_cast<std::int32_t>(out.residents.size());
                     batch.firstIndex = 0;
@@ -760,6 +843,8 @@ void DrawListBuilder::Build(const EcstasyFrame& frame, const DrawListOptions& op
 {
     HP2_PROFILE(hp2::kProfileDrawList);
     const auto& commands = frame.Commands();
+    const auto& order = frame.DrawOrder();
+    Require(order.empty() || order.size() == commands.size(), "Draw order does not cover the frame's commands");
     if (!parallel_ || commands.size() < 64) {
         BuildRange(frame, options, 0, commands.size(), first_);
         Merge(false);
@@ -770,7 +855,10 @@ void DrawListBuilder::Build(const EcstasyFrame& frame, const DrawListOptions& op
     for (const auto& draw : commands) total += CommandCost(draw);
     std::size_t split = 0, running = 0;
     const auto target = static_cast<std::size_t>(static_cast<double>(total) * share_);
-    while (split < commands.size() && running < target) running += CommandCost(commands[split++]);
+    while (split < commands.size() && running < target) {
+        running += CommandCost(commands[order.empty() ? split : order[split]]);
+        ++split;
+    }
     if (!worker_.joinable()) worker_ = std::thread([this] { WorkerLoop(); });
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -816,6 +904,9 @@ void DrawListBuilder::Merge(bool withSecond)
     }
     batches_.swap(first_.batches);
     residents_.swap(first_.residents);
+    transforms_.swap(first_.transforms);
+    lightings_.swap(first_.lightings);
+    missing_.swap(first_.missing);
     statistics_ = first_.statistics;
     split_ = withSecond && separateParts_;
     if (!withSecond) {
@@ -832,7 +923,17 @@ void DrawListBuilder::Merge(bool withSecond)
             for (const auto index : second_.indices) indices_.push_back(index + vertexBase);
         }
         const auto residentBase = static_cast<std::int32_t>(residents_.size());
-        residents_.insert(residents_.end(), second_.residents.begin(), second_.residents.end());
+        const auto transformBase = static_cast<std::uint32_t>(transforms_.size());
+        const auto lightingBase = static_cast<std::uint32_t>(lightings_.size());
+        transforms_.insert(transforms_.end(), second_.transforms.begin(), second_.transforms.end());
+        lightings_.insert(lightings_.end(), second_.lightings.begin(), second_.lightings.end());
+        residents_.reserve(residents_.size() + second_.residents.size());
+        for (auto resident : second_.residents) {
+            resident.transform += transformBase;
+            resident.lighting += lightingBase;
+            residents_.push_back(resident);
+        }
+        for (const auto index : second_.missing) missing_.push_back(index + static_cast<std::uint32_t>(residentBase));
         for (auto batch : second_.batches) {
             if (batch.resident >= 0) {
                 batch.resident += residentBase;
@@ -857,6 +958,8 @@ void DrawListBuilder::Merge(bool withSecond)
         statistics_.reflectionVertices += more.reflectionVertices;
     }
     statistics_.batches = static_cast<std::uint32_t>(batches_.size());
+    statistics_.residentTransforms = static_cast<std::uint32_t>(transforms_.size());
+    statistics_.residentLightings = static_cast<std::uint32_t>(lightings_.size());
     // Give back storage a busy scene grew (a race needs several times the menus' vertices),
     // so it does not stay allocated for the rest of the session. The margin keeps ordinary
     // frame-to-frame changes from reallocating.
@@ -869,11 +972,15 @@ void DrawListBuilder::Merge(bool withSecond)
         trim(part->indices);
         trim(part->batches);
         trim(part->residents);
+        trim(part->transforms);
+        trim(part->lightings);
     }
     trim(vertices_);
     trim(indices_);
     trim(batches_);
     trim(residents_);
+    trim(transforms_);
+    trim(lightings_);
 }
 
 void DrawListBuilder::CopyVertices(void* destination) const noexcept

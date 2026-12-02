@@ -1363,6 +1363,7 @@ bool ApplicationRuntime::Tick()
         EcstasyDisplayFrame(scene,*s.frame);
         const auto sealStarted=std::chrono::steady_clock::now();
         HP2_STAGE(41);HP2_PROFILE_SWITCH(hp2::kProfileSeal);
+        s.frame->KeepDrawOrderIndirect(s.host.ConsumesDrawOrder());
         s.frame->Seal();
         HP2_STAGE(438);HP2_PROFILE_SWITCH(hp2::kProfileTick);
         const auto sealCompleted=std::chrono::steady_clock::now();

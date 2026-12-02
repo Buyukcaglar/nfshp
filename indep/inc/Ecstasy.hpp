@@ -668,6 +668,23 @@ struct EditorMarkerSolidGeometry {
         std::size_t nativeTopologyCount{};
         std::uint64_t nativeTopologyMask{};
         std::uint64_t nativeVertexRevision{}; // Zero keeps exact byte validation.
+        // Where a backend keeps its own copy of these vertices (render::DrawListOptions::
+        // residentGeneration, the PS3's resident strips): valid while generation matches the
+        // backend's and revision matches nativeVertexRevision. Written by the render thread
+        // only while the game thread waits for the frame's retirement. A copy of a strip
+        // starts without one, so a copy never reads fields the render thread is writing.
+        struct BackendResidency {
+            std::uint64_t revision{};
+            std::uint32_t generation{},indexOffset{},indexCount{};
+            BackendResidency() = default;
+            BackendResidency(const BackendResidency&) noexcept {}
+            BackendResidency& operator=(const BackendResidency&) noexcept
+            {
+                revision=0;generation=indexOffset=indexCount=0;
+                return *this;
+            }
+        };
+        mutable BackendResidency residency;
         void PrepareNativeTopology();
         void StampNativeVertexRevision() noexcept;
     };
@@ -938,6 +955,13 @@ public:
     EcstasyFrame(const EcstasyFrame&)=delete;
     EcstasyFrame& operator=(const EcstasyFrame&)=delete;
     const std::vector<EcstasyDrawCommand>& Commands() const noexcept {return commands_;}
+    // Draw order. While the frame is built, commands stay where they were captured and the
+    // solid/alpha ordering moves only their 32-bit indices. Seal then moves the commands
+    // into draw order, unless KeepDrawOrderIndirect(true) was set: Commands() then keeps the
+    // capture order and DrawOrder() lists their indices in draw order. An empty DrawOrder()
+    // means Commands() is already in draw order.
+    const std::vector<std::uint32_t>& DrawOrder() const noexcept {return drawOrder_;}
+    void KeepDrawOrderIndirect(bool keep) noexcept {keepDrawOrderIndirect_=keep;}
     Phase State() const noexcept {return phase_;}
     // Capture original eSetZWriteState in the native packet stream. The
     // returned state and bool normalization match PAL1033C8.
@@ -1056,12 +1080,23 @@ private:
         std::uint64_t alphaGroups{};
     };
     void Release() noexcept;
+    // Enter commands captured since the last call into drawOrder_ (captures only append).
+    void SyncDrawOrder();
+    // A source flush boundary: later alpha sorting starts after everything captured so far.
+    void MarkOrderBoundary();
     std::vector<EcstasyDrawCommand> commands_;
     std::uint32_t nextFeedbackGroup_{};
-    std::vector<EcstasyDrawCommand> pendingAlphaCommands_;
-    // Native temporary capacity only. Neither scratch list survives a call
-    // with live elements, so it cannot retain a track/texture borrower.
-    std::vector<EcstasyDrawCommand> orderingScratch_;
+    // drawOrder_ holds indices into commands_ in draw order; orderedThrough_ counts the
+    // commands already entered. Alpha packets held back by a solid-only flush wait in
+    // pendingAlphaCommands_ (indices too) and are not in drawOrder_ meanwhile.
+    std::vector<std::uint32_t> drawOrder_;
+    std::size_t orderedThrough_{};
+    bool keepDrawOrderIndirect_{};
+    std::vector<std::uint32_t> pendingAlphaCommands_;
+    // Native temporary capacity only. No scratch list survives a call with
+    // live elements, so none can retain a track/texture borrower.
+    std::vector<std::uint32_t> orderingScratch_;
+    std::vector<EcstasyDrawCommand> materializeScratch_;
     std::vector<EcstasyVisibleStrip> visibleScratch_;
     std::vector<ModelStripSource> modelStripScratch_;
     std::vector<const TextureInfo*> modelTextureScratch_;
@@ -1088,7 +1123,7 @@ private:
     bool zWriteEnabled_{true};
     bool dashboardProjection_{};
     bool inGameMaterials_{};
-    std::size_t pendingAlphaBegin_{};
+    std::size_t pendingAlphaBegin_{}; // position in drawOrder_
     std::uint64_t nextAlphaGroup_{};
     std::array<double,2> displayTranslation_{};
     std::array<std::uint32_t,2> sourceDisplayExtent_{};
@@ -1589,6 +1624,10 @@ struct NativeSceneFloatingPointState {
 // (defined in indep/src/main.cpp). Compiles to nothing on other platforms.
 #if defined(__PPU__)
 extern std::atomic<int> hp2MainStage,hp2StageDetail;
+// A/B of ecstasyClassifyBounds (rsx_debug.txt): 0 VMX, 1 scalar (V), 2 both, counting the
+// checks and the disagreements (v).
+extern std::atomic<int> ecstasyBoundsMode;
+extern std::atomic<std::uint32_t> ecstasyBoundsChecks,ecstasyBoundsMismatches;
 extern std::atomic<std::uintptr_t> hp2StackLow;
 inline void hp2NoteStack(const void* frame) noexcept {
     const auto address=reinterpret_cast<std::uintptr_t>(frame);

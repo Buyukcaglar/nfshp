@@ -344,6 +344,9 @@ public:
     virtual int32_t ReadInput(int32_t port,JoystickControls& destination)=0;
     virtual void SetRumble(int32_t port,uint8_t small,uint8_t large)=0;
     virtual void SubmitFrame(EcstasyFrame& frame)=0;
+    // A host whose renderer reads EcstasyFrame::DrawOrder() (the shared draw list) lets Seal
+    // leave the commands where they were captured instead of moving them into draw order.
+    virtual bool ConsumesDrawOrder() const noexcept {return false;}
     // An unchanged source scene may reuse owned native preparation. Success
     // means a new complete GPU render/submission, not reuse of a final image.
     // Hosts without this capability retain the ordinary capture path.

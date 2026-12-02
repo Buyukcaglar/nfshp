@@ -39,6 +39,9 @@ public:
 
     unsigned Width() const noexcept;
     unsigned Height() const noexcept;
+    // rsx_debug.txt M (A/B tests): frames are sealed in draw order instead of being read
+    // through EcstasyFrame::DrawOrder. Safe to call from the game thread.
+    bool MaterializesDrawOrder() const noexcept;
 
     struct Impl;
 

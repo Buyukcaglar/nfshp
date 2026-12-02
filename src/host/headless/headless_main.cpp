@@ -101,7 +101,7 @@ private:
     // the RSX vertex program's arithmetic (src/render/rsx/shaders/hp2_v.vcg) on the CPU for
     // each one, against the CPU path's own transform and lighting of the same vertices.
     bool residentCheck_{std::getenv("HP2_RESIDENT_CHECK") != nullptr};
-    hp2::render::DrawListBuilder residentBuilder_;
+    hp2::render::DrawListBuilder residentBuilder_, unsharedBuilder_;
     std::map<const hp2::TextureInfo*, std::pair<std::array<std::uint8_t, 164>, bool>> lastDescriptor_;
     std::array<std::uint64_t, 164> changedBytes_{};
     void CheckResidents(const hp2::EcstasyFrame& frame, std::uint64_t number)
@@ -121,6 +121,59 @@ private:
         } catch (const std::exception& error) {
             LogEvent("audit.resident_failed", error.what());
             return;
+        }
+        {
+            // Shared transforms and lightings (DrawListBuilder::ResidentTransforms/Lightings)
+            // against the ones each strip would get alone: identical bytes.
+            auto unshared = options;
+            unshared.unsharedResidentState = true;
+            unsharedBuilder_.Build(frame, unshared);
+            const auto& a = residentBuilder_.Residents();
+            const auto& b = unsharedBuilder_.Residents();
+            std::uint64_t mismatches = a.size() == b.size() ? 0 : 1;
+            for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                const auto& ta = residentBuilder_.ResidentTransforms()[a[i].transform];
+                const auto& tb = unsharedBuilder_.ResidentTransforms()[b[i].transform];
+                const auto& la = residentBuilder_.ResidentLightings()[a[i].lighting];
+                const auto& lb = unsharedBuilder_.ResidentLightings()[b[i].lighting];
+                if (a[i].strip != b[i].strip || std::memcmp(&ta, &tb, sizeof(ta)) != 0 ||
+                    std::memcmp(&la, &lb, sizeof(la)) != 0)
+                    ++mismatches;
+            }
+            // Why solid strips stay on the CPU path (draw_list.cpp: resident conditions).
+            std::uint64_t reasons[8]{};
+            for (const auto& draw : frame.Commands()) {
+                if (!draw.strip || !draw.target) continue;
+                const bool reflection = draw.kind == hp2::EcstasyDrawKind::SolidReflectionStrip;
+                const bool specular = draw.kind == hp2::EcstasyDrawKind::SolidSpecularStrip;
+                if (draw.kind != hp2::EcstasyDrawKind::SolidStrip && !reflection && !specular) continue;
+                const auto& strip = *draw.strip;
+                const auto count = strip.positions.size();
+                const bool needsLighting = (draw.drawFlags & 0xc0u) != 0 || reflection;
+                hp2::EcstasyGpuLighting lighting;
+                if (specular) ++reasons[1]; // counted, resident like the base pass
+                const int reason = (draw.nativeRenderEggState & hp2::EcstasyRenderEggWireframe) != 0 ? 2
+                    : !strip.nativeVertexRevision ? 3
+                    : count > 48 ? 4
+                    : strip.nativeTopologyCount != count || strip.nativeTopologyMask != strip.drawDisableMask ? 5
+                    : needsLighting && strip.normals.size() != count ? 6
+                    : needsLighting && (!draw.lightContext ||
+                          !hp2::EcstasyPrepareGpuLighting(*draw.lightContext, draw.lightMaterial, draw.drawFlags, lighting)) ? 7
+                    : 0;
+                ++reasons[reason];
+            }
+            char detail[400];
+            std::snprintf(detail, sizeof(detail),
+                "frame=%llu residents=%zu transforms=%zu lightings=%zu unshared_mismatches=%llu solid_resident=%llu "
+                "specular=%llu cpu_lines=%llu cpu_no_revision=%llu cpu_over48=%llu cpu_topology=%llu cpu_normals=%llu "
+                "cpu_lighting=%llu",
+                static_cast<unsigned long long>(number), a.size(), residentBuilder_.ResidentTransforms().size(),
+                residentBuilder_.ResidentLightings().size(), static_cast<unsigned long long>(mismatches),
+                static_cast<unsigned long long>(reasons[0]), static_cast<unsigned long long>(reasons[1]),
+                static_cast<unsigned long long>(reasons[2]), static_cast<unsigned long long>(reasons[3]),
+                static_cast<unsigned long long>(reasons[4]), static_cast<unsigned long long>(reasons[5]),
+                static_cast<unsigned long long>(reasons[6]), static_cast<unsigned long long>(reasons[7]));
+            LogEvent("audit.resident_sharing", detail);
         }
         {
             // The RSX texture cache's trust rule (rsx_device.cpp ResolveTexture): textures
@@ -179,21 +232,24 @@ private:
             reflectionVertices = 0;
         double uvDiff = 0.0;
         double colourDiff = 0.0, positionDiff = 0.0;
+        const auto& residentTransforms = residentBuilder_.ResidentTransforms();
+        const auto& residentLightings = residentBuilder_.ResidentLightings();
         for (const auto& r : residentBuilder_.Residents()) {
             const auto& strip = *r.strip;
             const auto& draw = *r.command;
+            const auto& transform = residentTransforms[r.transform];
             std::array<std::uint8_t, 48> order{};
             std::array<std::uint8_t, 138> local{};
             std::uint32_t count = 0;
             const auto unique = hp2::render::SolidStripTopology(strip, false, order, local, count);
             std::array<std::array<float, 4>, 48> reference{};
-            const bool isLit = r.lighting.lit || r.lighting.alphaLit;
+            const auto& l = residentLightings[r.lighting];
+            const bool isLit = l.lit || l.alphaLit;
             if (isLit) {
                 ++lit;
                 hp2::EcstasyLitVertexColors(*draw.lightContext, *draw.lightMaterial, draw.drawFlags, unique, order.data(),
                     strip.positions.data(), strip.normals.data(), strip.colors.data(), reference.data());
             }
-            const auto& l = r.lighting;
             for (std::uint32_t k = 0; k < unique; ++k) {
                 const auto index = order[k];
                 const auto& p = strip.positions[index];
@@ -266,13 +322,14 @@ private:
                 if (worst > 1.5f / 128.0f) ++largeMismatches;
                 if (l.litSpecular || l.alphaSpecular) ++specularVertices;
                 if (comparePositions) {
-                    const float input[4] = {p[0] + r.unit[0], p[1] + r.unit[1], p[2] + r.unit[2], r.unit[3]};
+                    const float input[4] = {p[0] + transform.unit[0], p[1] + transform.unit[1], p[2] + transform.unit[2],
+                        transform.unit[3]};
                     const float* m = draw.localToClip.data();
                     float cpu[4], gpu[4];
                     for (int row = 0; row < 4; ++row) {
                         cpu[row] = m[row] * input[0] + m[4 + row] * input[1] + m[8 + row] * input[2] + m[12 + row] * input[3];
-                        gpu[row] = r.modelToClip[row] * input[0] + r.modelToClip[4 + row] * input[1] +
-                            r.modelToClip[8 + row] * input[2] + r.modelToClip[12 + row] * input[3];
+                        gpu[row] = transform.modelToClip[row] * input[0] + transform.modelToClip[4 + row] * input[1] +
+                            transform.modelToClip[8 + row] * input[2] + transform.modelToClip[12 + row] * input[3];
                     }
                     cpu[2] = (cpu[2] + cpu[3]) * 0.5f;
                     for (int c = 0; c < 4; ++c)
@@ -414,6 +471,13 @@ public:
         }
     }
 
+    // HP2_DRAW_ORDER_INDIRECT=1: leave the commands in capture order, as the PS3 and Vita do
+    // (the audit's draw list then follows EcstasyFrame::DrawOrder).
+    bool ConsumesDrawOrder() const noexcept override
+    {
+        static const bool indirect = std::getenv("HP2_DRAW_ORDER_INDIRECT") != nullptr;
+        return indirect;
+    }
     void SubmitFrame(hp2::EcstasyFrame& frame) override
     {
         audit_.Frame(frame, frames_ + 1);

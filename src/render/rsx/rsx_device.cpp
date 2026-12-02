@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <exception>
@@ -125,16 +126,24 @@ struct RsxDevice::Impl {
         kEye = 17, kShine, kShine2, kReflect, kEnvironment0, kEnvironmentAlpha = 24, kResidentConstants };
     const rsxProgramConst* residentConstants[kResidentConstants]{};
     u8 normalAttribute{};
-    struct ResidentEntry {
-        std::uint64_t revision{};
-        u32 indexOffset{}, indexCount{};
-    };
-    std::unordered_map<const EditorMarkerSolidGeometry::Strip*, ResidentEntry> residentEntries;
+    // Which strips are in residentMemory: Strip::residency, valid in this generation (a reset
+    // starts the next one).
+    std::uint32_t residentGeneration{1};
     std::uint8_t* residentMemory{};
     u32 residentOffset{}, residentVertices{}, residentIndices{};
     std::uint32_t residentUploads{}, residentResets{}, residentDrawn{};
-    std::vector<const ResidentEntry*> residentFor;
-    void PrepareResidents(const std::vector<DrawBatch>& batches, const std::vector<ResidentStrip>& residents);
+    // Resident draws that directly follow the previous one, with no command between them and
+    // the next indices in memory: one draw could have drawn both (option: fewer batches).
+    std::uint32_t residentMergeable{};
+    const u32* afterResidentDraw{};
+    u32 residentDrawEnd{};
+    void PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing);
+    // rsx_debug.txt V: scalar bounds test, v: both, counting disagreements (A/B of the VMX one).
+    void ApplyBoundsMode() const noexcept
+    {
+        const int mode = debugFlags.find('v') != std::string::npos ? 2 : debugFlags.find('V') != std::string::npos ? 1 : 0;
+        ecstasyBoundsMode.store(mode, std::memory_order_relaxed);
+    }
     u8 positionAttribute{}, texcoordAttribute{}, colorAttribute{}, textureUnit{};
     // Depth-palette passes (fog): own fragment program reading the depth buffer and a palette.
     const rsxFragmentProgram* fogProgram{};
@@ -189,6 +198,9 @@ struct RsxDevice::Impl {
 
     std::string screenshotPath;
     std::string debugFlags; // bring-up switches from USRDIR/rsx_debug.txt
+    // M: Seal moves the commands into draw order (instead of the draw list following the
+    // frame's index order). Read by the game thread before each Seal, hence atomic.
+    std::atomic<bool> materializeOrder{false};
     // Remote checks: a requested screenshot frame is rendered with its own debug flags
     // (stage 1, audited), then written at the start of the next Render (stage 2).
     std::string shotFlags, savedFlags;
@@ -422,6 +434,8 @@ void RsxDevice::Impl::Initialize()
         std::fclose(flags);
         log("rsx.debug_flags", debugFlags.c_str());
     }
+    materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
+    ApplyBoundsMode();
     threaded = debugFlags.find('S') == std::string::npos; // S: render on the game thread
     ConfigureVideo();
 
@@ -904,47 +918,46 @@ void RsxDevice::Impl::BindTexture(const Texture& texture, bool interfaceFilter)
         GCM_TEXTURE_ZFUNC_LESS, 0);
 }
 
-void RsxDevice::Impl::PrepareResidents(const std::vector<DrawBatch>& batches, const std::vector<ResidentStrip>& residents)
+void RsxDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing)
 {
-    // Runs after the previous frame has finished on the RSX, so a reset may reuse memory.
-    residentFor.assign(batches.size(), nullptr);
-    const auto current = [&](const ResidentStrip& r) -> const ResidentEntry* {
-        const auto found = residentEntries.find(r.strip);
-        return found != residentEntries.end() && found->second.revision == r.revision ? &found->second : nullptr;
-    };
+    // The builder filled in the strips already resident in this generation; upload the others.
+    if (missing.empty()) return;
     constexpr u32 vertexCapacity = kResidentVertexBytes / kResidentStride, indexCapacity = kResidentIndexBytes / 4u;
     std::uint64_t vertices = 0, indices = 0; // an upper bound: a strip drawn twice is counted twice
-    for (const auto& batch : batches)
-        if (batch.resident >= 0) {
-            const auto& r = residents[static_cast<std::size_t>(batch.resident)];
-            if (current(r)) continue;
-            vertices += r.strip->positions.size();
-            indices += r.strip->nativeTriangleOrder.size();
-        }
-    if (vertices) EnsureGpuIdle(); // strips are written below (and maybe the cache reset)
+    for (const auto index : missing) {
+        const auto& strip = *residents[index].strip;
+        vertices += strip.positions.size();
+        indices += strip.nativeTriangleOrder.size();
+    }
+    // New strips go to memory no strip uses yet, which the frame still on the RSX does not
+    // read; only a reset rewrites strips that frame may draw.
+    bool reset = false;
     if (residentVertices + vertices > vertexCapacity || residentIndices + indices > indexCapacity) {
-        residentEntries.clear();
+        EnsureGpuIdle();
+        ++residentGeneration; // the strips the builder found resident are not any more
         residentVertices = residentIndices = 0;
         ++residentResets;
+        reset = true;
     }
     // The PPU maps RSX local memory uncached, where a misaligned 8-byte store (which GCC emits
     // for small copies to the 44-byte vertex stride) raises an alignment exception. Each strip
     // is built in cached memory and moved with libc memcpy, as CopyVertices does.
     std::array<float, 48 * 11> stagedVertices;
     std::array<std::uint32_t, 138> stagedIndices;
-    for (std::size_t i = 0; i < batches.size(); ++i) {
-        if (batches[i].resident < 0) continue;
-        const auto& r = residents[static_cast<std::size_t>(batches[i].resident)];
-        if (const auto* entry = current(r)) {
-            residentFor[i] = entry;
-            continue;
-        }
+    const auto prepare = [&](ResidentStrip& r) {
         const auto& strip = *r.strip;
+        auto& residency = strip.residency;
+        if (residency.generation == residentGeneration && residency.revision == r.revision && residency.indexCount) {
+            r.indexOffset = residency.indexOffset; // uploaded for an earlier batch of this frame
+            r.indexCount = residency.indexCount;
+            return;
+        }
+        r.indexCount = 0;
         std::array<std::uint8_t, 48> order{};
         std::array<std::uint8_t, 138> local{};
         std::uint32_t count = 0;
         const auto unique = SolidStripTopology(strip, false, order, local, count);
-        if (!count || residentVertices + unique > vertexCapacity || residentIndices + count > indexCapacity) continue;
+        if (!count || residentVertices + unique > vertexCapacity || residentIndices + count > indexCapacity) return;
         const bool normals = strip.normals.size() == strip.positions.size();
         auto* out = stagedVertices.data();
         for (std::uint32_t k = 0; k < unique; ++k) {
@@ -962,15 +975,20 @@ void RsxDevice::Impl::PrepareResidents(const std::vector<DrawBatch>& batches, co
         for (std::uint32_t k = 0; k < count; ++k) stagedIndices[k] = residentVertices + local[k];
         std::memcpy(residentMemory + residentVertices * kResidentStride, stagedVertices.data(), unique * kResidentStride);
         std::memcpy(residentMemory + kResidentVertexBytes + residentIndices * 4u, stagedIndices.data(), count * 4u);
-        auto& entry = residentEntries[r.strip];
-        entry.revision = r.revision;
-        entry.indexOffset = kResidentVertexBytes + residentIndices * 4u;
-        entry.indexCount = count;
+        residency.revision = r.revision;
+        residency.generation = residentGeneration;
+        residency.indexOffset = kResidentVertexBytes + residentIndices * 4u;
+        residency.indexCount = count;
+        r.indexOffset = residency.indexOffset;
+        r.indexCount = count;
         residentVertices += unique;
         residentIndices += count;
         ++residentUploads;
-        residentFor[i] = &entry;
-    }
+    };
+    if (reset)
+        for (auto& r : residents) prepare(r);
+    else
+        for (const auto index : missing) prepare(residents[index]);
 }
 
 void RsxDevice::Impl::DrawTestPattern(unsigned byteOffset)
@@ -1108,6 +1126,8 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         }
         if (text != debugFlags) {
             debugFlags = text;
+            materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
+            ApplyBoundsMode();
             char detail[64];
             std::snprintf(detail, sizeof(detail), "frame=%llu flags=%s", static_cast<unsigned long long>(frameNumber),
                 debugFlags.c_str());
@@ -1127,6 +1147,8 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 EnsureOffscreen(target->id, target->width, target->height))
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
     options.residentSolidStrips = debugFlags.find('R') == std::string::npos; // R: CPU path (bring-up)
+    options.residentGeneration = residentGeneration;
+    options.unsharedResidentState = debugFlags.find('H') != std::string::npos; // H: A/B, no shared transforms/lighting
     if (!builderConfigured) {
         builder.KeepPartsSeparate(true);
         builderConfigured = true;
@@ -1139,7 +1161,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     gpuIdle = false;
     if (Debug('W')) EnsureGpuIdle(); // A/B: wait for the GPU before retirement (old order)
     HP2_STAGE_DETAIL(1004);
-    PrepareResidents(builder.Batches(), builder.Residents());
+    PrepareResidents(builder.Residents(), builder.MissingResidents());
     HP2_PROFILE_SWITCH(hp2::kProfileUpload);
     if (!ucodeLogged && fragmentUcode && std::memcmp(fragmentUcode, fragmentCopy.data(), fragmentBytes) != 0) {
         ucodeLogged = true;
@@ -1314,6 +1336,10 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             }
         };
         const auto& residents = builder.Residents();
+        const auto& residentTransforms = builder.ResidentTransforms();
+        const auto& residentLightings = builder.ResidentLightings();
+        // The transform and lighting last loaded: the strips of one model share theirs.
+        std::uint32_t loadedTransform = 0, loadedLighting = 0;
         const auto setResidentConstants = [&](const ResidentStrip& strip) {
             const std::array<float, 4> flag{{1.0f, strip.alphaScale, strip.scroll[0], strip.scroll[1]}};
             if (flag != residentFlag) {
@@ -1326,17 +1352,23 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kReflect], reflect.data());
                 residentReflect = reflect;
             }
-            std::array<float, 20> matrix{};
-            std::copy(strip.modelToClip.begin(), strip.modelToClip.end(), matrix.begin());
-            std::copy(strip.unit.begin(), strip.unit.end(), matrix.begin() + 16);
-            if (!residentMatrixValid || matrix != residentMatrix) {
-                for (int c = 0; c < 4; ++c)
-                    rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kColumn0 + c], matrix.data() + c * 4);
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kUnit], matrix.data() + 16);
-                residentMatrix = matrix;
+            if (!residentMatrixValid || strip.transform != loadedTransform) {
+                const auto& transform = residentTransforms[strip.transform];
+                std::array<float, 20> matrix{};
+                std::copy(transform.modelToClip.begin(), transform.modelToClip.end(), matrix.begin());
+                std::copy(transform.unit.begin(), transform.unit.end(), matrix.begin() + 16);
+                if (!residentMatrixValid || matrix != residentMatrix) {
+                    for (int c = 0; c < 4; ++c)
+                        rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kColumn0 + c], matrix.data() + c * 4);
+                    rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kUnit], matrix.data() + 16);
+                    residentMatrix = matrix;
+                }
                 residentMatrixValid = true;
+                loadedTransform = strip.transform;
             }
-            const auto& l = strip.lighting;
+            if (residentLightValid && strip.lighting == loadedLighting) return;
+            loadedLighting = strip.lighting;
+            const auto& l = residentLightings[strip.lighting];
             if (residentLightValid && std::memcmp(&l, &residentLight, sizeof(l)) == 0) return;
             const float light[4] = {l.lit ? 1.0f : 0.0f, l.alphaLit ? 1.0f : 0.0f, l.colourScale, l.alphaSpecularScale};
             const float shine[4] = {l.exponent, l.amplitude, l.alphaExponent, l.alphaAmplitude};
@@ -1424,7 +1456,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         for (std::size_t i = 0; i < batches.size(); ++i) {
             const auto& batch = batches[i];
             if (batch.target != pass) continue;
-            if (batch.resident >= 0 && !residentFor[i]) continue;
+            if (batch.resident >= 0 && !residents[static_cast<std::size_t>(batch.resident)].indexCount) continue;
             HP2_STAGE_DETAIL(300000 + static_cast<int>(i));
             Texture* sampledImage = nullptr;
             if (batch.sampledTarget >= 0) {
@@ -1676,8 +1708,12 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             if (Debug('x')) {
             } else if (batch.resident >= 0) {
                 ++residentDrawn;
-                rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, residentOffset + residentFor[i]->indexOffset,
-                    residentFor[i]->indexCount, GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+                const auto& resident = residents[static_cast<std::size_t>(batch.resident)];
+                if (context->current == afterResidentDraw && resident.indexOffset == residentDrawEnd) ++residentMergeable;
+                rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, residentOffset + resident.indexOffset, resident.indexCount,
+                    GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+                afterResidentDraw = context->current;
+                residentDrawEnd = resident.indexOffset + resident.indexCount * 4u;
             } else {
                 rsxDrawIndexArray(context, batch.lines ? GCM_TYPE_LINES : GCM_TYPE_TRIANGLES,
                     geometryOffset + static_cast<u32>(indexStart) + batch.firstIndex * 4u, batch.indexCount,
@@ -1741,26 +1777,29 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     if (end - periodStart >= std::chrono::seconds(5)) {
         const double n = periodFrames;
         const auto& s = builder.Statistics();
-        char detail[640];
+        char detail[768];
         std::snprintf(detail, sizeof(detail),
             "frames=%llu avg_frame_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u skipped_passes=%u skipped_targets=%u skipped_samples=%u skipped_blends=%u missing_textures=%u overflow=%u "
             "textures=%u texture_kb=%u uploads=%u evictions=%u command_kb=%u command_wraps=%u gpu_wait_ms=%.2f "
-            "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u",
+            "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
+            "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
             skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), textureBytes / 1024, uploadsThisPeriod,
             evictionsThisPeriod, static_cast<unsigned>((context->current - context->begin) * 4 / 1024), commandWraps, waitMs / n,
             static_cast<unsigned>(residentDrawn / n), residentUploads, residentResets,
             static_cast<unsigned>((residentVertices * kResidentStride + residentIndices * 4u) / 1024u), s.litVertices,
-            s.reflectionVertices);
+            s.reflectionVertices, s.residentTransforms, s.residentLightings, static_cast<unsigned>(residentMergeable / n),
+            ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed),
+            ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed));
         log("rsx.stats", detail);
         buildMs = uploadMs = submitMs = frameMs = waitMs = 0;
         periodFrames = 0;
         periodStart = end;
         uploadsThisPeriod = evictionsThisPeriod = skippedSamples = skippedBlends = missingTextures = overflow = 0;
         reuploadLogs = 8;
-        residentDrawn = residentUploads = residentResets = 0;
+        residentDrawn = residentUploads = residentResets = residentMergeable = 0;
     }
 }
 
@@ -1893,6 +1932,10 @@ void RsxDevice::RequestScreenshot(const char* path, const char* flags)
 }
 unsigned RsxDevice::Width() const noexcept { return impl_->width; }
 unsigned RsxDevice::Height() const noexcept { return impl_->height; }
+bool RsxDevice::MaterializesDrawOrder() const noexcept
+{
+    return impl_->materializeOrder.load(std::memory_order_relaxed);
+}
 
 } // namespace rsx
 } // namespace render

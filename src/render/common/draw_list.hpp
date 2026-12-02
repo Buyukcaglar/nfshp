@@ -11,7 +11,7 @@
 //    reference functions (EcstasyLitVertexColor / EcstasyReflectVertex), so the
 //    shaders stay a simple pass-through vertex program and one fragment program.
 //    Exception, opt-in (DrawListOptions::residentSolidStrips, PS3): solid strips and their
-//    environment-map passes become resident batches, transformed, lit and reflected by the
+//    specular and environment-map passes become resident batches, transformed, lit and reflected by the
 //    backend's vertex program from its own copy of the strip (ResidentStrip).
 //  - Fog passes are emitted as depth-palette batches (DrawBatch::depthPalette). The other
 //    full-screen post passes (focus, depth of field, black-and-white, destination filter)
@@ -82,20 +82,31 @@ struct DrawBatch {
     bool SameState(const DrawBatch& other) const noexcept;
 };
 
-// What a backend needs to transform and light one solid strip on the GPU. Positions are
-// local + unit.xyz with w = unit.w, then multiplied by modelToClip (column-major, with the
-// GS clip-Z remap and the display translation folded in). The colour follows
-// EcstasyGpuLighting; unlit strips use the authored colour (5-bit channel / 16) and alpha =
-// alphaScale, lit ones scale the lit alpha by alphaScale.
+// A resident strip's transform: positions are local + unit.xyz with w = unit.w, then
+// multiplied by modelToClip (column-major, with the GS clip-Z remap and the display
+// translation folded in). The strips of one model share one.
+struct ResidentTransform {
+    std::array<float, 16> modelToClip{};
+    std::array<float, 4> unit{};
+};
+
+// What a backend needs to transform and light one solid strip on the GPU: the transform
+// and lighting it uses (DrawListBuilder::ResidentTransforms / ResidentLightings, shared by
+// the strips with the same ones). The colour follows EcstasyGpuLighting; unlit strips use
+// the authored colour (5-bit channel / 16) and alpha = alphaScale, lit ones scale the lit
+// alpha by alphaScale.
 struct ResidentStrip {
     const EditorMarkerSolidGeometry::Strip* strip{};
     std::uint64_t revision{};           // strip->nativeVertexRevision when built (never 0)
     const EcstasyDrawCommand* command{}; // the frame's command (diagnostics)
-    std::array<float, 16> modelToClip{};
-    std::array<float, 4> unit{};
+    std::uint32_t transform{};          // ResidentTransforms() index
+    std::uint32_t lighting{};           // ResidentLightings() index; 0: authored colour (lit == alphaLit == false)
+    // The backend's copy of the strip (DrawListOptions::residentGeneration): filled in by the
+    // builder when the strip's residency is current, else by the backend when it uploads the
+    // strip. indexCount 0: not resident (yet).
+    std::uint32_t indexOffset{}, indexCount{};
     float alphaScale{};
     std::array<float, 2> scroll{};
-    EcstasyGpuLighting lighting;        // lit == alphaLit == false: authored colour
     // Environment-map pass (SolidReflectionStrip): uv and alpha from the reflection vector;
     // rgb is the base colour (lighting) when reflectionColour, else white; alpha is scaled by
     // reflectionAlphaScale (128/255 when the pass samples a render target) instead of alphaScale.
@@ -117,9 +128,16 @@ struct DrawListOptions {
     std::uint32_t logicalHeight{480};
     // Pixel size of offscreen targets 7..14 (index by target id); 0 = not available.
     std::array<std::array<std::uint32_t, 2>, 15> targetSize{};
-    // Emit solid strips and their environment-map passes as resident batches
+    // Emit solid strips and their specular and environment-map passes as resident batches
     // (DrawBatch::resident) instead of CPU-transformed vertices.
     bool residentSolidStrips{};
+    // The backend's resident copy generation (Strip::residency): strips copied in this
+    // generation at their current revision are reported resident (ResidentStrip::indexCount);
+    // the others are listed in MissingResidents(). 0: none is.
+    std::uint32_t residentGeneration{};
+    // Each resident strip gets its own transform and lighting, even when the previous strips
+    // already prepared the same ones (A/B of the sharing).
+    bool unsharedResidentState{};
 };
 
 struct DrawListStatistics {
@@ -130,6 +148,8 @@ struct DrawListStatistics {
     std::uint32_t skippedTargets{};     // draws into or from targets the backend lacks
     std::uint32_t emptyScissor{};
     std::uint32_t residentStrips{};     // batches emitted as resident strips
+    std::uint32_t residentTransforms{}; // distinct transforms / lightings they use
+    std::uint32_t residentLightings{};
     std::uint32_t litVertices{};        // CPU-lit solid vertices (EcstasyLitVertexColors)
     std::uint32_t reflectionVertices{}; // CPU reflection vertices (EcstasyReflectVertex)
 };
@@ -169,6 +189,12 @@ public:
     void CopyIndices(std::uint32_t* destination) const noexcept;
     const std::vector<DrawBatch>& Batches() const noexcept { return batches_; }
     const std::vector<ResidentStrip>& Residents() const noexcept { return residents_; }
+    // The backend fills in indexOffset/indexCount of the strips it uploads.
+    std::vector<ResidentStrip>& Residents() noexcept { return residents_; }
+    const std::vector<ResidentTransform>& ResidentTransforms() const noexcept { return transforms_; }
+    const std::vector<EcstasyGpuLighting>& ResidentLightings() const noexcept { return lightings_; }
+    // Residents() indices of the strips whose residency was not current when built.
+    const std::vector<std::uint32_t>& MissingResidents() const noexcept { return missing_; }
     const DrawListStatistics& Statistics() const noexcept { return statistics_; }
 
 private:
@@ -177,6 +203,9 @@ private:
         std::vector<std::uint32_t> indices;
         std::vector<DrawBatch> batches;
         std::vector<ResidentStrip> residents;
+        std::vector<ResidentTransform> transforms;
+        std::vector<EcstasyGpuLighting> lightings;
+        std::vector<std::uint32_t> missing;
         DrawListStatistics statistics;
     };
     struct Job {
@@ -203,6 +232,9 @@ private:
     std::vector<std::uint32_t> indices_;
     std::vector<DrawBatch> batches_;
     std::vector<ResidentStrip> residents_;
+    std::vector<ResidentTransform> transforms_;
+    std::vector<EcstasyGpuLighting> lightings_;
+    std::vector<std::uint32_t> missing_;
     DrawListStatistics statistics_;
     Output first_, second_;
     bool parallel_{};

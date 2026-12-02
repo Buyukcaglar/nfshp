@@ -45,6 +45,13 @@ enum ProfileSection : int {
     kProfileUpload,           // RSX: geometry copy into RSX memory
     kProfileTextures,         // RSX: texture resolve and upload
     kProfileCommands,         // RSX: batch state and draw commands
+    // AttachSolidPolys, split (the rest stays in kProfileSolidAttach):
+    kProfileSolidScan,        // alpha packets moved out
+    kProfileSolidChains,      // texture chains per target
+    kProfileSolidPriorities,  // priority lists and linked-texture anchors
+    kProfileSolidOrder,       // chain walk into the order
+    kProfileSolidPermute,     // commands moved into that order
+    kProfileSolidTeardown,    // scratch containers destroyed
     kProfileSectionCount
 };
 
@@ -53,6 +60,7 @@ inline const char* const kProfileSectionNames[kProfileSectionCount] = {
     "fx_sim", "surface", "events", "inspect", "menus_cam", "sound", "capture", "scenery",
     "scene_extra", "objects", "cars", "fx_draw", "alpha", "solid", "seal", "submit", "drawlist",
     "dl_wait", "resources", "envmap", "upload", "textures", "commands",
+    "sol_scan", "sol_chain", "sol_prio", "sol_order", "sol_perm", "sol_free",
 };
 
 } // namespace hp2

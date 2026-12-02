@@ -58,6 +58,13 @@
 #elif defined(__linux__)
 #include <sched.h>
 #endif
+#if defined(__PPU__) && defined(__ALTIVEC__)
+#include <altivec.h>
+// Keywords altivec.h defines as macros; this file spells them __vector and __bool.
+#undef vector
+#undef pixel
+#undef bool
+#endif
 
 namespace {
 const EditorMarkerSolid* findModelSolid(const EditorMarkerResources* root,uint32_t key)
@@ -1227,6 +1234,96 @@ void editorMarkerSolidBounds(const EditorMarkerSolid* solid,float minimum[3],flo
     maximum[1]=maximumY;
 }
 
+namespace {
+// The same test one lane at a time (targets without SSE; the PS3's A/B and check).
+[[maybe_unused]] int32_t ClassifyBoundsScalar(const float minimum[3],const float maximum[3],const float matrix[16])
+{
+    float base[4],xStep[4],yStep[4],zStep[4];
+    const float x=maximum[0]-minimum[0],y=maximum[1]-minimum[1],z=maximum[2]-minimum[2];
+    for (int axis=0;axis<4;++axis) {
+        const float first=matrix[axis]*minimum[0]+matrix[4+axis]*minimum[1];
+        base[axis]=(first+matrix[8+axis]*minimum[2])+matrix[12+axis];
+        xStep[axis]=matrix[axis]*x;yStep[axis]=matrix[4+axis]*y;zStep[axis]=matrix[8+axis]*z;
+    }
+    // Source constructs a base corner and three edge deltas, then clips
+    // the eight additions. Re-transforming eight positions changes rounding.
+    float corners[4][4];
+    for (int axis=0;axis<4;++axis) {
+        corners[0][axis]=base[axis];
+        corners[1][axis]=base[axis]+xStep[axis];
+        corners[2][axis]=corners[1][axis]+yStep[axis];
+        corners[3][axis]=base[axis]+yStep[axis];
+    }
+    uint32_t any=0,common=63;
+    for (int layer=0;layer<2;++layer)for (int corner=0;corner<4;++corner) {
+        float point[4];
+        for (int axis=0;axis<4;++axis)point[axis]=layer ? corners[corner][axis]+zStep[axis] : corners[corner][axis];
+        const float limit=std::fabs(point[3]);uint32_t flags=0;
+        for (int axis=0;axis<3;++axis) {
+            if (point[axis]>limit)flags|=1u<<(axis*2);
+            if (point[axis]<-limit)flags|=2u<<(axis*2);
+        }
+        any|=flags;common&=flags;
+        // As in the SIMD path: once two corners disagree, later corners cannot restore a
+        // common outside plane or remove an observed outside component.
+        if (any && !common)return 1;
+    }
+    return any==0 ? 2 : common==0 ? 1 : 0;
+}
+
+#if defined(__PPU__) && defined(__ALTIVEC__)
+// Cell PPU VMX: the SSE path's lanes, order and rounding. VMX has no plain multiply;
+// vec_madd with a -0.0 addend is the product rounded once, as a separate multiply rounds it
+// (the engine is built without FP contraction). All eight corners are tested (no early
+// exit, which never changes the result) and the outcome stays in vector registers until
+// one predicate, since moving a vector to a GPR goes through memory on the PPU.
+int32_t ClassifyBoundsVmx(const float minimum[3],const float maximum[3],const float matrix[16])
+{
+    const __vector float sign={-0.0f,-0.0f,-0.0f,-0.0f};
+    // Unaligned loads: the aligned blocks holding the first and last byte, then a permute.
+    const __vector unsigned char matrixPermute=vec_lvsl(0,matrix);
+    const __vector float r0=vec_ld(0,matrix),r1=vec_ld(16,matrix),r2=vec_ld(32,matrix),r3=vec_ld(48,matrix),
+        r4=vec_ld(63,matrix);
+    const __vector float mx=vec_perm(r0,r1,matrixPermute),my=vec_perm(r1,r2,matrixPermute),
+        mz=vec_perm(r2,r3,matrixPermute),mw=vec_perm(r3,r4,matrixPermute);
+    const __vector float low=vec_perm(vec_ld(0,minimum),vec_ld(11,minimum),vec_lvsl(0,minimum));
+    const __vector float high=vec_perm(vec_ld(0,maximum),vec_ld(11,maximum),vec_lvsl(0,maximum));
+    const __vector float extent=vec_sub(high,low);
+    const __vector float first=vec_add(vec_madd(mx,vec_splat(low,0),sign),vec_madd(my,vec_splat(low,1),sign));
+    const __vector float base=vec_add(vec_add(first,vec_madd(mz,vec_splat(low,2),sign)),mw);
+    const __vector float xStep=vec_madd(mx,vec_splat(extent,0),sign);
+    const __vector float yStep=vec_madd(my,vec_splat(extent,1),sign);
+    const __vector float zStep=vec_madd(mz,vec_splat(extent,2),sign);
+    const __vector float corner1=vec_add(base,xStep);
+    const __vector float corners[4]={base,corner1,vec_add(corner1,yStep),vec_add(base,yStep)};
+    // Per lane (x, y, z; w never passes |w|): outside above or below on any corner, on all.
+    __vector unsigned int anyAbove=vec_splat_u32(0),anyBelow=anyAbove;
+    __vector unsigned int allAbove=vec_splat_u32(-1),allBelow=allAbove;
+    const auto test=[&](__vector float point) {
+        const __vector float limit=vec_andc(vec_splat(point,3),sign);
+        const auto above=(__vector unsigned int)vec_cmpgt(point,limit);
+        const auto below=(__vector unsigned int)vec_cmplt(point,vec_xor(limit,sign));
+        anyAbove=vec_or(anyAbove,above);
+        anyBelow=vec_or(anyBelow,below);
+        allAbove=vec_and(allAbove,above);
+        allBelow=vec_and(allBelow,below);
+    };
+    for(int corner=0;corner<4;++corner)test(corners[corner]);
+    for(int corner=0;corner<4;++corner)test(vec_add(corners[corner],zStep));
+    const __vector unsigned int none=vec_splat_u32(0);
+    if(vec_all_eq(vec_or(anyAbove,anyBelow),none))return 2;
+    return vec_all_eq(vec_or(allAbove,allBelow),none) ? 1:0;
+}
+#endif
+} // namespace
+
+#if defined(__PPU__)
+namespace hp2 {
+std::atomic<int> ecstasyBoundsMode{0};
+std::atomic<std::uint32_t> ecstasyBoundsChecks{0},ecstasyBoundsMismatches{0};
+} // namespace hp2
+#endif
+
 int32_t ecstasyClassifyBounds(const float minimum[3],const float maximum[3],const float matrix[16])
 {
 #if defined(_M_X64) || defined(__SSE2__)
@@ -1257,35 +1354,18 @@ int32_t ecstasyClassifyBounds(const float minimum[3],const float maximum[3],cons
         if(any && !common)return 1;
     }
     return any==0 ? 2:common==0 ? 1:0;
+#elif defined(__PPU__) && defined(__ALTIVEC__)
+    const int mode=hp2::ecstasyBoundsMode.load(std::memory_order_relaxed);
+    if(mode==1)return ClassifyBoundsScalar(minimum,maximum,matrix);
+    const int32_t result=ClassifyBoundsVmx(minimum,maximum,matrix);
+    if(mode==2) {
+        hp2::ecstasyBoundsChecks.fetch_add(1,std::memory_order_relaxed);
+        if(result!=ClassifyBoundsScalar(minimum,maximum,matrix))
+            hp2::ecstasyBoundsMismatches.fetch_add(1,std::memory_order_relaxed);
+    }
+    return result;
 #else
-    float base[4],xStep[4],yStep[4],zStep[4];
-    const float x=maximum[0]-minimum[0],y=maximum[1]-minimum[1],z=maximum[2]-minimum[2];
-    for (int axis=0;axis<4;++axis) {
-        const float first=matrix[axis]*minimum[0]+matrix[4+axis]*minimum[1];
-        base[axis]=(first+matrix[8+axis]*minimum[2])+matrix[12+axis];
-        xStep[axis]=matrix[axis]*x;yStep[axis]=matrix[4+axis]*y;zStep[axis]=matrix[8+axis]*z;
-    }
-    // Source constructs a base corner and three edge deltas, then clips
-    // the eight additions. Re-transforming eight positions changes rounding.
-    float corners[4][4];
-    for (int axis=0;axis<4;++axis) {
-        corners[0][axis]=base[axis];
-        corners[1][axis]=base[axis]+xStep[axis];
-        corners[2][axis]=corners[1][axis]+yStep[axis];
-        corners[3][axis]=base[axis]+yStep[axis];
-    }
-    uint32_t any=0,common=63;
-    for (int layer=0;layer<2;++layer)for (int corner=0;corner<4;++corner) {
-        float point[4];
-        for (int axis=0;axis<4;++axis)point[axis]=layer ? corners[corner][axis]+zStep[axis] : corners[corner][axis];
-        const float limit=std::fabs(point[3]);uint32_t flags=0;
-        for (int axis=0;axis<3;++axis) {
-            if (point[axis]>limit)flags|=1u<<(axis*2);
-            if (point[axis]<-limit)flags|=2u<<(axis*2);
-        }
-        any|=flags;common&=flags;
-    }
-    return any==0 ? 2 : common==0 ? 1 : 0;
+    return ClassifyBoundsScalar(minimum,maximum,matrix);
 #endif
 }
 
@@ -2024,27 +2104,41 @@ void EcstasyFrame::AddPolygon(const frontend::FlailerPoly& polygon,
     commands_.push_back(command);
 }
 
+void EcstasyFrame::SyncDrawOrder()
+{
+    // Captures only append to commands_ (scenery workers and model chunks are merged at the
+    // end as well), so new commands enter the draw order in capture order.
+    Require(commands_.size()<=std::numeric_limits<std::uint32_t>::max(),
+        "Frame command count exceeds the draw order's index range");
+    for(auto index=orderedThrough_;index<commands_.size();++index)
+        drawOrder_.push_back(static_cast<std::uint32_t>(index));
+    orderedThrough_=commands_.size();
+}
+
+void EcstasyFrame::MarkOrderBoundary()
+{
+    SyncDrawOrder();
+    pendingAlphaBegin_=drawOrder_.size();
+}
+
 void EcstasyFrame::AttachSolidPolys()
 {
     HP2_PROFILE(kProfileSolidAttach);
     Require(phase_==Phase::Building,"Cannot attach solid lists in a sealed graphics frame");
-    HP2_STAGE(440);
+    HP2_STAGE(440);HP2_PROFILE_SWITCH(kProfileSolidScan);
+    SyncDrawOrder();
     // PAL10BB20 walks only the solid texture chains. The alpha arena/list
     // survives this call, including the two display calls1134A4/1135B8
     // between scenery/particles, environment remap and the later cars.
-    const auto count=static_cast<std::size_t>(std::count_if(
-        commands_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_),commands_.end(),
-        [](const EcstasyDrawCommand& command){return command.depthSorted;}));
-    pendingAlphaCommands_.reserve(pendingAlphaCommands_.size()+count);
+    // All ordering below moves 32-bit command indices; the commands themselves
+    // (about 400 bytes each) stay where they were captured until Seal.
     auto output=pendingAlphaBegin_;
-    for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
-        if(commands_[index].depthSorted)pendingAlphaCommands_.push_back(std::move(commands_[index]));
-        else {
-            if(output!=index)commands_[output]=std::move(commands_[index]);
-            ++output;
-        }
+    for(auto position=pendingAlphaBegin_;position<drawOrder_.size();++position) {
+        const auto index=drawOrder_[position];
+        if(commands_[index].depthSorted)pendingAlphaCommands_.push_back(index);
+        else drawOrder_[output++]=index;
     }
-    commands_.resize(output);
+    drawOrder_.resize(output);
     HP2_STAGE(441);
     if(output==pendingAlphaBegin_)return;
     // AddTexturesSorted PAL109358..109488 groups the first-use texture
@@ -2067,20 +2161,20 @@ void EcstasyFrame::AttachSolidPolys()
     struct TextureChain {
         const TextureInfo* texture{};
         const EcstasyRenderTarget* sampled{};
-        std::array<std::size_t,15> first,last;
+        std::array<std::uint32_t,15> first,last;
         TextureChain(const TextureInfo* image,const EcstasyRenderTarget* target)
             :texture(image),sampled(target)
         {
-            first.fill(std::numeric_limits<std::size_t>::max());last=first;
+            first.fill(std::numeric_limits<std::uint32_t>::max());last=first;
         }
     };
-    constexpr auto noCommand=std::numeric_limits<std::size_t>::max();
+    constexpr auto noCommand=std::numeric_limits<std::uint32_t>::max();
     // Each command has exactly one target. Link its position once rather
     // than rescanning every texture's full command list for all15 targets.
-    // These indices are scratch only; original frame/texture owners survive
-    // until the ordered command values have been moved back below.
-    HP2_STAGE_DETAIL(static_cast<int>(output-pendingAlphaBegin_));
-    std::pmr::vector<std::size_t> next(output-pendingAlphaBegin_,noCommand,&scratch);
+    // Positions are relative to this flush (pendingAlphaBegin_).
+    const auto base=pendingAlphaBegin_;
+    HP2_STAGE_DETAIL(static_cast<int>(output-base));HP2_PROFILE_SWITCH(kProfileSolidChains);
+    std::pmr::vector<std::uint32_t> next(output-base,noCommand,&scratch);
     HP2_STAGE(447);
     std::pmr::vector<TextureChain> chains{&scratch};
     using ChainKey=std::pair<const TextureInfo*,const EcstasyRenderTarget*>;
@@ -2098,15 +2192,16 @@ void EcstasyFrame::AttachSolidPolys()
     // only an already-created chain index is reused, never its draw order.
     const TextureInfo* previousTexture=nullptr;
     const EcstasyRenderTarget* previousSampled=nullptr;
-    std::size_t previousChain=noCommand;
-    for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
-        const auto& command=commands_[index];
+    std::size_t previousChain=std::numeric_limits<std::size_t>::max();
+    for(auto position=base;position<output;++position) {
+        const auto& command=commands_[drawOrder_[position]];
         const auto* texture=command.orderingTexture ? command.orderingTexture:command.texture;
         const auto* sampled=texture ? nullptr:command.sampledTarget;
         Require((texture || sampled) && command.target && command.target->id>=0 && command.target->id<15,
             "Solid texture chain lost its original image or target");
         std::size_t chainIndex=previousChain;
-        if(previousChain==noCommand || texture!=previousTexture || sampled!=previousSampled) {
+        if(previousChain==std::numeric_limits<std::size_t>::max() || texture!=previousTexture ||
+            sampled!=previousSampled) {
             const auto key=std::make_pair(texture,sampled);
             auto found=active.find(key);
             if(found==active.end()) {
@@ -2118,11 +2213,12 @@ void EcstasyFrame::AttachSolidPolys()
         }
         auto& chain=chains[chainIndex];
         const auto target=static_cast<std::size_t>(command.target->id);
-        if(chain.last[target]==noCommand)chain.first[target]=index;
-        else next[chain.last[target]-pendingAlphaBegin_]=index;
-        chain.last[target]=index;
+        const auto relative=static_cast<std::uint32_t>(position-base);
+        if(chain.last[target]==noCommand)chain.first[target]=relative;
+        else next[chain.last[target]]=relative;
+        chain.last[target]=relative;
     }
-    HP2_STAGE(443);
+    HP2_STAGE(443);HP2_PROFILE_SWITCH(kProfileSolidPriorities);
     std::array<std::pmr::list<std::size_t>,8> priorities{{
         std::pmr::list<std::size_t>{&scratch},std::pmr::list<std::size_t>{&scratch},
         std::pmr::list<std::size_t>{&scratch},std::pmr::list<std::size_t>{&scratch},
@@ -2155,41 +2251,22 @@ void EcstasyFrame::AttachSolidPolys()
             anchors[parent]={value,std::prev(priorities[value].end())};
         }
     }
-    // Keep the source chain walk, but carry only source indices through
-    // the permutation. Copying every large captured lighting/transform
-    // value to a second command buffer and back is unnecessary. A cycle
-    // moves each nonidentity command once plus one temporary per cycle.
-    // No command or borrower can outlive this exact source flush.
-    HP2_STAGE(444);
-    std::pmr::vector<std::size_t> order{&scratch};
-    order.reserve(output-pendingAlphaBegin_);
+    HP2_STAGE(444);HP2_PROFILE_SWITCH(kProfileSolidOrder);
+    std::pmr::vector<std::uint32_t> order{&scratch};
+    order.reserve(output-base);
     for(const auto& bucket:priorities)for(const auto chain:bucket) {
         // AttachSolidPolys10BC40..10BCC0 walks all15 target chains for
         // each texture. Material's base/specular/reflection packets remain
         // together inside their actual parent chain and original target.
         for(const auto first:chains[chain].first)
-            for(auto index=first;index!=noCommand;index=next[index-pendingAlphaBegin_])
-                order.push_back(index-pendingAlphaBegin_);
+            for(auto position=first;position!=noCommand;position=next[position])
+                order.push_back(drawOrder_[base+position]);
     }
-    HP2_STAGE(445);
-    Require(order.size()==output-pendingAlphaBegin_,"Native solid command order lost a source command");
-    static_assert(std::is_nothrow_move_constructible<EcstasyDrawCommand>::value &&
-        std::is_nothrow_move_assignable<EcstasyDrawCommand>::value,
-        "In-place native command ordering requires nonthrowing value moves");
-    for(std::size_t start=0;start<order.size();++start) {
-        if(order[start]==start)continue;
-        auto saved=std::move(commands_[pendingAlphaBegin_+start]);
-        auto destination=start;
-        while(order[destination]!=start) {
-            const auto source=order[destination];
-            commands_[pendingAlphaBegin_+destination]=std::move(commands_[pendingAlphaBegin_+source]);
-            order[destination]=destination;destination=source;
-        }
-        commands_[pendingAlphaBegin_+destination]=std::move(saved);
-        order[destination]=destination;
-    }
+    HP2_STAGE(445);HP2_PROFILE_SWITCH(kProfileSolidPermute);
+    Require(order.size()==output-base,"Native solid command order lost a source command");
+    std::copy(order.begin(),order.end(),drawOrder_.begin()+static_cast<std::ptrdiff_t>(base));
     pendingAlphaBegin_=output;
-    HP2_STAGE(446);
+    HP2_STAGE(446);HP2_PROFILE_SWITCH(kProfileSolidTeardown); // the locals' destructors follow
 }
 
 void EcstasyFrame::RenderScreenPolygon(const frontend::FlailerPoly& polygon,
@@ -2250,10 +2327,10 @@ void EcstasyFrame::AttachAlphaPolys()
     // Earlier solid-only boundaries may have retained alpha packets. Insert
     // them before newer pending packets to preserve source insertion order,
     // including equal-key and grouped material-pass tie behavior below.
+    // As in AttachSolidPolys, only command indices move.
     if(!pendingAlphaCommands_.empty()) {
-        commands_.insert(commands_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_),
-            std::make_move_iterator(pendingAlphaCommands_.begin()),
-            std::make_move_iterator(pendingAlphaCommands_.end()));
+        drawOrder_.insert(drawOrder_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_),
+            pendingAlphaCommands_.begin(),pendingAlphaCommands_.end());
         pendingAlphaCommands_.clear();
     }
     // PAL10B838 flushes one list per target after the solid lists. Its
@@ -2276,10 +2353,10 @@ void EcstasyFrame::AttachAlphaPolys()
 #endif
     HP2_STAGE(432);
     std::pmr::vector<Packet> alpha{&scratch};
-    alpha.reserve(commands_.size()-pendingAlphaBegin_);
+    alpha.reserve(drawOrder_.size()-pendingAlphaBegin_);
     HP2_STAGE(433);
-    for(auto index=pendingAlphaBegin_;index<commands_.size();++index) {
-        const auto& command=commands_[index];
+    for(auto index=pendingAlphaBegin_;index<drawOrder_.size();++index) {
+        const auto& command=commands_[drawOrder_[index]];
         if(!command.depthSorted)continue;
         const auto* texture=command.orderingTexture ? command.orderingTexture:command.texture;
         Require(texture && texture->descriptor && command.target &&
@@ -2291,8 +2368,8 @@ void EcstasyFrame::AttachAlphaPolys()
         std::memcpy(&packet.bits,&command.sortDepth,sizeof(packet.bits));
         packet.key=(packet.bits&0x80000000u) ? ~packet.bits:packet.bits^0x80000000u;
         if(command.alphaGroup) {
-            while(packet.end<commands_.size() && commands_[packet.end].alphaGroup==command.alphaGroup) {
-                const auto& member=commands_[packet.end];
+            while(packet.end<drawOrder_.size() && commands_[drawOrder_[packet.end]].alphaGroup==command.alphaGroup) {
+                const auto& member=commands_[drawOrder_[packet.end]];
                 const auto* memberTexture=member.orderingTexture ? member.orderingTexture:member.texture;
                 Require(member.depthSorted && memberTexture==texture && member.target==command.target,
                     "Alpha group no longer represents one original direct packet");
@@ -2312,17 +2389,18 @@ void EcstasyFrame::AttachAlphaPolys()
         });
         HP2_STAGE(436);
         auto& ordered=orderingScratch_;
-        struct ClearScratch {std::vector<EcstasyDrawCommand>& value;~ClearScratch(){value.clear();}} clear{ordered};
+        struct ClearScratch {std::vector<std::uint32_t>& value;~ClearScratch(){value.clear();}} clear{ordered};
         ordered.clear();
-        ordered.reserve(commands_.size()-pendingAlphaBegin_);
-        for(auto index=pendingAlphaBegin_;index<commands_.size();++index)
-            if(!commands_[index].depthSorted)ordered.push_back(std::move(commands_[index]));
+        ordered.reserve(drawOrder_.size()-pendingAlphaBegin_);
+        for(auto index=pendingAlphaBegin_;index<drawOrder_.size();++index)
+            if(!commands_[drawOrder_[index]].depthSorted)ordered.push_back(drawOrder_[index]);
         for(const auto& packet:alpha)
             for(auto index=packet.begin;index<packet.end;++index)
-                ordered.push_back(std::move(commands_[index]));
-        std::move(ordered.begin(),ordered.end(),commands_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_));
+                ordered.push_back(drawOrder_[index]);
+        Require(ordered.size()==drawOrder_.size()-pendingAlphaBegin_,"Alpha ordering lost a source command");
+        std::copy(ordered.begin(),ordered.end(),drawOrder_.begin()+static_cast<std::ptrdiff_t>(pendingAlphaBegin_));
     }
-    pendingAlphaBegin_=commands_.size();
+    pendingAlphaBegin_=drawOrder_.size();
     HP2_STAGE(435);
 }
 
@@ -2585,7 +2663,7 @@ void EcstasyFrame::DisplayFilter(const CarCinematicServices& views,ResourceRegis
         command.screenFilter=filter;command.feedbackGroup=group;command.zWriteEnabled=false;
         commands_.push_back(command);
     }
-    pendingAlphaBegin_=commands_.size();
+    MarkOrderBoundary();
 }
 
 void EcstasyFrame::DisplayRadialBlur(const CarCinematicServices& views)
@@ -3219,6 +3297,11 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         textures.reserve(geometry.textures.size());
         for(const auto& binding:geometry.textures)
             textures.push_back(textureInfoForDescriptor(binding.texture));
+    } else {
+        // Serial capture resolves each binding once per call, on first use, instead of one
+        // hash lookup per strip. Bindings only change above (replacement table) or between
+        // calls, never during this strip loop.
+        textures.assign(geometry.textures.size(),nullptr);
     }
     const EditorMarkerLightMaterial* fallbackMaterial=nullptr;
     if(model.resources) {
@@ -3235,12 +3318,14 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         const auto& strip=geometry.strips[index];
         if (strip.flags&0x400u)return;
         const auto& descriptor=stripTexture(geometry,strip);
-        const TextureInfo* texture=nullptr;
-        if(staticTextureIndex_) {
-            const auto found=staticTextureIndex_->find(&descriptor);
-            if(found!=staticTextureIndex_->end())texture=found->second;
-        } else texture=parallel ? textures[static_cast<std::size_t>(strip.textureIndex)]:
-            textureInfoForDescriptor(&descriptor);
+        auto& cached=textures[static_cast<std::size_t>(strip.textureIndex)];
+        if(!parallel && !cached) {
+            if(staticTextureIndex_) {
+                const auto found=staticTextureIndex_->find(&descriptor);
+                if(found!=staticTextureIndex_->end())cached=found->second;
+            } else cached=textureInfoForDescriptor(&descriptor);
+        }
+        const TextureInfo* texture=cached;
         Require(texture,"Model texture is absent from the canonical TexturePack");
         // Final RenderStrips10DF1C..10DF50: target's alpha-only/opaque-only
         // passes are encoded by caller flags8/16; no second strip list.
@@ -3691,7 +3776,23 @@ void EcstasyFrame::RetireStripAfterCompletion(frontend::FlailerStrip& strip)
 void EcstasyFrame::Seal()
 {
     Require(phase_==Phase::Building,"Graphics frame was already sealed");
-    AttachAlphaPolys();HP2_STAGE(437);phase_=Phase::Ready;
+    AttachAlphaPolys();HP2_STAGE(437);
+    Require(pendingAlphaCommands_.empty() && orderedThrough_==commands_.size() &&
+        drawOrder_.size()==commands_.size(),"Sealed draw order lost a captured command");
+    bool identity=true;
+    for(std::size_t position=0;position<drawOrder_.size() && identity;++position)
+        identity=drawOrder_[position]==position;
+    if(identity)drawOrder_.clear();
+    else if(!keepDrawOrderIndirect_) {
+        // Consumers that walk Commands() get them in draw order: one move per command.
+        auto& ordered=materializeScratch_;
+        ordered.clear();ordered.reserve(commands_.size());
+        for(const auto index:drawOrder_)ordered.push_back(std::move(commands_[index]));
+        commands_.swap(ordered);
+        ordered.clear();
+        drawOrder_.clear();
+    }
+    phase_=Phase::Ready;
 }
 void EcstasyFrame::MarkSubmitted()
 {
@@ -3714,7 +3815,8 @@ void EcstasyFrame::CancelBeforeSubmit()
 void EcstasyFrame::BeginNextFrame()
 {
     Require(phase_==Phase::Complete,"Only a completed graphics frame can be reused");
-    Require(commands_.empty() && pendingAlphaCommands_.empty() && orderingScratch_.empty() &&
+    Require(commands_.empty() && drawOrder_.empty() && orderedThrough_==0 &&
+        pendingAlphaCommands_.empty() && orderingScratch_.empty() && materializeScratch_.empty() &&
         visibleScratch_.empty() && modelStripScratch_.empty() && modelTextureScratch_.empty() && depthTransfers_.empty() &&
         retainedStrips_.empty() && worldPolygons_.empty() && liveWorldStrips_==0 &&
         animatedStrips_.empty() && liveParticleGroups_==0 && !textureAnimationResources_,
@@ -3729,7 +3831,8 @@ void EcstasyFrame::BeginNextFrame()
 void EcstasyFrame::Release() noexcept
 {
     textureAnimationResources_=nullptr;environmentCameraFaces_=0;
-    commands_.clear();pendingAlphaCommands_.clear();orderingScratch_.clear();visibleScratch_.clear();depthTransfers_.clear();
+    commands_.clear();drawOrder_.clear();orderedThrough_=0;materializeScratch_.clear();
+    pendingAlphaCommands_.clear();orderingScratch_.clear();visibleScratch_.clear();depthTransfers_.clear();
     modelStripScratch_.clear();modelTextureScratch_.clear();
     for(auto& chunk:modelCaptureScratch_) {
         chunk.commands.clear();chunk.animatedStrips.clear();chunk.alphaGroups=0;

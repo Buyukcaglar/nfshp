@@ -470,7 +470,11 @@ public:
         sysUsleep(static_cast<std::uint32_t>(us > 100000 ? 100000 : us));
     }
 
-    void SetMenuInput(bool menu, bool, bool) noexcept override { menuInput_ = menu; }
+    void SetMenuInput(bool menu, bool, bool split) noexcept override
+    {
+        menuInput_ = menu;
+        split_ = split; // split-screen: two players own ports 0 and 1 (see PollPads)
+    }
     // Race steps can take longer than 1/60 s here; at most 4 steps of debt are kept,
     // so a slow stretch slows the game down instead of starving presentation.
     hp2::NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept override
@@ -500,10 +504,13 @@ public:
 
     // Game port 0 is the pad the player is using, not physical slot 0: the menus only
     // accept some choices (Quick Race, the event tree) from port 0, and slot 0 can be
-    // taken by another device such as webMAN's virtual pad. Until the port-0 pad has
-    // been pressed, port 0 moves to whichever pad is pressed first; after that it stays
-    // until that pad disconnects (so two players never swap). Port 1 is the next
-    // connected pad.
+    // taken by another device such as webMAN's virtual pad.
+    // One player (no split screen): port 0 moves to whichever pad presses a button, so
+    // any controller in any slot can take over at any time, also after another pad (or
+    // webMAN's virtual pad) was used.
+    // Split screen: until the port-0 pad has been pressed, port 0 moves to whichever pad
+    // is pressed first; after that it stays until that pad disconnects, so the two players
+    // never swap. Port 1 is the next connected pad.
     void PollPads()
     {
         padInfo info{};
@@ -513,21 +520,33 @@ public:
         }
         bool connected[kPadSlots]{};
         bool pressed[kPadSlots]{};
+        bool newPress[kPadSlots]{};
         for (int slot = 0; slot < kPadSlots; ++slot) {
             if (!info.status[slot]) {
                 last_[slot] = padData{};
+                held_[slot] = 0;
                 continue;
             }
             connected[slot] = true;
             padData pad{};
             // A report with no length means "no change since the last one".
             if (ioPadGetData(static_cast<u32>(slot), &pad) == 0 && pad.len != 0) last_[slot] = pad;
-            pressed[slot] = (last_[slot].button[2] | last_[slot].button[3]) != 0;
+            const unsigned buttons = ((last_[slot].button[2] & 0xffu) << 8) | (last_[slot].button[3] & 0xffu);
+            pressed[slot] = buttons != 0;
+            newPress[slot] = (buttons & ~held_[slot]) != 0; // a button went down since the last poll
+            held_[slot] = buttons;
         }
         int primary = primary_ >= 0 && connected[primary_] ? primary_ : -1;
         if (primary != primary_) primaryUsed_ = false;
         if (primary >= 0 && pressed[primary]) primaryUsed_ = true;
-        if (primary < 0 || !primaryUsed_)
+        if (!split_) {
+            if (primary < 0 || !newPress[primary])
+                for (int slot = 0; slot < kPadSlots; ++slot)
+                    if (connected[slot] && newPress[slot]) {
+                        primary = slot;
+                        break;
+                    }
+        } else if (primary < 0 || !primaryUsed_)
             for (int slot = 0; slot < kPadSlots; ++slot)
                 if (connected[slot] && pressed[slot]) {
                     primary = slot;
@@ -565,7 +584,7 @@ public:
         const auto frames = static_cast<double>(frames_ - profileFrames_);
         profileFrames_ = frames_;
         if (frames <= 0) return;
-        char line[700];
+        char line[1000];
         int used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
         double total = 0;
         for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
@@ -580,6 +599,9 @@ public:
             std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
         LogEvent("profile.ms", line);
     }
+    // The shared draw list follows the frame's draw order; Seal need not move the commands.
+    // (rsx_debug.txt M: Seal moves them instead, for A/B tests.)
+    bool ConsumesDrawOrder() const noexcept override { return !(device_ && device_->MaterializesDrawOrder()); }
     void SubmitFrame(hp2::EcstasyFrame& frame) override
     {
         TraceCall("SubmitFrame", g_traceSubmit);
@@ -722,9 +744,11 @@ private:
     hp2::NativeFrameTiming::Clock::time_point nextFrame_{};
     static constexpr int kPadSlots = 7; // ioPadInit(7)
     padData last_[kPadSlots]{};
+    unsigned held_[kPadSlots]{}; // digital buttons at the last poll, for new presses
     int primary_{-1}, secondary_{-1};
     bool primaryUsed_{};
     bool menuInput_{};
+    bool split_{};
     std::uint64_t frames_{};
 };
 

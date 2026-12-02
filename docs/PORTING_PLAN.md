@@ -308,9 +308,57 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     smaller things: sorting indices, or keeping matrices out of the command.
   - **Scenario 64** is the heaviest track seen: ~4600 batches, ~100 ms frames. There the
     render thread is busy too (`drawlist` 20.5, `commands` 25 ms per frame).
+  - **Draw order by index (2 Dec).** The frame keeps its commands where they were captured;
+    `AttachSolidPolys`/`AttachAlphaPolys` order 32-bit indices (`EcstasyFrame::DrawOrder`).
+    Hosts whose renderer is the shared draw list (PS3, Vita: `ConsumesDrawOrder`) read
+    the commands through that order, with a prefetch two commands ahead; for every other
+    consumer `Seal` moves the commands into draw order once (one move per command, where
+    the old code moved each solid command about twice and each alpha one four times).
+    Verified on x64 headless against a copy of the old ordering, every sealed frame: 123 M
+    commands in both modes, no difference. PS3 run 53 (scenario 24, ~2600 commands, same
+    race, `rsx_debug.txt` `M` = move at Seal): frames 54-58 ms with the index order,
+    69-80 ms with `M`. `M` costs `seal` 4.7 ms, and the slower frames run more fixed-rate
+    simulation steps (collide, sound, ... all rise); the index order costs the draw list
+    nothing measurable (8.3 ms both). `AttachSolidPolys` is now ~2 ms (`sol_*` sections:
+    scan 0.6, chains 1.0, order 0.2, rest 0.3). Same build: texture lookups resolved once
+    per binding and `RenderModel` call (x64: 0.62 instead of 1.19 lookups per strip) and
+    the early exit in the scalar `ecstasyClassifyBounds` (PPU path). Scenery on scenario 24:
+    9 ms, of which tree walk/LOD (4101) ~29 %, strip capture (4104) ~35 %.
     Gotcha: the PPU maps RSX local memory uncached, and a misaligned 8-byte store there
     (GCC inlines small `memcpy`s at the 44-byte vertex stride as `std`) kills the thread.
     Write RSX memory only through libc `memcpy` from a cached staging buffer.
+  - **Render critical path (2 Dec).** Run 53's watchdog samples, taken while the game thread
+    waits in `SubmitFrame`: per-command batch state (1100) 27 %, `PrepareResidents` (1004)
+    17 %, CPU-lit strips (1101/1102) ~20 %. Changes:
+    (a) Resident strips share their transform (same target and matrix) and lighting (same
+    light context, material and flags): `ResidentStrip` holds indices into
+    `DrawListBuilder::ResidentTransforms`/`ResidentLightings` instead of ~350 bytes of its
+    own. Headless demo: about 96 transforms and 25 lightings for 756 residents a frame.
+    `HP2_RESIDENT_CHECK` now also builds each frame without sharing
+    (`DrawListOptions::unsharedResidentState`, PS3 flag `H`): 1,192 frames, identical bytes.
+    (b) Where a strip's resident copy is lives in the strip (`Strip::residency`: generation,
+    revision, index range); a copy of a strip starts without one. The builder reports the
+    strips already resident, so `PrepareResidents` touches only the new ones (it did two
+    hash lookups per resident batch). Appending a strip no longer waits for the GPU; only a
+    cache reset does (the frame still on the RSX never reads unused memory).
+    (c) The specular pass (`SolidSpecularStrip`, the base strip again with a falloff texture)
+    is resident too; it was most of the CPU-lit strips. Headless check: 22.1 M vertices
+    (13.1 M specular), 314 differ by one 1/128 step, none more (as before).
+    (d) `ecstasyClassifyBounds` has a VMX path on the PPU (PS3 flags: `V` scalar, `v` both,
+    counting disagreements in `rsx.stats`). Same lanes, order and rounding as the SSE path:
+    `vec_madd` with a -0.0 addend as the multiply. qemu-ppc64 test against the scalar code
+    (extracted from the source): 3 M random boxes, unaligned data, 0 differences.
+    PS3 run 54 (the menus picked scenario 16 this time, so compare phases, not runs):
+    CPU-lit vertices 0 (from 2,200-3,600); `PrepareResidents` 3-4 % of the render samples
+    (from 17 %); `v` ran 6.4 M bounds tests on the console with 0 disagreements; `scenery`
+    9.2-10.0 ms with VMX against 11.8 ms with `V`; `drawlist` build 6.5-6.7 ms shared against
+    7.8 ms with `H` (653 transforms and 52 lightings a frame, against 2,634 and 797). About 660
+    of the ~2,640 resident draws directly follow a draw of the next indices with no command in
+    between (`resident_mergeable`). Frames stayed 59-64 ms because this track is GPU-bound:
+    the render thread waits 23-37 ms a frame for the RSX (`gpu_wait_ms`), and pass 0's solid
+    draws take 36.8 ms for 1,243 draws (14.4 ms for 1,345 on scenario 24, similar triangle
+    counts). RSX textures are level 0 only, in linear (pitch) layout; the PC path uploads the
+    authored mip chain (`DecodeTextureUpload`).
   - Tools: `tools/ps3/console.py` (upload/select/press/shot/log/cleanup); `shot OUT FLAGS`
     renders one audited frame with rsx_debug-style flags (`u` untextured, `d` no depth test,
     `w` white textures, `f` no fog).
