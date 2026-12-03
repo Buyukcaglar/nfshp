@@ -83,8 +83,8 @@ constexpr const char* kPerfTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/perf_trace
 // and tyre smoke). Rewritten to "start" it pauses at any frame rate, where a short webMAN
 // press can fall between two polls. Read every 5 polls.
 constexpr const char* kTestHoldFile = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold.txt";
-constexpr int kDisplayWidth = 1280;
-constexpr int kDisplayHeight = 720;
+constexpr int kDisplayWidth = 1920; // before the device reports its mode (1080p, else 720p, else 480p)
+constexpr int kDisplayHeight = 1080;
 
 std::atomic<bool> g_quitRequested{false};
 

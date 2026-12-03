@@ -8,7 +8,7 @@ Game data is never committed; `_references/` is excluded locally.
 
 | | PS Vita | PS3 |
 |---|---|---|
-| Output resolution | 960x544 native | 1280x720 native |
+| Output resolution | 960x544 native | 1920x1080 native, falling back to 720p and then 480p only where the display does not offer the mode (owner decision, 3 Dec 2026; the build still renders 1280x720 until the change is made with the performance audit's findings) |
 | GPU path | GXM (SGX543MP4+), hardware shaders | RSX (GCM), hardware vertex/fragment programs |
 | CPU | ARM Cortex-A9, little-endian | Cell PPU, big-endian, 2 hardware threads |
 | Memory to design for | about 256 MB main, 128 MB video | about 200 MB main, 256 MB video |
@@ -1042,6 +1042,74 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     vs 0.69 ms (-0.24 +- 0.06), frame 36.65 vs 37.01 ms (-0.36 +- 0.15). What is left is mostly
     the linked-list walk; the SPU's arithmetic is slow because it is done in doubles (two lanes
     of a vector at a time would about halve it; not done).
+  - **1080p and the first synchronized traces (runs 110-111, 3 Dec).** `ConfigureVideo` asks for
+    1080p, then 720p, then 480p (`rsx.video_mode` logs what the display offers); the frame
+    buffers' tiled pitch (8192 bytes at 1920 wide) is also the scan-out's pitch (run 110 passed
+    `width * 4` and showed a skewed picture; run 111's is fixed, awaiting the owner's look).
+    `USRDIR/video_mode.txt` (`720`/`480`, `console.py mode`) starts a launch lower, for
+    comparisons with the 720p runs. `race.py` is now in `tools/ps3` with trace phases
+    (`%start`, `%stop`, `%dump`); raw traces and logs are in `build/ps3/runs/runNNN`.
+    Scenario 11, car 37, seed 20261202, autopilot, recorder from `docs/PS3_PERFORMANCE_TRACE.md`:
+    - Normal stretch (run 110 first capture, run 111): flip callbacks 30.1-30.4 a second
+      (intervals p50 33.4, p95 50.1, max 67-83 ms), 60.0 logical steps a second, no lag
+      discarded, the render thread waiting 6-8 ms a frame for the RSX (p95 22-24).
+      Sampled GPU frames 24-33 ms: opaque solid strips 11-12 ms (1,500-1,660 draws), FXAA
+      6.1 (2.7-2.8 at 720p), fog 2.45, clear 0.87.
+    - Slow stretch (run 110 second capture): callbacks 18.0 a second (p50 50, p95 100, max
+      150 ms), still 60.0 steps a second and 1.6 ms of lag discarded once: the simulation
+      keeps its speed, the picture does not. The render thread waits 43 ms a frame for the RSX
+      (p95 95, max 125) and the game thread 13 ms for the render thread. Sampled GPU frames
+      28-126 ms: blended particles 7-70 ms (16-125 million estimated pixels, i.e. up to 60
+      screens of smoke and dust), opaque solid strips 12-34 ms (800-2,900 draws). At 1080p
+      this slow state is the RSX's fill, not the CPU.
+    - Lowest free user memory in the sparse samples: 14.6 MB (17.8 in the first capture);
+      texture memory 44 MB; no audio underrun in the retained windows.
+    - The recorder's lanes hold about 25 s (game), 37-62 s (render) and 29 s (audio) of a race.
+    Not measured yet: the same seed at 720p with this build, and the recorder's own cost.
+  - **Half-size particles and no FXAA at 1080p (run 112, 3 Dec; owner's decision).** FXAA is
+    off at 1080p (`rsx_debug` `2`: on). Runs of blended particle batches of the screen pass are
+    drawn into a 960x540 layer (`ParticleLayer` in `rsx_device.cpp`, `rsx_debug` `3`: off)
+    against a half-size depth copy (a scaled RSX transfer, nearest), then `hp2_copy_f.fcg`
+    blends it over the screen (screen * layer.a + layer.rgb). Each draw keeps its colour blend
+    and multiplies the layer's alpha by its destination factor, so for add-type blends the
+    composite equals the full-size draws; batches that subtract, read destination alpha,
+    write depth or sample a target stay full size and end the run, so the draw order is kept.
+    Known differences: softer smoke edges, about a pixel of bleed at depth edges, and the
+    screen's alpha no longer takes the particles' alpha. `rsx.gpucost` shows `pdepth`
+    (depth copy and clear) and `pcomp` (composite); `rsx.stats` `half_particles=runs/batches/
+    full` and `half_reject=` (blend, not add, destination alpha, depth write, target, other).
+    - Same seed and track as runs 110-111: flip callbacks 43-45 a second (intervals p50 16.7,
+      p95 33.4, max 50 ms), against 30 a second in run 111; sampled GPU frames 15-24 ms,
+      against 24-33 (FXAA's 6.1 ms is gone). The screenshots show smoke and dust occluded
+      correctly behind the car.
+    - The layer saved less than its quarter of the pixels suggests: 0.34-0.36 ms of GPU time
+      per million estimated particle pixels (draws + `pdepth` + `pcomp`, two heavy frames)
+      against 0.38-0.56 at full size (runs 110-111), and up to half the screen pass's
+      particle batches stayed full size. The A/B phases (`3` against none) were on different
+      stretches of the moving race, so they do not compare. Next: `half_reject` and the
+      separate `player` timing category say which batches stay full size and what a layer
+      draw costs.
+    - Runs 113-114 (paused-race A/B, three pauses, `3` against none, same frozen picture):
+      every particle batch left at full size writes depth (`half_reject` 0/0/0/N/0/0); such
+      batches also split smoke into separate runs (up to 11 a frame). Run 113's layer was a
+      linear surface and cost 0.37-0.51 ms of GPU time a million estimated pixels with its
+      fixed work, about what full-size draws cost (0.38-0.56); blending into a linear surface
+      costs 3-4 times as much a pixel (run 66). Run 114 makes the layer's colour and depth
+      tile regions (pitch 4096, banks 3 and 2): layer draws 0.14-0.17 ms a million pixels,
+      0.17-0.27 with the depth copy and composite (0.2-0.6 ms a run). Pauses with little smoke
+      gain nothing (51.2 frames a second either way) or lose a little (21.7 against 21.9),
+      so a run now uses the layer only when its triangles cover at least a screen's worth of
+      pixels (`half_small=` counts the runs left at full size).
+    - Runs 115-116 (with that cutoff): at most one layer run a frame in the windows checked;
+      0.19-0.32 ms a million pixels with the fixed work. Paused A/B in the same frozen
+      picture (run 116): smoky pause 21.6 frames a second at full size against 30.2 with the
+      layer (particles 8.5 ms against 2.4 + 0.6 + 0.7); dense smoky pause 18.75 against 20.46;
+      a pause with little smoke 47.9 either way. Screenshots of the same frame with and
+      without the layer show no visible difference (mean difference under one level; the
+      pause menu's pulsing highlight differs between captures).
+    - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
+      29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
+      the limit in the heaviest scenery.
   - Tools: `tools/ps3/console.py` (upload/select/press/shot/log/cleanup); `shot OUT FLAGS`
     renders one audited frame with rsx_debug-style flags (`u` untextured, `d` no depth test,
     `w` white textures, `f` no fog).
@@ -1107,10 +1175,10 @@ console build: big-endian data handling and the tighter main-memory budget.
    the known hot spots. Saves stay little-endian on disk so they are portable between ports.
 3. Host: `src/host/ps3/` - pad, audio port, HDD game-data directory, XMB callbacks
    (quit, system menu), save utility, SPU not required for first playable.
-4. Renderer: `src/render/rsx/` - GCM command buffer backend, 1280x720, vertex and fragment
+4. Renderer: `src/render/rsx/` - GCM command buffer backend, 1920x1080, vertex and fragment
    programs, DXT textures in video memory, swizzled where it pays.
 5. Memory: main budget is the tightest here; push textures and geometry into RSX memory.
-6. Performance target: locked 30 fps in race at 720p, stretch 60 fps.
+6. Performance target: locked 30 fps in race at 1080p, stretch 60 fps.
 7. Package as PKG with data on the internal HDD.
 
 ## Phase 4 - Finish

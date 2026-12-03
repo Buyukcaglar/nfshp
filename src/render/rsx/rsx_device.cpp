@@ -11,6 +11,7 @@
 
 #include "hp2_f_program.h"
 #include "hp2_fog_f_program.h"
+#include "hp2_copy_f_program.h"
 #include "hp2_fxaa_f_program.h"
 #include "hp2_lean_f_program.h"
 #include "hp2_mod0_f_program.h"
@@ -446,6 +447,29 @@ struct RsxDevice::Impl {
     // on. sceneColor is laid out like a display buffer (a tile region); sceneTexture reads it
     // with bilinear filtering.
     ExtraFragment fxaaFragment;
+    // Smoke and dust at 1080p (rsx_debug 3: off, the full-resolution draws as before): runs of
+    // blended particle batches of the screen pass are drawn into a half-size layer against a
+    // half-size copy of the depth buffer, then hp2_copy_f.fcg blends the layer over the
+    // screen (screen * layer.a + layer.rgb). The layer starts each run as (0, 0, 0, 1); each
+    // draw blends its colour as it would into the screen and multiplies the layer's alpha by
+    // its destination factor, so the composite equals drawing the run at full size, at a
+    // quarter of the pixels. Batches whose blend reads destination alpha or subtracts, that
+    // write depth or sample a target are drawn at full size, and end the run before them, so
+    // the frame's draw order is kept. FXAA is off at 1080p (rsx_debug 2: on).
+    struct ParticleLayer {
+        u32 width{}, height{}, pitch{}, bytes{};
+        std::uint8_t* color{};
+        std::uint8_t* depth{};
+        u32 colorOffset{}, depthOffset{};
+        Texture texture;
+    } particleLayer;
+    ExtraFragment copyFragment;
+    u64 layerRuns{}, layerBatches{}, layerFallbacks{}; // rsx.stats half_particles=runs/batches/full
+    // Why particle batches of the screen pass stayed full size (rsx.stats half_reject=): blend
+    // not reducible, not an add, reads destination alpha, writes depth, samples a target,
+    // other (lines, resident, depth palette, Select Car blend).
+    std::array<u64, 6> layerRejects{};
+    u64 layerSmallRuns{}; // runs of eligible batches drawn at full size (too few pixels), half_small=
     u32* sceneColor{};
     u32 sceneOffset{};
     Texture sceneTexture;
@@ -572,6 +596,7 @@ struct RsxDevice::Impl {
     static constexpr unsigned kTimingSlots = 2000;
     static constexpr unsigned kTimingInterval = 150;
     static constexpr u16 kCostFog = 100, kCostFxaa = 101, kCostClear = 110, kCostPassSetup = 111, kCostPassEnd = 112, kCostRest = 113,
+                         kCostLayerDepth = 114, kCostLayerComposite = 115, kCostLayerDraw = 116,
                          kCostStart = 0xffff;
     bool timingFrame{}, timingPending{}, timingTruncated{};
     unsigned timingCount{};
@@ -683,24 +708,50 @@ struct RsxDevice::Impl {
 
 void RsxDevice::Impl::ConfigureVideo()
 {
+    // 1080p is the target; 720p and then 480p are taken only where the display does not offer
+    // the mode before them. USRDIR/video_mode.txt ("720" or "480") starts the list lower, for
+    // measurements against the earlier 720p runs (console.py cleanup removes it).
+    struct Mode {
+        u8 id;
+        unsigned lines;
+    };
+    static const Mode modes[] = {{static_cast<u8>(VIDEO_RESOLUTION_1080), 1080},
+        {static_cast<u8>(VIDEO_RESOLUTION_720), 720}, {static_cast<u8>(VIDEO_RESOLUTION_480), 480}};
+    unsigned limit = 1080;
+    if (std::FILE* file = std::fopen("/dev_hdd0/game/NFHP30001/USRDIR/video_mode.txt", "r")) {
+        unsigned asked = 0;
+        if (std::fscanf(file, "%u", &asked) == 1 && (asked == 720 || asked == 480)) limit = asked;
+        std::fclose(file);
+    }
     videoResolution resolution{};
     u8 chosen = 0;
-    for (const u8 id : {static_cast<u8>(VIDEO_RESOLUTION_720), static_cast<u8>(VIDEO_RESOLUTION_480)}) {
-        if (videoGetResolutionAvailability(VIDEO_PRIMARY, id, VIDEO_ASPECT_AUTO, 0) != 1) continue;
-        if (videoGetResolution(id, &resolution) == 0) {
-            chosen = id;
-            break;
-        }
+    char offered[96]{};
+    int length = 0;
+    for (const Mode& mode : modes) {
+        const int available = videoGetResolutionAvailability(VIDEO_PRIMARY, mode.id, VIDEO_ASPECT_AUTO, 0);
+        if (length < static_cast<int>(sizeof(offered)))
+            length += std::snprintf(offered + length, sizeof(offered) - static_cast<std::size_t>(length), "%s%u=%d",
+                length ? " " : "", mode.lines, available);
+        if (chosen || mode.lines > limit || available != 1) continue;
+        if (videoGetResolution(mode.id, &resolution) == 0) chosen = mode.id;
     }
-    if (!chosen) throw std::runtime_error("No usable video resolution (720p or 480p)");
+    if (!chosen) throw std::runtime_error("No usable video resolution (1080p, 720p or 480p)");
     videoConfiguration config{};
     config.resolution = chosen;
     config.format = VIDEO_BUFFER_FORMAT_XRGB;
     config.aspect = VIDEO_ASPECT_AUTO;
-    config.pitch = static_cast<u32>(resolution.width) * 4;
+    // The scan-out reads the display buffers with this pitch: it has to be the buffers' own
+    // (the tiled pitch, 8192 bytes at 1920 wide; at 1280 it equals width * 4).
+    colorPitch = gcmGetTiledPitchSize(static_cast<u32>(resolution.width) * 4);
+    if (colorPitch < static_cast<u32>(resolution.width) * 4) colorPitch = static_cast<u32>(resolution.width) * 4;
+    config.pitch = colorPitch;
     if (videoConfigure(VIDEO_PRIMARY, &config, nullptr, 0) != 0) throw std::runtime_error("videoConfigure failed");
     width = resolution.width;
     height = resolution.height;
+    char detail[200];
+    std::snprintf(detail, sizeof(detail), "width=%u height=%u pitch=%u limit=%u offered: %s",
+        static_cast<unsigned>(width), static_cast<unsigned>(height), static_cast<unsigned>(colorPitch), limit, offered);
+    log("rsx.video_mode", detail);
 }
 
 void RsxDevice::Impl::WaitForLabel(u32 value)
@@ -829,10 +880,9 @@ void RsxDevice::Impl::Initialize()
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
     // The buffers are laid out so that they can be tile regions (SetTiles): a pitch the tile
-    // hardware takes (gcmGetTiledPitchSize: 5120 bytes at 1280 wide, unchanged), whole 32-row
+    // hardware takes (gcmGetTiledPitchSize: 5120 bytes at 1280 wide, 8192 at 1920), whole 32-row
     // tile heights, 64 KB boundaries and sizes.
-    colorPitch = gcmGetTiledPitchSize(width * 4);
-    if (colorPitch < width * 4) colorPitch = width * 4; // no tiled pitch fits: SetTiles declines
+    // ConfigureVideo chose colorPitch (width * 4 where no tiled pitch fits: SetTiles declines).
     depthPitch = colorPitch;
     colorBytes = AlignUp(AlignUp(height, GCM_TILE_LOCAL_ALIGN_HEIGHT) * colorPitch, GCM_TILE_ALIGN_SIZE);
     for (unsigned i = 0; i < kBufferCount; ++i) {
@@ -852,6 +902,26 @@ void RsxDevice::Impl::Initialize()
     sceneColor = static_cast<u32*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, colorBytes));
     if (sceneColor) rsxAddressToOffset(sceneColor, &sceneOffset);
     else log("rsx.fxaa", "unavailable: no RSX memory for the scene image");
+    // The particle layer (ParticleLayer), laid out for tile regions like the screen buffers.
+    if (height >= 1080) {
+        auto& layer = particleLayer;
+        layer.width = (width + 1) / 2;
+        layer.height = (height + 1) / 2;
+        layer.pitch = gcmGetTiledPitchSize(layer.width * 4);
+        if (layer.pitch < layer.width * 4) layer.pitch = AlignUp(layer.width * 4, 64);
+        layer.bytes = AlignUp(AlignUp(layer.height, GCM_TILE_LOCAL_ALIGN_HEIGHT) * layer.pitch, GCM_TILE_ALIGN_SIZE);
+        layer.color = static_cast<std::uint8_t*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, layer.bytes));
+        layer.depth = static_cast<std::uint8_t*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, layer.bytes));
+        if (!layer.color || !layer.depth) {
+            if (layer.color) rsxFree(layer.color);
+            if (layer.depth) rsxFree(layer.depth);
+            layer = ParticleLayer{};
+            log("rsx.particle_layer", "unavailable: no RSX memory");
+        } else {
+            rsxAddressToOffset(layer.color, &layer.colorOffset);
+            rsxAddressToOffset(layer.depth, &layer.depthOffset);
+        }
+    }
     SetTiles(debugFlags.find('N') == std::string::npos);
     zcullBound = gcmBindZcull(0, depthOffset, zcullWidth, zcullHeight, 0, GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1,
         GCM_ZCULL_LESS, GCM_ZCULL_LONES, GCM_SCULL_SFUNC_ALWAYS, 0, 0xff) == 0;
@@ -964,6 +1034,23 @@ void RsxDevice::Impl::Initialize()
     sceneTexture.gcm.pitch = colorPitch;
     sceneTexture.gcm.offset = sceneOffset;
     sceneTexture.minFilter = sceneTexture.magFilter = GCM_TEXTURE_LINEAR;
+
+    LoadExtraFragment(hp2_copy_f_program, copyFragment, "hp2_copy_f");
+    if (particleLayer.color) {
+        auto& layer = particleLayer;
+        {
+            layer.texture.gcm = white.gcm;
+            layer.texture.gcm.width = static_cast<u16>(layer.width);
+            layer.texture.gcm.height = static_cast<u16>(layer.height);
+            layer.texture.gcm.pitch = layer.pitch;
+            layer.texture.gcm.offset = layer.colorOffset;
+            layer.texture.minFilter = layer.texture.magFilter = GCM_TEXTURE_LINEAR;
+            char layerDetail[96];
+            std::snprintf(layerDetail, sizeof(layerDetail), "size=%ux%u pitch=%u bytes=%u", layer.width, layer.height,
+                layer.pitch, layer.bytes * 2);
+            log("rsx.particle_layer", layerDetail);
+        }
+    }
 
     SetRenderTarget(currentBuffer);
     Benchmark();
@@ -1178,7 +1265,7 @@ void RsxDevice::Impl::CheckInlineCommands()
     // Fragment program loads: every program the batch loop uses, at two offsets.
     const rsxFragmentProgram* programs[] = {fragmentProgram, fogProgram, leanFragment.program, modulateFragments[0].program,
         modulateFragments[1].program, modulateFragments[2].program, particleFragments[0].program,
-        particleFragments[1].program, particleFragments[2].program, fxaaFragment.program};
+        particleFragments[1].program, particleFragments[2].program, fxaaFragment.program, copyFragment.program};
     unsigned loads = 0, loadDiffer = 0;
     for (const auto* program : programs)
         for (const u32 offset : {fragmentOffset, 0x0abc'de40u}) {
@@ -1295,7 +1382,7 @@ void RsxDevice::Impl::Shutdown()
     if (fogUcode) rsxFree(fogUcode);
     fogUcode = nullptr;
     for (auto* extra : {&leanFragment, &modulateFragments[0], &modulateFragments[1], &modulateFragments[2],
-             &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment}) {
+             &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment, &copyFragment}) {
         if (extra->ucode) rsxFree(extra->ucode);
         *extra = {};
     }
@@ -1503,24 +1590,35 @@ void RsxDevice::Impl::SetTiles(bool on)
     if (on == tilesBound) return;
     s32 failed = 0;
     unsigned bound = 0;
-    // Regions: the display buffers, the depth buffer, then FXAA's scene image when there is one.
-    const unsigned regions = kBufferCount + (sceneColor ? 2u : 1u);
-    for (unsigned i = 0; i < regions; ++i) {
-        const bool isDepth = i == kBufferCount;
-        const bool isScene = i == kBufferCount + 1;
+    // Regions: the display buffers, the depth buffer, FXAA's scene image when there is one,
+    // then the particle layer's colour and depth (blending into a linear surface costs 3-4
+    // times as much a pixel, run 66).
+    struct Region {
+        u32 offset, bytes, pitch;
+        u8 bank;
+    };
+    std::vector<Region> regions;
+    for (unsigned i = 0; i < kBufferCount; ++i) regions.push_back({colorOffset[i], colorBytes, colorPitch, 0});
+    regions.push_back({depthOffset, depthBytes, depthPitch, 2});
+    if (sceneColor) regions.push_back({sceneOffset, colorBytes, colorPitch, 1});
+    if (particleLayer.color) {
+        regions.push_back({particleLayer.colorOffset, particleLayer.bytes, particleLayer.pitch, 3});
+        regions.push_back({particleLayer.depthOffset, particleLayer.bytes, particleLayer.pitch, 2});
+    }
+    for (unsigned i = 0; i < regions.size(); ++i) {
+        const auto& region = regions[i];
         const auto index = static_cast<u8>(i);
         if (!on) {
             const s32 result = gcmUnbindTile(index);
             if (result != 0 && failed == 0) failed = result;
             continue;
         }
-        if (gcmGetTiledPitchSize(isDepth ? depthPitch : colorPitch) != (isDepth ? depthPitch : colorPitch)) {
+        if (gcmGetTiledPitchSize(region.pitch) != region.pitch) {
             failed = -1;
             break;
         }
-        s32 result = gcmSetTileInfo(index, GCM_LOCATION_RSX,
-            isDepth ? depthOffset : isScene ? sceneOffset : colorOffset[i], isDepth ? depthBytes : colorBytes,
-            isDepth ? depthPitch : colorPitch, GCM_COMPMODE_DISABLED, 0, isDepth ? 2 : isScene ? 1 : 0);
+        s32 result = gcmSetTileInfo(index, GCM_LOCATION_RSX, region.offset, region.bytes, region.pitch,
+            GCM_COMPMODE_DISABLED, 0, region.bank);
         if (result == 0) result = gcmBindTile(index);
         if (result != 0) {
             failed = result;
@@ -1609,7 +1707,7 @@ void RsxDevice::Impl::ReadGpuTiming()
             timingParticleOffCentre);
         for (const auto& entry : costs) {
             const unsigned category = entry.first, sub = category % 128;
-            const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa;
+            const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw;
             hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuCategory,
                 traceTimingFrame, category, PerfFloatBits(entry.second.ms),
                 run && category < timingDraws.size() ? timingDraws[category] : entry.second.stamps);
@@ -1639,8 +1737,11 @@ void RsxDevice::Impl::ReadGpuTiming()
         else if (sub == kCostPassSetup) std::snprintf(name, sizeof(name), "setup");
         else if (sub == kCostPassEnd) std::snprintf(name, sizeof(name), "passend");
         else if (sub == kCostRest) std::snprintf(name, sizeof(name), "rest");
+        else if (sub == kCostLayerDepth) std::snprintf(name, sizeof(name), "pdepth");
+        else if (sub == kCostLayerComposite) std::snprintf(name, sizeof(name), "pcomp");
+        else if (sub == kCostLayerDraw) std::snprintf(name, sizeof(name), "player");
         else std::snprintf(name, sizeof(name), "%s%s", (sub & 31) < 17 ? kKinds[sub & 31] : "?", sub >= 32 ? "+b" : "");
-        const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa;
+        const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw;
         n += std::snprintf(line + n, sizeof(line) - n, "%sp%u:%s=%.2f/%u", n ? " " : "", pass, name, order[i].first,
             run && category < timingDraws.size() ? timingDraws[category] : costs[category].stamps);
     }
@@ -2223,7 +2324,11 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         (paletteStart + palettes.size() * 1024u + sizeof(DrawVertex) - 1) / sizeof(DrawVertex) * sizeof(DrawVertex);
     const std::size_t fxaaIndexByte = AlignUp(static_cast<unsigned>(fxaaVertexByte + 3 * sizeof(DrawVertex)), 16);
     const bool fxaaFrame = fits && fxaaIndexByte + 3 * sizeof(std::uint32_t) <= kGeometryBytes && !batches.empty() &&
-        frame.HasOverlay() && sceneColor && fxaaFragment.ucode && !Debug('e');
+        frame.HasOverlay() && sceneColor && fxaaFragment.ucode && !Debug('e') && (height < 1080 || Debug('2'));
+    // The particle layer's composite uses the same screen triangle.
+    const bool layerFrame = fits && fxaaIndexByte + 3 * sizeof(std::uint32_t) <= kGeometryBytes && particleLayer.color &&
+        copyFragment.ucode &&
+        !Debug('3') && !Debug('E');
     // The palettes live in the frame: convert them now. Vertices and indices belong to the
     // builder and are copied after the frame is retired (they overlap the game's next frame).
     std::vector<std::array<std::uint8_t, 1024>> stagedPalettes(fits ? palettes.size() : 0);
@@ -2249,7 +2354,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         builder.CopyIndices(reinterpret_cast<std::uint32_t*>(geometry + indexStart));
         for (std::size_t p = 0; p < stagedPalettes.size(); ++p)
             std::memcpy(geometry + paletteStart + p * 1024u, stagedPalettes[p].data(), 1024u);
-        if (fxaaFrame) WriteFxaaTriangle(fxaaVertexByte, fxaaIndexByte);
+        if (fxaaFrame || layerFrame) WriteFxaaTriangle(fxaaVertexByte, fxaaIndexByte);
         if (traceOn)
             hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderCopyDone, traceFrame,
                 static_cast<u32>(vertexBytes), static_cast<u32>(indexCount * sizeof(std::uint32_t)),
@@ -2624,10 +2729,11 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
               bool enabled;
               u16 source, destination, equation;
               u32 colour;
+              bool layer; // drawn into the particle layer: alpha keeps the scene's share
               bool operator==(const BlendKey& o) const noexcept
               {
                   return enabled == o.enabled && source == o.source && destination == o.destination &&
-                      equation == o.equation && colour == o.colour;
+                      equation == o.equation && colour == o.colour && layer == o.layer;
               }
           };
           bool stateValid = false;
@@ -2668,6 +2774,169 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
           };
           const auto& passOrder = passBatches[static_cast<std::size_t>(pass)];
           const std::size_t passCount = legacyEncode ? batches.size() : passOrder.size();
+          // The particle layer (ParticleLayer): a run is opened at its first drawn batch with
+          // the screen rectangle of the whole run, and closed before the first batch that is
+          // not drawn into it, or at the pass's end.
+          bool layerOpen = false;
+          // 0: no run of eligible batches; 1: this run is drawn into the layer; 2: this run is
+          // drawn at full size, as it covers too few pixels for the layer's fixed cost (about
+          // 0.3-0.6 ms a run: depth copy, clear, composite and three waits for idle; run 114).
+          int layerRunState = 0;
+          std::array<int, 4> layerBox{}; // screen pixels x0, y0, x1, y1 of the open run
+          double layerRunPixels = 0.0;   // the run's particle triangles' screen area, overdraw counted
+          // -1: drawn into the layer; else the reason it is not (layerRejects).
+          const auto layerReason = [&](const DrawBatch& b) -> int {
+              if (b.resident >= 0 || b.lines || b.depthPalette || b.showcaseEnvironmentBlend) return 5;
+              if (b.sampledTarget >= 0) return 4;
+              if (b.depthWrite) return 3;
+              BlendState state;
+              if (!ReduceGsBlend(b.blend, state)) return 0;
+              if (!state.enabled) return -1;
+              if (state.operation != BlendOperation::Add) return 1;
+              const bool readsDestination = state.factor == BlendAlphaSource::Destination &&
+                  (state.source >= BlendFactor::Factor || state.destination >= BlendFactor::Factor);
+              return readsDestination ? 2 : -1;
+          };
+          const auto layerEligible = [&](const DrawBatch& b) {
+              return layerFrame && pass == 0 && b.particle && !b.overlay && layerReason(b) < 0;
+          };
+          const auto planRun = [&](std::size_t from) {
+              // The run's rectangle: every vertex of the eligible batches from here on (particle
+              // quads have w = 1), inside each batch's scissor; and the area its triangles cover.
+              layerRunPixels = 0.0;
+              int bx0 = static_cast<int>(width), by0 = static_cast<int>(height), bx1 = 0, by1 = 0;
+              for (std::size_t m = from; m < passCount; ++m) {
+                  const auto& b = batches[passOrder[m]];
+                  if (!layerEligible(b)) break;
+                  const float vw = b.viewport[2] * 0.5f, vh = b.viewport[3] * 0.5f;
+                  float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+                  float tx[3]{}, ty[3]{};
+                  double area = 0.0;
+                  for (std::uint32_t k = 0; k < b.indexCount; ++k) {
+                      const auto& p = vertexAt(b.firstIndex + k).position;
+                      const float w = p[3] != 0.0f ? p[3] : 1.0f;
+                      const float x = b.viewport[0] + vw + vw * p[0] / w, y = b.viewport[1] + vh + vh * p[1] / w;
+                      minX = std::min(minX, x);
+                      maxX = std::max(maxX, x);
+                      minY = std::min(minY, y);
+                      maxY = std::max(maxY, y);
+                      tx[k % 3] = x;
+                      ty[k % 3] = y;
+                      if (k % 3 == 2)
+                          area += 0.5 * std::fabs(static_cast<double>((tx[1] - tx[0]) * (ty[2] - ty[0]) -
+                              (tx[2] - tx[0]) * (ty[1] - ty[0])));
+                  }
+                  if (!(minX <= maxX && minY <= maxY)) continue;
+                  const int sx0 = std::max(0, b.scissor[0]), sy0 = std::max(0, b.scissor[1]);
+                  const int sx1 = std::min<int>(static_cast<int>(width), b.scissor[0] + b.scissor[2]);
+                  const int sy1 = std::min<int>(static_cast<int>(height), b.scissor[1] + b.scissor[3]);
+                  const int qx0 = std::max(sx0, static_cast<int>(std::floor(std::max(minX, -1.0f))));
+                  const int qy0 = std::max(sy0, static_cast<int>(std::floor(std::max(minY, -1.0f))));
+                  const int qx1 = std::min(sx1, static_cast<int>(std::ceil(std::min(maxX, 65536.0f))));
+                  const int qy1 = std::min(sy1, static_cast<int>(std::ceil(std::min(maxY, 65536.0f))));
+                  if (qx1 <= qx0 || qy1 <= qy0) continue;
+                  // Off-screen parts are not drawn: at most the kept part of the bounding box.
+                  const double boxArea = static_cast<double>(maxX - minX) * (maxY - minY);
+                  const double kept = static_cast<double>(qx1 - qx0) * (qy1 - qy0);
+                  layerRunPixels += boxArea > kept ? area * kept / boxArea : area;
+                  bx0 = std::min(bx0, qx0);
+                  by0 = std::min(by0, qy0);
+                  bx1 = std::max(bx1, qx1);
+                  by1 = std::max(by1, qy1);
+              }
+              layerBox = {{bx0, by0, bx1, by1}};
+          };
+          const auto openLayer = [&] {
+              const int bx0 = layerBox[0], by0 = layerBox[1], bx1 = layerBox[2], by1 = layerBox[3];
+              layerOpen = true;
+              ++layerRuns;
+              if (bx1 <= bx0 || by1 <= by0) return; // nothing on screen: the draws are clipped
+              CloseRun();
+              TimeDraw(static_cast<u16>(pass * 128 + kCostLayerDepth));
+              if (zcullActive) { // Z-cull belongs to the screen's depth buffer
+                  rsxSetZCullEnable(context, GCM_FALSE, GCM_FALSE);
+                  rsxSetZCullInvalidate(context);
+                  zcullActive = false;
+              }
+              auto& layer = particleLayer;
+              // The run's half-size rectangle and a pixel around it (bilinear reads of the
+              // composite), in which the depth is copied and the colour cleared.
+              const u32 hx0 = static_cast<u32>(std::max(0, bx0 / 2 - 1)), hy0 = static_cast<u32>(std::max(0, by0 / 2 - 1));
+              const u32 hx1 = std::min(layer.width, static_cast<u32>(bx1 + 1) / 2 + 1);
+              const u32 hy1 = std::min(layer.height, static_cast<u32>(by1 + 1) / 2 + 1);
+              // Every other depth texel (nearest), 32-bit words copied as A8R8G8B8: the depth
+              // drawn so far must be in memory first, and the copy done before it is tested.
+              rsxSetWaitForIdle(context);
+              rsxSetTransferScaleMode(context, GCM_TRANSFER_LOCAL_TO_LOCAL, GCM_TRANSFER_SURFACE);
+              gcmTransferScale scale{};
+              scale.conversion = GCM_TRANSFER_CONVERSION_TRUNCATE;
+              scale.format = GCM_TRANSFER_SCALE_FORMAT_A8R8G8B8;
+              scale.operation = GCM_TRANSFER_OPERATION_SRCCOPY;
+              scale.clipX = static_cast<s16>(hx0);
+              scale.clipY = static_cast<s16>(hy0);
+              scale.clipW = static_cast<u16>(hx1 - hx0);
+              scale.clipH = static_cast<u16>(hy1 - hy0);
+              scale.outX = 0;
+              scale.outY = 0;
+              scale.outW = static_cast<u16>(layer.width);
+              scale.outH = static_cast<u16>(layer.height);
+              scale.ratioX = rsxGetFixedSint32(static_cast<float>(width) / static_cast<float>(layer.width));
+              scale.ratioY = rsxGetFixedSint32(static_cast<float>(height) / static_cast<float>(layer.height));
+              scale.inW = static_cast<u16>(width);
+              scale.inH = static_cast<u16>(height);
+              scale.pitch = static_cast<u16>(depthPitch);
+              scale.origin = GCM_TRANSFER_ORIGIN_CORNER;
+              scale.interp = GCM_TRANSFER_INTERPOLATOR_NEAREST;
+              scale.offset = depthOffset;
+              scale.inX = 0;
+              scale.inY = 0;
+              gcmTransferSurface target{};
+              target.format = GCM_TRANSFER_SURFACE_FORMAT_A8R8G8B8;
+              target.pitch = static_cast<u16>(layer.pitch);
+              target.offset = layer.depthOffset;
+              rsxSetTransferScaleSurface(context, &scale, &target);
+              rsxSetWaitForIdle(context);
+              BindSurface(layer.colorOffset, layer.pitch, layer.depthOffset, layer.pitch, layer.width, layer.height);
+              for (u8 v = 0; v < 8; ++v) rsxSetViewportClip(context, v, static_cast<u16>(layer.width), static_cast<u16>(layer.height));
+              rsxSetScissor(context, static_cast<u16>(hx0), static_cast<u16>(hy0), static_cast<u16>(hx1 - hx0),
+                  static_cast<u16>(hy1 - hy0));
+              rsxSetClearColor(context, 0xff000000u);
+              rsxClearSurface(context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A);
+              stateValid = false;
+              CloseRun();
+          };
+          const auto closeLayer = [&] {
+              layerOpen = false;
+              stateValid = false;
+              const auto& box = layerBox;
+              if (box[2] <= box[0] || box[3] <= box[1]) return;
+              CloseRun();
+              TimeDraw(static_cast<u16>(pass * 128 + kCostLayerComposite));
+              rsxSetWaitForIdle(context); // the layer must be in memory before it is sampled
+              rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
+              bindScreen();
+              for (u8 v = 0; v < 8; ++v) rsxSetViewportClip(context, v, static_cast<u16>(width), static_cast<u16>(height));
+              useResident(false);
+              useFragment(copyFragment.program, copyFragment.offset);
+              rsxSetBlendEnable(context, GCM_TRUE);
+              rsxSetBlendFunc(context, GCM_ONE, GCM_SRC_ALPHA, GCM_ZERO, GCM_ONE); // the scene's alpha stays
+              rsxSetBlendEquation(context, GCM_FUNC_ADD, GCM_FUNC_ADD);
+              rsxSetDepthFunc(context, GCM_ALWAYS);
+              rsxSetDepthWriteEnable(context, GCM_FALSE);
+              const float scale[4] = {width * 0.5f, height * 0.5f, 1.0f, 0.0f};
+              const float offset[4] = {width * 0.5f, height * 0.5f, 0.0f, 0.0f};
+              rsxSetViewport(context, 0, 0, static_cast<u16>(width), static_cast<u16>(height), 0.0f, 1.0f, scale,
+                  offset);
+              rsxSetScissor(context, static_cast<u16>(box[0]), static_cast<u16>(box[1]), static_cast<u16>(box[2] - box[0]),
+                  static_cast<u16>(box[3] - box[1]));
+              BindTexture(particleLayer.texture, false);
+              rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, geometryOffset + static_cast<u32>(fxaaIndexByte), 3,
+                  GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+              afterDraw();
+              CloseRun();
+              boundTexture = nullptr;
+              rsxSetWaitForIdle(context); // the composite has read the layer before it is cleared again
+          };
         for (std::size_t n = 0; n < passCount; ++n) {
             if (timePhases) { // since the last drawn batch: skipped batches, a pass's set-up
                 const std::uint64_t now = __builtin_ppc_get_timebase();
@@ -2692,6 +2961,23 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             }
             const auto& batch = batches[i];
             if (batch.target != pass) continue;
+            const bool candidate = layerFrame && pass == 0 && layerEligible(batch);
+            if (!candidate) {
+                if (layerOpen) closeLayer();
+                layerRunState = 0;
+            } else if (layerRunState == 0) {
+                planRun(n);
+                // A screen's worth of pixels: below, the full-size draws cost about as much as the
+                // layer's fixed work saves (run 114: 0.4-0.5 against 0.15 ms a million pixels,
+                // plus 0.2-0.6 ms a run).
+                layerRunState = layerRunPixels >= static_cast<double>(width) * height ? 1 : 2;
+                if (layerRunState == 2) ++layerSmallRuns;
+            }
+            const bool toLayer = candidate && layerRunState == 1;
+            if (layerFrame && pass == 0 && batch.particle && !candidate && !batch.overlay) {
+                ++layerFallbacks;
+                ++layerRejects[static_cast<std::size_t>(std::max(0, layerReason(batch)))];
+            }
             if (pass == 0 && fxaaPending && batch.overlay) resolveFxaa();
             if (batch.resident >= 0 && !residents[static_cast<std::size_t>(batch.resident)].indexCount) continue;
             HP2_RENDER_DETAIL(300000 + static_cast<int>(i));
@@ -2737,12 +3023,21 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             }
             phase(0); // checks: skips, blend reduction, scissor
 
+            if (toLayer && !layerOpen) openLayer();
+            if (toLayer && (layerBox[2] <= layerBox[0] || layerBox[3] <= layerBox[1])) continue; // off screen
+            if (toLayer) ++layerBatches;
             if (Debug('b')) blend.enabled = false;
             // Every batch that gets here is drawn (fog included): its state commands and draw
             // belong to its category's run.
             TimeDraw(static_cast<u16>(pass * 128 +
-                (batch.depthPalette ? kCostFog : (batch.sourceKind & 31) + (blend.enabled ? 32 : 0))));
-            BlendKey blendKey{blend.enabled, 0, 0, 0, 0};
+                (batch.depthPalette ? kCostFog : toLayer ? kCostLayerDraw : (batch.sourceKind & 31) + (blend.enabled ? 32 : 0))));
+            BlendKey blendKey{blend.enabled, 0, 0, 0, 0, toLayer};
+            if (toLayer && !blend.enabled) { // replaces: the layer's colour is the draw's, nothing shows through
+                blendKey.enabled = true;
+                blendKey.source = GCM_ONE;
+                blendKey.destination = GCM_ZERO;
+                blendKey.equation = GCM_FUNC_ADD;
+            }
             if (blend.enabled) {
                 blendKey.source = GcmFactor(blend.source, blend.factor);
                 blendKey.destination = GcmFactor(blend.destination, blend.factor);
@@ -2755,9 +3050,12 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
                 }
             }
             if (!stateValid || !(blendKey == boundBlend)) {
-                rsxSetBlendEnable(context, blend.enabled ? GCM_TRUE : GCM_FALSE);
-                if (blend.enabled) {
-                    rsxSetBlendFunc(context, blendKey.source, blendKey.destination, GCM_ONE, GCM_ZERO);
+                rsxSetBlendEnable(context, blendKey.enabled ? GCM_TRUE : GCM_FALSE);
+                if (blendKey.enabled) {
+                    // In the layer, alpha is the share of the scene still showing: scaled by
+                    // the draw's destination factor (its colour's own blend is unchanged).
+                    rsxSetBlendFunc(context, blendKey.source, blendKey.destination, toLayer ? GCM_ZERO : GCM_ONE,
+                        toLayer ? blendKey.destination : GCM_ZERO);
                     rsxSetBlendEquation(context, blendKey.equation, GCM_FUNC_ADD);
                     if (blendKey.colour) rsxSetBlendColor(context, blendKey.colour & 0xff000000u, 0);
                 }
@@ -2784,16 +3082,25 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
             const float scale[4] = {vw, vh, batch.depthRange[1] - batch.depthRange[0], 0.0f};
             const float offset[4] = {batch.viewport[0] + vw, batch.viewport[1] + vh, batch.depthRange[0], 0.0f};
-            const std::array<float, 6> viewportKey{{scale[0], scale[1], scale[2], offset[0], offset[1], offset[2]}};
+            // In the particle layer: the same view at half size.
+            const float half = toLayer ? 0.5f : 1.0f;
+            const float drawScale[4] = {scale[0] * half, scale[1] * half, scale[2], 0.0f};
+            const float drawOffset[4] = {offset[0] * half, offset[1] * half, offset[2], 0.0f};
+            const std::array<float, 6> viewportKey{
+                {drawScale[0], drawScale[1], drawScale[2], drawOffset[0], drawOffset[1], drawOffset[2]}};
             if (!stateValid || viewportKey != boundViewport) {
-                rsxSetViewport(context, 0, 0, static_cast<u16>(surfaceWidth), static_cast<u16>(surfaceHeight), 0.0f, 1.0f,
-                    scale, offset);
+                const u32 viewWidth = toLayer ? particleLayer.width : surfaceWidth;
+                const u32 viewHeight = toLayer ? particleLayer.height : surfaceHeight;
+                rsxSetViewport(context, 0, 0, static_cast<u16>(viewWidth), static_cast<u16>(viewHeight), 0.0f, 1.0f,
+                    drawScale, drawOffset);
                 boundViewport = viewportKey;
             }
-            const std::array<int, 4> scissorKey{{x0, y0, x1 - x0, y1 - y0}};
+            const int sx0 = toLayer ? x0 / 2 : x0, sy0 = toLayer ? y0 / 2 : y0;
+            const int sx1 = toLayer ? (x1 + 1) / 2 : x1, sy1 = toLayer ? (y1 + 1) / 2 : y1;
+            const std::array<int, 4> scissorKey{{sx0, sy0, sx1 - sx0, sy1 - sy0}};
             if (!stateValid || scissorKey != boundScissor) {
-                rsxSetScissor(context, static_cast<u16>(x0), static_cast<u16>(y0), static_cast<u16>(x1 - x0),
-                    static_cast<u16>(y1 - y0));
+                rsxSetScissor(context, static_cast<u16>(sx0), static_cast<u16>(sy0), static_cast<u16>(sx1 - sx0),
+                    static_cast<u16>(sy1 - sy0));
                 boundScissor = scissorKey;
             }
             stateValid = true;
@@ -3036,6 +3343,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
                 }
             }
         }
+          if (layerOpen) closeLayer();
           if (pass == 0 && fxaaPending) resolveFxaa();
           CloseRun();
           if (pass) { // later passes sample this image
@@ -3136,7 +3444,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
             "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u "
             "resident_triangles=%u fragment_draws=%u/%u/%u/%u particle_draws=%u general_modes=%s shown=%u vblanks=%u "
-            "zcull=%u/%u fxaa=%u",
+            "zcull=%u/%u fxaa=%u half_particles=%llu/%llu/%llu half_reject=%llu/%llu/%llu/%llu/%llu/%llu half_small=%llu",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
             skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), mipmapped, textureBytes / 1024, uploadsThisPeriod,
@@ -3151,7 +3459,12 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             static_cast<unsigned>(fragmentDraws[3] / n), static_cast<unsigned>(fragmentDraws[4] / n),
             generalText.c_str(), flips - periodFlips,
             static_cast<unsigned>(blanks - periodBlanks), static_cast<unsigned>(zcullFrames),
-            static_cast<unsigned>(zcullBreaks), static_cast<unsigned>(fxaaFrames));
+            static_cast<unsigned>(zcullBreaks), static_cast<unsigned>(fxaaFrames),
+            static_cast<unsigned long long>(layerRuns), static_cast<unsigned long long>(layerBatches),
+            static_cast<unsigned long long>(layerFallbacks), static_cast<unsigned long long>(layerRejects[0]),
+            static_cast<unsigned long long>(layerRejects[1]), static_cast<unsigned long long>(layerRejects[2]),
+            static_cast<unsigned long long>(layerRejects[3]), static_cast<unsigned long long>(layerRejects[4]),
+            static_cast<unsigned long long>(layerRejects[5]), static_cast<unsigned long long>(layerSmallRuns));
         periodFlips = flips;
         periodBlanks = blanks;
         log("rsx.stats", detail);
@@ -3196,6 +3509,9 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         generalModes.clear();
         modeFrames = 0;
         zcullFrames = zcullBreaks = fxaaFrames = 0;
+        layerRuns = layerBatches = layerFallbacks = 0;
+        layerRejects = {};
+        layerSmallRuns = 0;
     }
 }
 

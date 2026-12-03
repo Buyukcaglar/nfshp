@@ -11,6 +11,12 @@
                                                    FLAGS: rsx_debug-style switches for that frame only
   python -I tools/ps3/console.py flags FLAGS       write rsx_debug.txt ("-": delete it); a running game reads it
                                                    every 300 frames (A/B tests within one race)
+  python -I tools/ps3/console.py mode 720|480|-    write video_mode.txt: start the next launch below 1080p
+                                                   ("-": delete it, back to 1080p first)
+  python -I tools/ps3/console.py trace start|stop|dump  write perf_trace.trigger (the game reads it every 30
+                                                   submissions; dump only after stop)
+  python -I tools/ps3/console.py traces OUTDIR     fetch every nfshp2_perf_*.jsonl dump into OUTDIR and delete
+                                                   each on the console once its end record has arrived
   python -I tools/ps3/console.py log OUT.txt       fetch nfshp2.log
   python -I tools/ps3/console.py get NAME OUT     fetch USRDIR/NAME (BMP dumps are deleted there)
   python -I tools/ps3/console.py quit              ask the running game to exit to the XMB
@@ -33,7 +39,8 @@ APP = '/dev_hdd0/game/NFHP30001'
 USR = APP + '/USRDIR'
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 BACKUP = os.path.join(ROOT, 'build', 'ps3', 'console_backup')
-TEST_FILES = ('nfshp2_shot.trigger', 'rsx_debug.txt', 'autopilot.txt', 'test_hold.txt', 'race_seed.txt')
+TEST_FILES = ('nfshp2_shot.trigger', 'rsx_debug.txt', 'autopilot.txt', 'test_hold.txt', 'race_seed.txt',
+              'video_mode.txt', 'perf_trace.trigger')
 
 
 def ftp():
@@ -157,6 +164,28 @@ def shot(out, flags='-'):
     raise SystemExit('no screenshot written (is the game running with a picture?)')
 
 
+def traces(out):
+    f = ftp()
+    try:
+        names = [n.rsplit('/', 1)[-1] for n in f.nlst(USR)]
+    finally:
+        f.quit()
+    names = sorted(n for n in names if n.startswith('nfshp2_perf_') and n.endswith('.jsonl'))
+    os.makedirs(out, exist_ok=True)
+    for n in names:
+        d = get(USR + '/' + n) or b''
+        target = os.path.join(out, n)
+        if os.path.exists(target):
+            raise SystemExit('not overwriting ' + target)
+        open(target, 'wb').write(d)
+        complete = b'"type":"end"' in d[-4096:]
+        if complete:
+            delete(USR + '/' + n)
+        print('%s: %d bytes%s' % (target, len(d), '' if complete else ' (no end record: left on the console)'))
+    if not names:
+        print('no trace dumps on the console')
+
+
 def cleanup():
     for n in TEST_FILES:
         delete(USR + '/' + n)
@@ -185,6 +214,21 @@ if __name__ == '__main__':
         else:
             put(USR + '/rsx_debug.txt', arg.encode())
         print('rsx_debug.txt:', arg or '-')
+    elif cmd == 'mode':
+        if arg in ('720', '480'):
+            put(USR + '/video_mode.txt', arg.encode())
+        elif arg == '-':
+            delete(USR + '/video_mode.txt')
+        else:
+            raise SystemExit('mode 720, 480 or -')
+        print('video_mode.txt:', arg)
+    elif cmd == 'trace':
+        if arg not in ('start', 'stop', 'dump'):
+            raise SystemExit('trace start, stop or dump')
+        put(USR + '/perf_trace.trigger', arg.encode())
+        print('perf_trace.trigger:', arg)
+    elif cmd == 'traces':
+        traces(arg)
     elif cmd == 'log':
         open(arg, 'wb').write(get(USR + '/nfshp2.log') or b'')
         print('log:', arg)

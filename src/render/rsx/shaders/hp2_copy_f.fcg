@@ -1,0 +1,12 @@
+// RSX fragment program: the half-resolution particle layer (RsxDevice::Impl, ParticleLayer)
+// composited over the screen. The layer holds the particles' colour, already multiplied by
+// their coverage, and in alpha how much of the scene still shows through; the blend does
+// screen * layer.a + layer.rgb. One screen triangle (w = 1, q = 1), bilinear sampling scales
+// the layer up. The input is read once with an ADD, as in hp2_f.fcg (cgcomp drops perspective
+// correction for inputs read by MUL/DIV); vExtra.z is a constant 0.
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    const float4 texcoord = vTexcoord + vExtra.zzzz;
+    return tex2D(uTexture, texcoord.xy);
+}
