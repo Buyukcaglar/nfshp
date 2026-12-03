@@ -1,6 +1,7 @@
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeAppend.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include <cstdlib>
@@ -130,8 +131,8 @@ unsigned NativeSceneEffectiveHardwareConcurrency() noexcept
     }
 #elif defined(__PPU__)
     // lv2 reports no processor count (hardware_concurrency() is 0); the Cell PPU
-    // has two hardware threads.
-    return 2;
+    // has two hardware threads. rsx_debug j: one (no scene jobs; an A/B).
+    return nativeSceneSerialJobs.load(std::memory_order_relaxed) ? 1u:2u;
 #elif defined(__linux__)
     // Test override, e.g. to reproduce a console's core count under an emulator.
     if(const char* forced=std::getenv("HP2_CPU_COUNT")) {
@@ -1417,11 +1418,26 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
             !stripFacingVisible(strip,facing,screen.fieldOfViewDegrees*0.5f,mode==2))return int32_t{0};
         return classification;
     };
+    // Everything classify reads (flags, bounds, cull direction) is in a strip's first 64
+    // bytes, and the strips are adjacent (256 bytes apart on the PS3): the one four ahead is
+    // fetched while this one is classified, as each miss stalls the PPU. (A/B: rsx_debug Y.)
+    const bool prefetching=!hp2::TestActive(hp2::kTestNoPrefetch);
+    const auto prefetch=[&strips,prefetching](std::size_t index) {
+#if defined(__GNUC__) || defined(__clang__)
+        if(prefetching && index+4<strips.size()) {
+            const auto* ahead=reinterpret_cast<const char*>(&strips[index+4]);
+            __builtin_prefetch(ahead);__builtin_prefetch(ahead+63);
+        }
+#else
+        (void)strips;(void)index;(void)prefetching;
+#endif
+    };
     // The final loop never assigns its previous-class register after
     // resetting it to-1. Preserve every original one-strip run and its
     // index order; only the independent bound/cone calculations run apart.
     if(strips.size()<512 || hp2::NativeSceneEffectiveHardwareConcurrency()<2) {
         for(std::size_t index=0;index<strips.size();++index) {
+            prefetch(index);
             const auto classification=classify(index);
             if(classification)output.push_back({index,1,classification});
         }
@@ -1429,6 +1445,7 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     }
     output.resize(strips.size());
     hp2::RunNativeSceneJobs(strips.size(),[&](std::size_t index) {
+        prefetch(index);
         const auto classification=classify(index);
         output[index]={index,static_cast<std::uint16_t>(classification ? 1:0),classification};
     },512);
@@ -2014,7 +2031,22 @@ std::array<float,2> ecstasyNativeDepthRange(const float projection[16],std::int3
 void EcstasyFrame::AttachParticleGroup(const std::vector<EcstasyParticleQuad>& quads,
     const EditorMarkerTexture& descriptor,const CarCinematicScreen& view,float averageDepth)
 {
-    if(quads.empty())return;
+    AttachParticleGroup(quads.data(),quads.size(),descriptor,view,averageDepth);
+}
+
+void EcstasyFrame::AttachParticleGroup(const EcstasyParticleQuad* quads,std::size_t count,
+    const EditorMarkerTexture& descriptor,const CarCinematicScreen& view,float averageDepth)
+{
+    const EcstasyParticleSpan span{quads,count};
+    AttachParticleGroup(&span,1,descriptor,view,averageDepth);
+}
+
+void EcstasyFrame::AttachParticleGroup(const EcstasyParticleSpan* spans,std::size_t spanCount,
+    const EditorMarkerTexture& descriptor,const CarCinematicScreen& view,float averageDepth)
+{
+    std::size_t count=0;
+    for(std::size_t index=0;index<spanCount;++index)count+=spans[index].count;
+    if(!count)return;
     Require(phase_==Phase::Building && view.target && view.target->enabled &&
         view.target->width>0 && view.target->height>0 && view.matricesCalculated,
         "Particle group lacks its active view/target");
@@ -2024,7 +2056,10 @@ void EcstasyFrame::AttachParticleGroup(const std::vector<EcstasyParticleQuad>& q
     if(liveParticleGroups_==particleGroups_.size())
         particleGroups_.push_back(std::make_unique<std::vector<EcstasyParticleQuad>>());
     auto& owned=*particleGroups_[liveParticleGroups_];
-    owned.assign(quads.begin(),quads.end());
+    owned.clear();
+    owned.reserve(count);
+    for(std::size_t index=0;index<spanCount;++index)
+        owned.insert(owned.end(),spans[index].quads,spans[index].quads+spans[index].count);
     EcstasyDrawCommand command;command.kind=EcstasyDrawKind::ParticleGroup;
     command.particleGroup=&owned;command.texture=texture;command.view=&view;command.target=view.target;
     command.zWriteEnabled=zWriteEnabled_;command.depthSorted=texture->requiresDepthSort;
@@ -2883,6 +2918,8 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
     Require(strip.positions.size()==strip.textureCoordinates.size() &&
         strip.positions.size()==strip.colors.size(),"Solid strip channels have different extents");
     if (strip.positions.size()<3)return;
+    // The base command, and the specular and reflection passes when the flags ask for them.
+    PrepareAppend(output,1u+((flags&0x40u) ? 1u:0u)+((flags&0x100u) ? 1u:0u));
     const auto baseIndex=output.size();
     auto& command=output.emplace_back(state.command);
     command.strip=&strip;command.model=&model;
@@ -2914,7 +2951,9 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
                 "Specular material has no authored SpecularFalloff texture");
             EcstasyDrawCommand specular=command;specular.kind=EcstasyDrawKind::SolidSpecularStrip;
             specular.texture=state.specularFalloffTexture;specular.rasterState={{0x01010200u,64,0,0}};
-            output.push_back(specular);
+            // Moved, not copied: a copy is one more atomic increment of the light context's
+            // count and a decrement when the local goes (lwsync, lwarx/stwcx., isync on the PPU).
+            output.push_back(std::move(specular));
         }
         if(!(flags&0x100u))return;
         EcstasyDrawCommand reflection=output[baseIndex];reflection.kind=EcstasyDrawKind::SolidReflectionStrip;
@@ -2939,7 +2978,7 @@ void EcstasyFrame::CaptureStrip(std::vector<EcstasyDrawCommand>& output,
             reflection.texture=nullptr;reflection.sampledTarget=&state.environment->MappedTarget();
             reflection.sampledPreviousFrame=!state.environmentUpdated;
         }
-        output.push_back(reflection);
+        output.push_back(std::move(reflection));
     }
 }
 
@@ -3238,6 +3277,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     // replacement before strip dispatch. The source's temporary DMA memory
     // is replaced by frame-owned matrix values; all geometry stays borrowed.
     if (!model.solid)return 0;
+    HP2_PROFILE(kProfileModel);
     Require(localToWorld && model.solid->geometry,"Rendered solid has no decoded geometry owner");
     float animated[16];
     if (!boneMatrices && model.solid->rigidAnimation && model.rigidAnimationStart) {
@@ -3270,9 +3310,11 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
             }
         }
     } clear{visibleScratch_,sources,chunks,textures};
+    HP2_PROFILE_SWITCH(kProfileModelVisible);
     if (!preparedVisibility)
         ecstasyDetermineVisibleStrips(visibleScratch_,model,view,localToWorld,boneMatrices!=nullptr,
             boneMatrices ? 1:((flags&4u) ? 2:1));
+    HP2_PROFILE_SWITCH(kProfileModel);
     if (visible.empty())return 0;
     // These are the original live model/solid mutations, once and in source
     // order. No worker changes model animation, texture tables or registries.
@@ -3284,6 +3326,8 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     const bool environmentEnabled=environmentMappingEnabled!=0;
     std::size_t count=0;
     for(const auto& run:visible)count+=run.count;
+    HP2_COUNT(kCountModels,1);
+    HP2_COUNT(kCountStrips,count);
     // Task size amortizes queue publication; CPU count is discovered by the
     // shared scheduler and is never restricted to a fixed application cap.
     constexpr std::size_t minimumParallelStrips=512,stripsPerChunk=64;
@@ -3344,6 +3388,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         if (!lightContext)draw&=~0x1c0u; // released10DDE0 null-context mask
         const auto* submitted=&strip;
         if(boneMatrices) {
+            HP2_PROFILE_SWITCH(kProfileModelPose);HP2_COUNT(kCountPosedStrips,1);
             // PAL10D778 DoBlendingOnStrip copies the actual strip packet and
             // changes XYZ only. Its three embedded low bytes are two bone
             // indices and an unscaled8-bit blend value, not extra channels.
@@ -3369,12 +3414,29 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
                 std::copy(posed,posed+3,position.begin());
             }
             submitted=animatedStrip.get();posedStrips.push_back(std::move(animatedStrip));
+            HP2_PROFILE_SWITCH(kProfileModelCapture);
         }
         CaptureStrip(output,alphaGroups,state,model,*submitted,*texture,material,clipClass,draw,alphaScale);
     };
+    HP2_PROFILE_SWITCH(kProfileModelCapture);
     if(!parallel) {
-        for(const auto& run:visible)for(std::size_t index=run.first;index<run.first+run.count;++index)
+        // The strip after next is fetched while this one is captured: all of it (256 bytes on
+        // the PS3, three lines unless aligned), as the capture reads its flags, texture and
+        // material, bounds and vectors. A run's strips are adjacent. (A/B: rsx_debug Y.)
+        const auto* strips=geometry.strips.data();
+        const auto stripCount=hp2::TestActive(hp2::kTestNoPrefetch) ? std::size_t{0}:geometry.strips.size();
+        for(const auto& run:visible)for(std::size_t index=run.first;index<run.first+run.count;++index) {
+#if defined(__GNUC__) || defined(__clang__)
+            if(index+2<stripCount) {
+                const auto* ahead=reinterpret_cast<const char*>(strips+index+2);
+                __builtin_prefetch(ahead);__builtin_prefetch(ahead+128);
+                __builtin_prefetch(ahead+sizeof(EditorMarkerSolidGeometry::Strip)-1);
+            }
+#else
+            (void)strips;(void)stripCount;
+#endif
             capture(index,run.clipClass,commands_,animatedStrips_,nextAlphaGroup_);
+        }
         return commands_.size()-start;
     }
     sources.reserve(count);
@@ -3406,6 +3468,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         for(auto& strip:chunk.animatedStrips)animatedStrips_.push_back(std::move(strip));
         for(auto& command:chunk.commands) {
             if(command.alphaGroup)command.alphaGroup+=nextAlphaGroup_;
+            PrepareAppend(commands_,1);
             commands_.push_back(std::move(command));
         }
         nextAlphaGroup_+=chunk.alphaGroups;
@@ -3481,6 +3544,19 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     HP2_STAGE(403);
     ecstasyViewsUpdateMode(&views);
     ecstasyViewsApplyMode(&views);
+    // Test switch, PS3 (rsx_debug Q, run 78): the rear-view mirror's view (3) is not drawn, so
+    // the mirror shows its last image again: what the mirror costs, all of a frame's parts
+    // included. It is enabled again for the HUD, whose mirror overlay samples that image.
+    const auto mirrorEnabled=views.screens[3].enabled;
+    const bool skipMirror=mirrorEnabled && hp2::TestActive(hp2::kTestNoMirror);
+    if(skipMirror)views.screens[3].enabled=0;
+    // Test switch, PS3 (rsx_debug K, run 78): the environment map's cube views (4-9) and its
+    // primitives are not drawn, so the reflections show its last image: what it costs.
+    std::array<decltype(views.screens[4].enabled),6> environmentEnabled{};
+    const bool skipEnvironment=hp2::TestActive(hp2::kTestNoEnvironment);
+    if(skipEnvironment)for(std::size_t i=4;i<10;++i) {
+        environmentEnabled[i-4]=views.screens[i].enabled;views.screens[i].enabled=0;
+    }
     if(applicationState==3 && views.screens[0].target) {
         // The car previews share the same centered design area as their menu.
         const auto& display=*views.screens[0].target;
@@ -3581,7 +3657,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             if(scene.parameters->reverse==1)mask|=4u;
             HP2_PROFILE(i>=4 ? kProfileEnvironment:kProfileScenery);
             scenery->Render(view,frame,mask,scene.clock->worldTimeFrames,
-                scene.retainPausedScenery,scene.emitSceneryGeometry);
+                scene.retainPausedScenery,scene.emitGeometry);
         }
         // PAL113250 follows StuffScenery11321C and precedes the sun and
         // active camera mover. NIS actors retain their actual replay poses.
@@ -3646,7 +3722,9 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     }
     // PAL113378/113388: separate FrameEffects and WorldEffects lists share
     // allocation pools, not live particles. Both borrow the retained catalogue.
-    if(scene.effects) {
+    // Projection only reads the particle lists and cameras, and a superseded
+    // capture is never drawn: skip it instead of repeating it every step.
+    if(scene.effects && scene.emitGeometry) {
         auto& catalogue=resources->Effects();
         for(std::size_t i=1;i<4;++i)if(active(views.screens[i])) {
             ecstasyViewSetCurrent(&views,&views.screens[i]);
@@ -3660,13 +3738,15 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     // The scenery reflected strips read the previous mapped image; later
     // cars read the current update. Capture that version in each packet.
     frame.AttachSolidPolys();
+    HP2_STAGE(419); // environment map (AttachSolidPolys leaves its own last stage set)
     if(scene.environmentMap && scene.environmentMap->enabled && scene.flow && scene.flow->inGameFlag &&
-        active(frontend)) {
+        active(frontend) && !skipEnvironment) {
         HP2_PROFILE(kProfileEnvironment);
         scene.environmentMap->CreatePrimitives(frame);
     }
     HP2_STAGE(411);
     frame.AttachSolidPolys(); // PAL1135B8: remap solid chain only.
+    HP2_STAGE(428); // race cars
     if(simulation && simulation->world && std::any_of(views.screens+1,views.screens+4,active)) {
         HP2_PROFILE(kProfileCars);
         Require(scene.parameters && scene.applicationState && scene.track->Players(),
@@ -3674,7 +3754,8 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         Require(scene.track->Session(),"Car damage display has no canonical RaceCoordinator");
         const CarDamageDisplayBindings display{scene.track->files.Registry(),*scene.parameters,
             scene.track->Session()->state,*scene.track->Players(),simulation->pursuit,frontend,frame};
-        RenderCarsForViews(*simulation->world,views,frame,*scene.clock,display,scene.track->ViewMovers());
+        RenderCarsForViews(*simulation->world,views,frame,*scene.clock,display,scene.track->ViewMovers(),
+            scene.emitGeometry);
     }
     // PAL1136BC/1136D4: reflected frontend cars, then the transparent
     // normal pass, after the ordinary race-car pass on views1..3.
@@ -3712,6 +3793,10 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     frame.DisplayRadialBlur(views);
     frame.DisplayBlendPrevious(views);
     frame.SetZWriteState(1);
+    // Native: the 3D image ends here, the rest is HUD (EcstasyFrame::MarkOverlayStart).
+    frame.MarkOverlayStart();
+    if(skipMirror)views.screens[3].enabled=mirrorEnabled;
+    if(skipEnvironment)for(std::size_t i=4;i<10;++i)views.screens[i].enabled=environmentEnabled[i-4];
     // Source113A90..113D80: effect-free HUD packets, followed by resumption
     // of the selected mode. Each packet captures its issuing render policy;
     // later Gather cannot leak the resumed scene state into these HUD draws.
@@ -3779,6 +3864,9 @@ void EcstasyFrame::Seal()
     AttachAlphaPolys();HP2_STAGE(437);
     Require(pendingAlphaCommands_.empty() && orderedThrough_==commands_.size() &&
         drawOrder_.size()==commands_.size(),"Sealed draw order lost a captured command");
+    // Overlay flags by capture index, before the commands may move into draw order.
+    if(HasOverlay())
+        for(auto index=overlayStart_;index<commands_.size();++index)commands_[index].overlay=true;
     bool identity=true;
     for(std::size_t position=0;position<drawOrder_.size() && identity;++position)
         identity=drawOrder_[position]==position;
@@ -3798,14 +3886,45 @@ void EcstasyFrame::MarkSubmitted()
 {
     Require(phase_==Phase::Ready,"Graphics frame is not ready for submission");phase_=Phase::Submitted;
 }
-void EcstasyFrame::Complete()
+// The commands' light contexts first, in a pass that fetches the commands ahead: they (408
+// bytes each, a megabyte a frame) have left the cache since their capture, and the
+// destructors' walk waited for each one's line in turn. (A/B, rsx_debug U: without this pass.)
+static void releaseDrawCommands(std::vector<EcstasyDrawCommand>& commands) noexcept
+{
+    if(!hp2::TestActive(hp2::kTestPlainRelease)) {
+        auto* data=commands.data();
+        const auto count=commands.size();
+        for(std::size_t index=0;index<count;++index) {
+#if defined(__GNUC__) || defined(__clang__)
+            if(index+6<count)__builtin_prefetch(&data[index+6].lightContext);
+#endif
+            data[index].lightContext.reset();
+        }
+    }
+    commands.clear();
+}
+void EcstasyFrame::Complete(RetiredStorage* retired)
 {
     Require(phase_==Phase::Submitted,"CPU capture completion has no submitted frame");
     auto* textures=textureAnimationResources_;
     const auto worldFrames=textureAnimationWorldFrames_,realFrames=textureAnimationRealFrames_;
     if(environment_)environment_->CompleteCameraCapture(environmentCameraFaces_);
+    if(retired) {
+        retired->Release(); // already empty unless its owner failed to release the last frame's
+        retired->commands.swap(commands_);
+        retired->animatedStrips.swap(animatedStrips_);
+        retired->worldPolygons.swap(worldPolygons_);
+    }
     Release();phase_=Phase::Complete;
     if(textures)texturePackRegistry.UpdateAnimations(textures->Models(),worldFrames,realFrames);
+}
+EcstasyFrame::RetiredStorage::RetiredStorage()=default;
+EcstasyFrame::RetiredStorage::~RetiredStorage()=default;
+void EcstasyFrame::RetiredStorage::Release() noexcept
+{
+    releaseDrawCommands(commands);
+    animatedStrips.clear();
+    worldPolygons.clear();
 }
 void EcstasyFrame::CancelBeforeSubmit()
 {
@@ -3825,13 +3944,15 @@ void EcstasyFrame::BeginNextFrame()
     displayTranslation_={};sourceDisplayExtent_={};textureTime_=0;
     environment_=nullptr;frontendEnvironmentTexture_=nullptr;specularFalloffTexture_=nullptr;
     environmentApplicationState_=0;renderFrameCounter_=0;environmentUpdated_=false;advancesPresentation_=true;
+    overlayStart_=static_cast<std::size_t>(-1);
     textureAnimationWorldFrames_=0;textureAnimationRealFrames_=0;
     phase_=Phase::Building;
 }
 void EcstasyFrame::Release() noexcept
 {
     textureAnimationResources_=nullptr;environmentCameraFaces_=0;
-    commands_.clear();drawOrder_.clear();orderedThrough_=0;materializeScratch_.clear();
+    releaseDrawCommands(commands_);
+    drawOrder_.clear();orderedThrough_=0;materializeScratch_.clear();
     pendingAlphaCommands_.clear();orderingScratch_.clear();visibleScratch_.clear();depthTransfers_.clear();
     modelStripScratch_.clear();modelTextureScratch_.clear();
     for(auto& chunk:modelCaptureScratch_) {

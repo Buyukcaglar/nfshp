@@ -6,13 +6,25 @@
 #include "indep/inc/Texture.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeAppend.hpp"
 
 #include "hp2_f_program.h"
 #include "hp2_fog_f_program.h"
+#include "hp2_fxaa_f_program.h"
+#include "hp2_lean_f_program.h"
+#include "hp2_mod0_f_program.h"
+#include "hp2_mod1_f_program.h"
+#include "hp2_mod2_f_program.h"
+#include "hp2_part0_f_program.h"
+#include "hp2_part1_f_program.h"
+#include "hp2_part2_f_program.h"
 #include "hp2_v_program.h"
 
 #include <ppu-asm.h>
 #include <rsx/rsx.h>
+#include <rsx/nv40.h> // NV40TCL_VP_UPLOAD_CONST_ID (SetConstant)
+#include <sys/mutex.h>
+#include <sys/systime.h>
 #include <sys/thread.h>
 #include <sysutil/video.h>
 
@@ -53,6 +65,16 @@ constexpr u32 kTextureBudget = 128u * 1024u * 1024u;
 constexpr u32 kResidentVertexBytes = 26u * 1024u * 1024u;
 constexpr u32 kResidentIndexBytes = 6u * 1024u * 1024u;
 constexpr u32 kResidentStride = 11u * sizeof(float);
+// 0-255 as floats, for a byte's value as a float without the PPU's integer-to-float move,
+// which goes through memory (a load-hit-store stall, 25 ns in rsx.bench).
+struct ByteFloats {
+    float value[256]{};
+    constexpr ByteFloats() noexcept
+    {
+        for (int i = 0; i < 256; ++i) value[i] = static_cast<float>(i);
+    }
+};
+constexpr ByteFloats kByteFloats{};
 constexpr u8 kFrameLabel = 250;                     // GCM label the frame-done fence uses
 constexpr u8 kBatchLabel = 251;                     // bring-up: last batch the GPU finished
 // The label is written after every 32nd batch (every batch with debug flag L): a backend
@@ -63,7 +85,12 @@ constexpr u32 kBatchLabelStride = 32;
 // Bring-up: RSX fault code from the GCM graphics handler (0 = none).
 volatile u32 g_rsxFault = 0;
 void GraphicsHandler(const u32 value) { g_rsxFault = value ? value : 0xffffffffu; }
-constexpr unsigned kBufferCount = 2;
+// Flips the display has carried out (GCM flip handler): rsx.stats counts the frames shown and
+// the vertical blanks of each period, since the render thread's frame time no longer waits
+// for the blank (Flip).
+std::atomic<u32> g_flipsDone{0};
+void FlipHandler(const u32) { g_flipsDone.fetch_add(1, std::memory_order_relaxed); }
+constexpr unsigned kBufferCount = 3; // shown, waiting for its flip, being drawn (Flip)
 
 unsigned AlignUp(unsigned value, unsigned alignment) { return (value + alignment - 1) & ~(alignment - 1); }
 
@@ -109,8 +136,21 @@ struct RsxDevice::Impl {
     u32 colorOffset[kBufferCount]{};
     u32* depth{};
     u32 depthOffset{};
+    // Tile regions 0..kBufferCount-1 hold the colour buffers and kBufferCount the depth buffer
+    // (SetTiles); the buffers' sizes are whole 64 KB tile units.
+    u32 colorBytes{}, depthBytes{};
+    bool tilesBound{};
+    void SetTiles(bool on);
     unsigned currentBuffer{};
     bool firstFlip{true};
+    bool flipWaitsAfter{}; // the discipline of the last flip (rsx_debug D, Flip)
+    u32 periodFlips{};     // g_flipsDone and the vertical blank count when the period began
+    // Z-cull (on; rsx_debug z: off): region 0 covers the screen's depth buffer. Frames drawn
+    // with it and frames that had to switch it off early (rsx.stats zcull=).
+    bool zcullBound{};
+    u64 zcullFrames{}, zcullBreaks{};
+    u64 fxaaFrames{}; // frames filtered with FXAA (rsx.stats fxaa=)
+    u64 periodBlanks{};
     u32 labelValue{};
 
     const rsxVertexProgram* vertexProgram{};
@@ -126,6 +166,154 @@ struct RsxDevice::Impl {
     enum ResidentConstant { kResident, kColumn0, kUnit = 5, kLight, kAmbient, kDiffuse0, kDirection0 = 11, kSpecular0 = 14,
         kEye = 17, kShine, kShine2, kReflect, kEnvironment0, kEnvironmentAlpha = 24, kResidentConstants };
     const rsxProgramConst* residentConstants[kResidentConstants]{};
+    // Vertex program constants (all float4) written straight into the command buffer: the six
+    // words rsxSetVertexProgramParameter writes for a float4 (VP_UPLOAD_CONST_ID with five: the
+    // register, then the values), the values stored as floats. PSL1GHT's makes two calls and
+    // copies the values with integer loads, which wait for float stores still on their way (a
+    // load-hit-store) when the values were just computed, as most of ours are: 82 ns a
+    // constant even without that wait (rsx.bench, run 72). constantsChecked: the start-up
+    // check (CheckInlineCommands) found PSL1GHT's words for every constant; inlineConstants:
+    // that, and not rsx_debug i (A/B: PSL1GHT's calls, as before run 73), set every frame.
+    bool constantsChecked{}, inlineConstants{};
+    void SetConstant(const rsxProgramConst* constant, float x, float y, float z, float w)
+    {
+        ++loopConstants;
+        u32* const out = context->current;
+        if (!inlineConstants || out + 6 > context->end) {
+            const float value[4] = {x, y, z, w};
+            rsxSetVertexProgramParameter(context, vertexProgram, constant, value);
+            return;
+        }
+        out[0] = (5u << 18) | NV40TCL_VP_UPLOAD_CONST_ID;
+        out[1] = constant->index + vertexProgram->const_start;
+        typedef float __attribute__((may_alias)) CommandFloat;
+        auto* const values = reinterpret_cast<CommandFloat*>(out + 2);
+        values[0] = x;
+        values[1] = y;
+        values[2] = z;
+        values[3] = w;
+        context->current = out + 6;
+    }
+    // Values in memory written well before (no store to wait for): PSL1GHT gets the pointer.
+    void SetConstant(const rsxProgramConst* constant, const float* value)
+    {
+        if (!inlineConstants) {
+            ++loopConstants;
+            rsxSetVertexProgramParameter(context, vertexProgram, constant, value);
+            return;
+        }
+        SetConstant(constant, value[0], value[1], value[2], value[3]);
+    }
+    void CheckInlineCommands();
+    // The batch loop's other frequent commands, also written straight into the command buffer
+    // (run 74): texture binds, fragment program loads and the vertex arrays. PSL1GHT's
+    // functions load context->current, which the call before (or the same call, for each
+    // group of words) has just stored, and on the PPU such a load waits for the store (a
+    // load-hit-store): 175 ns a texture bind in rsx.bench (run 73). commandsChecked: the
+    // start-up check found PSL1GHT's words for every test case (rsx.inline_commands);
+    // inlineCommands: that, and not rsx_debug i (A/B, with the constants).
+    bool commandsChecked{}, inlineCommands{};
+    // A texture bind: the 15 words of rsxLoadTexture, rsxTextureControl (LOD 0 to 12, no
+    // anisotropy), rsxTextureFilter (no bias, quincunx) and rsxTextureWrapMode (R clamped, no
+    // unsigned remap or gamma, ZFUNC LESS).
+    void EmitTexture(u8 unit, const gcmTexture& gcm, u8 minFilter, u8 magFilter, u8 wrapS, u8 wrapT)
+    {
+        u32* const out = context->current;
+        if (!inlineCommands || out + 15 > context->end) {
+            rsxLoadTexture(context, unit, &gcm);
+            rsxTextureControl(context, unit, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+            rsxTextureFilter(context, unit, 0, minFilter, magFilter, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
+            rsxTextureWrapMode(context, unit, wrapS, wrapT, GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
+            return;
+        }
+        constexpr u32 kOne = 1u << 18, kTwo = 2u << 18; // method headers: one or two words follow
+        const u32 index = unit;
+        out[0] = kTwo | NV40TCL_TEX_OFFSET(index);
+        out[1] = gcm.offset;
+        out[2] = (static_cast<u32>(gcm.location) + 1u) | (static_cast<u32>(gcm.cubemap) << 2) |
+            (static_cast<u32>(gcm.dimension) << NV40TCL_TEX_FORMAT_DIMS_SHIFT) |
+            (static_cast<u32>(gcm.format) << NV40TCL_TEX_FORMAT_FORMAT_SHIFT) |
+            (static_cast<u32>(gcm.mipmap) << NV40TCL_TEX_FORMAT_MIPMAP_COUNT_SHIFT) | NV40TCL_TEX_FORMAT_NO_BORDER | 0x8000u;
+        out[3] = kOne | NV40TCL_TEX_SWIZZLE(index);
+        out[4] = gcm.remap;
+        out[5] = kOne | NV40TCL_TEX_SIZE0(index);
+        out[6] = (static_cast<u32>(gcm.width) << NV40TCL_TEX_SIZE0_W_SHIFT) | gcm.height;
+        out[7] = kOne | NV40TCL_TEX_SIZE1(index);
+        out[8] = (static_cast<u32>(gcm.depth) << NV40TCL_TEX_SIZE1_DEPTH_SHIFT) | gcm.pitch;
+        out[9] = kOne | NV40TCL_TEX_ENABLE(index);
+        out[10] = (static_cast<u32>(GCM_TRUE) << NV40TCL_TEX_ENABLE_SHIFT) | ((0u << 8) << NV40TCL_TEX_MINLOD_SHIFT) |
+            ((12u << 8) << NV40TCL_TEX_MAXLOD_SHIFT) |
+            (static_cast<u32>(GCM_TEXTURE_MAX_ANISO_1) << NV40TCL_TEX_MAXANISO_SHIFT);
+        out[11] = kOne | NV40TCL_TEX_FILTER(index);
+        out[12] = (static_cast<u32>(magFilter) << NV40TCL_TEX_FILTER_MAG_SHIFT) |
+            (static_cast<u32>(minFilter) << NV40TCL_TEX_FILTER_MIN_SHIFT) |
+            (static_cast<u32>(GCM_TEXTURE_CONVOLUTION_QUINCUNX) << NV40TCL_TEX_FILTER_CONV_SHIFT);
+        out[13] = kOne | NV40TCL_TEX_WRAP(index);
+        out[14] = (static_cast<u32>(wrapS) << NV40TCL_TEX_WRAP_S_SHIFT) | (static_cast<u32>(wrapT) << NV40TCL_TEX_WRAP_T_SHIFT) |
+            (static_cast<u32>(GCM_TEXTURE_CLAMP_TO_EDGE) << NV40TCL_TEX_WRAP_R_SHIFT) |
+            (static_cast<u32>(GCM_TEXTURE_ZFUNC_LESS) << NV40TCL_TEX_ZFUNC_SHIFT);
+        context->current = out + 15;
+    }
+    // A fragment program load (in RSX memory): rsxLoadFragmentProgramLocation's FP_ADDRESS, a
+    // TEX_COORD_CONTROL for each texture coordinate set the program reads, and FP_CONTROL.
+    void EmitFragmentProgram(const rsxFragmentProgram* program, u32 offset)
+    {
+        u32* out = context->current;
+        if (!inlineCommands || out + 36 > context->end) {
+            rsxLoadFragmentProgramLocation(context, program, offset, GCM_LOCATION_RSX);
+            return;
+        }
+        out[0] = (1u << 18) | NV40TCL_FP_ADDRESS;
+        out[1] = (static_cast<u32>(GCM_LOCATION_RSX) + 1u) | (offset & 0x1fffffffu);
+        out += 2;
+        u32 texcoords = program->texcoords, texcoord2D = program->texcoord2D, texcoord3D = program->texcoord3D;
+        for (u32 set = 0; texcoords; ++set) {
+            if (texcoords & 1u) {
+                out[0] = (1u << 18) | NV40TCL_TEX_COORD_CONTROL(set);
+                out[1] = ((texcoord3D & 1u) << 4) | (texcoord2D & 1u);
+                out += 2;
+            }
+            texcoords >>= 1;
+            texcoord2D >>= 1;
+            texcoord3D >>= 1;
+        }
+        const u32 registers = program->num_regs > 2 ? program->num_regs : 2u;
+        out[0] = (1u << 18) | NV40TCL_FP_CONTROL;
+        out[1] = program->fp_control | (registers << NV40TCL_FP_CONTROL_TEMP_COUNT_SHIFT) | (1u << 10);
+        context->current = out + 2;
+    }
+    // A vertex attribute's array: rsxBindVertexArrayAttrib's VTXFMT and VTXBUF_ADDRESS (no
+    // frequency divider), into out; returns the end.
+    static u32* VertexArrayWords(u32* out, u8 attribute, u32 offset, u8 stride, u8 elements, u8 type, u8 location)
+    {
+        out[0] = (1u << 18) | NV40TCL_VTXFMT(attribute);
+        out[1] = (static_cast<u32>(stride) << NV40TCL_VTXFMT_STRIDE_SHIFT) |
+            (static_cast<u32>(elements) << NV40TCL_VTXFMT_SIZE_SHIFT) | type;
+        out[2] = (1u << 18) | NV40TCL_VTXBUF_ADDRESS(attribute);
+        out[3] = (static_cast<u32>(location) << 31) | offset;
+        return out + 4;
+    }
+    void EmitVertexArray(u8 attribute, u32 offset, u8 stride, u8 elements, u8 type)
+    {
+        u32* const out = context->current;
+        if (!inlineCommands || out + 4 > context->end) {
+            rsxBindVertexArrayAttrib(context, attribute, 0, offset, stride, elements, type, GCM_LOCATION_RSX);
+            return;
+        }
+        context->current = VertexArrayWords(out, attribute, offset, stride, elements, type, GCM_LOCATION_RSX);
+    }
+    // The same bits in n floats (word loads: no alignment needed beyond the floats').
+    static bool SameBits(const float* a, const float* b, std::size_t n)
+    {
+        std::uint32_t diff = 0;
+        for (std::size_t k = 0; k < n; ++k) {
+            std::uint32_t x, y;
+            std::memcpy(&x, a + k, sizeof(x));
+            std::memcpy(&y, b + k, sizeof(y));
+            diff |= x ^ y;
+        }
+        return diff == 0;
+    }
     u8 normalAttribute{};
     // Which strips are in residentMemory: Strip::residency, valid in this generation (a reset
     // starts the next one).
@@ -148,6 +336,32 @@ struct RsxDevice::Impl {
     u8 positionAttribute{}, texcoordAttribute{}, colorAttribute{}, textureUnit{};
     // Depth-palette passes (fog): own fragment program reading the depth buffer and a palette.
     const rsxFragmentProgram* fogProgram{};
+    // Fragment programs besides hp2_f.fcg and the fog one, ucode in RSX memory. The draws
+    // whose mode allows it use hp2_mod{0,1,2}_f.fcg (modulate, by alpha test): 16 to 23
+    // instructions instead of hp2_f.fcg's 71, which is where the main view's GPU time went
+    // (run 60). leanFragment: the GPU cost experiment rsx_debug q (hp2_lean_f.fcg).
+    struct ExtraFragment {
+        const rsxFragmentProgram* program{};
+        u32* ucode{};
+        u32 offset{};
+    };
+    ExtraFragment leanFragment;
+    std::array<ExtraFragment, 3> modulateFragments;
+    // Particle draws with such a mode use hp2_part{0,1,2}_f.fcg instead (rsx_debug p: the
+    // modulate ones): the same result without the level-of-detail arithmetic, since every
+    // particle quad has w = 1 and q = 1.
+    std::array<ExtraFragment, 3> particleFragments;
+    void LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name);
+    std::uint64_t residentTriangles{};
+    // Draws per fragment program (hp2_mod0/1/2_f.fcg, hp2_f.fcg, hp2_part0/1/2_f.fcg) and, for
+    // hp2_f.fcg, per mode (texture function * 1000 + alpha test * 100 + untextured * 10 +
+    // premultiply/view).
+    std::array<std::uint64_t, 5> fragmentDraws{};
+    // hp2_f.fcg's modes, tallied on one frame in 16 (modeFrames of them in the period): the
+    // key's four float-to-integer conversions each pass through memory on the PPU, and the
+    // map lookup follows pointers, on every general batch of every frame before run 74.
+    std::map<int, std::uint64_t> generalModes;
+    unsigned modeFrames{};
     u32* fogUcode{};
     u32 fogOffset{};
     u8 fogDepthUnit{}, fogPaletteUnit{};
@@ -192,15 +406,50 @@ struct RsxDevice::Impl {
         }
     };
     std::unordered_map<TextureKey, Texture, TextureKeyHash> textures;
+    // This frame's ResolveTexture results by TextureInfo: within a frame a texture resolves to
+    // the same entry every time (Evict never takes one the frame uses), so a texture drawn
+    // again skips the lookup and its checks. Direct-mapped; a slot of an older frame is empty.
+    struct ResolvedSlot {
+        const TextureInfo* info{};
+        Texture* texture{};
+        std::uint64_t frame{};
+    };
+    std::array<ResolvedSlot, 512> resolvedSlots{};
+    // Each target's batches in frame order, rebuilt every frame (rsx_debug E: every pass
+    // scans all the batches, as before).
+    std::array<std::vector<u32>, 15> passBatches;
     unsigned textureBytes{};
     std::vector<std::uint8_t> textureStaging; // cached memory: RSX memory is written only by memcpy
     unsigned reuploadLogs{};                  // rsx.reupload lines left this period
     unsigned mipFailureLogs{8};               // rsx.mip_failed lines left
     std::vector<u32> swizzleX, swizzleY;      // Upload: swizzled offset bits of each column and row
     Texture white;
+    // FXAA (hp2_fxaa_f.fcg; rsx_debug e: off). On a frame that marks where its HUD starts
+    // (EcstasyFrame::MarkOverlayStart), the screen pass draws its 3D image into sceneColor,
+    // and one screen triangle filters that into the display buffer, which the HUD then draws
+    // on. sceneColor is laid out like a display buffer (a tile region); sceneTexture reads it
+    // with bilinear filtering.
+    ExtraFragment fxaaFragment;
+    u32* sceneColor{};
+    u32 sceneOffset{};
+    Texture sceneTexture;
+    void WriteFxaaTriangle(std::size_t vertexByte, std::size_t indexByte);
 
     std::string screenshotPath;
     std::string debugFlags; // bring-up switches from USRDIR/rsx_debug.txt
+    // The same switches, a bit for each character (Debug). The batch loop asks for about 15
+    // of them a batch: a search of the string for each cost about 0.7 us a batch whenever the
+    // file existed (run 72), so every flagged A/B run was slower than the game itself.
+    std::array<std::uint64_t, 2> debugMask{};
+    void SetDebugFlags(const std::string& flags)
+    {
+        debugFlags = flags;
+        debugMask = {};
+        for (const unsigned char c : flags)
+            if (c < 128) debugMask[c >> 6] |= std::uint64_t{1} << (c & 63);
+        inlineConstants = constantsChecked && !Debug('i');
+        inlineCommands = commandsChecked && !Debug('i');
+    }
     // rsx_debug P: textures as before the mip chains (level 0 only, linear layout), for A/B.
     // Changing it drops every texture; each is uploaded again in the other layout when used.
     bool linearTextures{};
@@ -212,10 +461,36 @@ struct RsxDevice::Impl {
     std::string shotFlags, savedFlags;
     int shotStage{};
     std::vector<std::uint8_t> fragmentCopy; // bring-up: pristine fragment ucode
+    // The last frame's commands, posed strips and world polygons, from its retirement until the
+    // end of its Render (run 83), where they are released, after the flip.
+    EcstasyFrame::RetiredStorage retiredFrame;
     unsigned fragmentBytes{};
     bool overlapLogged{}, ucodeLogged{};
     void CheckAllocation(const void* memory, unsigned bytes);
-    bool Debug(char flag) const { return debugFlags.find(flag) != std::string::npos; }
+    // The A/B test switches (NativeProfile.hpp) from the flags: X alternates them per frame.
+    void ApplyTestSwitches() const
+    {
+        const bool alternate = Debug('X');
+        hp2::hp2AbAlternate.store(alternate, std::memory_order_relaxed);
+        const auto mode = [&](char letter) { return Debug(letter) ? (alternate ? 2 : 1) : 0; };
+        hp2::hp2TestModes[hp2::kTestPlainAppend].store(mode('Z'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestNoPrefetch].store(mode('Y'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestPlainRelease].store(mode('U'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestNoMirror].store(mode('Q'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestNoEnvironment].store(mode('K'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestEarlyRelease].store(mode('B'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestPpuParticles].store(mode('J'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestParticleCheck].store(mode('F'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestNoDrawDigest].store(mode('I'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestDrawDigestCheck].store(mode('l'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestPpuParticleStep].store(mode('S'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestParticleStepCheck].store(mode('s'), std::memory_order_relaxed);
+    }
+    bool Debug(char flag) const
+    {
+        const auto c = static_cast<unsigned char>(flag);
+        return c < 128 && ((debugMask[c >> 6] >> (c & 63)) & 1u) != 0;
+    }
 
     // Bring-up: what each batch of the last frame drew (indexed by the batch label).
     struct BatchRecord {
@@ -228,6 +503,20 @@ struct RsxDevice::Impl {
         int viewport[4]{}, scissor[4]{};
     };
     std::vector<BatchRecord> lastBatches;
+    unsigned frameBatches{}; // the batches of the frame being drawn (lastBatches is empty without L or n)
+
+    // rsx.loop (run 72): the batch loop's timebase ticks and drawn batches, every frame; with
+    // rsx_debug h, the ticks of its phases for each drawn batch. A batch that takes longer
+    // than kLoopGapTicks is a gap instead (the render thread lost its hardware thread), so
+    // the phases are the loop's own work.
+    static constexpr unsigned kLoopPhases = 5; // checks, state, texture, resident, draw
+    static constexpr std::uint64_t kLoopGapTicks = 1596; // 20 us of the 79.8 MHz timebase
+    std::uint64_t loopTicks{}, loopDrawn{}, loopTimed{}, loopOtherTicks{}, loopGaps{}, loopGapTicks{};
+    // Commands behind the batch loop's cost (rsx.loop, a drawn batch each): texture binds,
+    // fragment program loads, vertex constants.
+    std::uint64_t loopBinds{}, loopPrograms{}, loopConstants{}, loopArrays{};
+    std::array<std::uint64_t, kLoopPhases> loopPhaseTicks{};
+    void Benchmark(); // rsx.bench: the cost of the loop's building blocks, once at start-up
 
     DrawListBuilder builder{true}; // second PPU hardware thread builds half of each frame
     bool builderConfigured{};
@@ -253,15 +542,62 @@ struct RsxDevice::Impl {
     // draw and around each pass. The next frame, once the GPU is idle, charges each interval
     // to the category of the stamp that ends it and logs rsx.gputime / rsx.gpucost.
     // Category: pass * 128 + (draw kind, +32 when blended), or one of the kCost* values.
+    // The last slot is kept for the frame's end (StampFrameEnd), so total_ms is the whole
+    // frame even when a frame has more stamps than slots: the time after the last stamp that
+    // fitted is charged to `rest`.
     static constexpr unsigned kTimingSlots = 2000;
     static constexpr unsigned kTimingInterval = 150;
-    static constexpr u16 kCostFog = 100, kCostClear = 110, kCostPassSetup = 111, kCostPassEnd = 112, kCostStart = 0xffff;
-    bool timingFrame{}, timingPending{};
+    static constexpr u16 kCostFog = 100, kCostFxaa = 101, kCostClear = 110, kCostPassSetup = 111, kCostPassEnd = 112, kCostRest = 113,
+                         kCostStart = 0xffff;
+    bool timingFrame{}, timingPending{}, timingTruncated{};
     unsigned timingCount{};
     std::array<u16, kTimingSlots> timingCategory{};
     void Stamp(u16 category)
     {
-        if (!timingFrame || timingCount >= kTimingSlots) return;
+        if (!timingFrame) return;
+        if (timingCount >= kTimingSlots - 1) {
+            timingTruncated = true;
+            return;
+        }
+        WriteStamp(category);
+    }
+    void StampFrameEnd()
+    {
+        CloseRun();
+        if (timingFrame && timingCount > 0) WriteStamp(kCostRest);
+    }
+    // Draws are timed in runs: consecutive draws of one category share the stamp written just
+    // before the first draw of another category (TimeDraw) or at the pass's end (CloseRun), so
+    // a frame of 3,000-5,000 draws fits the slots and the blended particles, drawn last, are
+    // timed too instead of falling into `rest`. timingDraws counts the draws per category.
+    u16 runCategory{};
+    bool runOpen{};
+    std::array<u32, 15 * 128> timingDraws{};
+    // Particle quads of the timed frame and the screen pixels their bounding boxes cover
+    // inside the scissor: with p0:particle's time, whether particles are bound by fill or by
+    // their fragment program.
+    u32 timingParticleQuads{};
+    double timingParticlePixels{};
+    // Of those, the quads whose centre is off the viewport (drawn only with rsx_debug c, which
+    // keeps them; by default the game culls them as PAL does) and their pixels.
+    u32 timingParticleOffCentre{};
+    double timingParticleOffCentrePixels{};
+    void TimeDraw(u16 category)
+    {
+        if (!timingFrame) return;
+        if (runOpen && runCategory != category) Stamp(runCategory);
+        runCategory = category;
+        runOpen = true;
+        if (category < timingDraws.size()) ++timingDraws[category];
+    }
+    void CloseRun()
+    {
+        if (!runOpen) return;
+        runOpen = false;
+        Stamp(runCategory);
+    }
+    void WriteStamp(u16 category)
+    {
         timingCategory[timingCount] = category;
         // Not rsxSetTimeStamp: PSL1GHT's writes the value one word too far (word 1 is left as
         // stale memory and the value runs as the next command: RSX fault 0x106). Every report
@@ -353,7 +689,7 @@ void RsxDevice::Impl::WaitForLabel(u32 value)
             char detail[400];
             std::snprintf(detail, sizeof(detail), "frame=%llu fault=0x%x last_batch_done=%u batches=%u label_stride=%u",
                 static_cast<unsigned long long>(frameNumber), static_cast<unsigned>(g_rsxFault), done,
-                static_cast<unsigned>(lastBatches.size()), Debug('L') ? 1u : kBatchLabelStride);
+                frameBatches, Debug('L') ? 1u : kBatchLabelStride);
             log("rsx.stall", detail);
             unsigned shown = 0;
             for (std::size_t i = done + 1; i < lastBatches.size() && shown < 3; ++i) {
@@ -435,14 +771,26 @@ void RsxDevice::Impl::Initialize()
     if (rsxInit(&context, kCommandBytes, kHostBytes, hostMemory) != 0 || !context)
         throw std::runtime_error("rsxInit failed");
     gcmSetGraphicsHandler(GraphicsHandler);
+    gcmSetFlipHandler(FlipHandler);
     if (std::FILE* flags = std::fopen("/dev_hdd0/game/NFHP30001/USRDIR/rsx_debug.txt", "r")) {
         char text[32]{};
-        if (std::fgets(text, sizeof(text), flags)) debugFlags = text;
+        if (std::fgets(text, sizeof(text), flags)) SetDebugFlags(text);
         std::fclose(flags);
         log("rsx.debug_flags", debugFlags.c_str());
     }
     materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
     ApplyBoundsMode();
+    // c: keep the particles whose centre is off screen (the PC behaviour; A/B).
+    hp2::nativeParticleCenterCull.store(debugFlags.find('c') == std::string::npos, std::memory_order_relaxed);
+    // j: the scene jobs (particle projection, model capture, scenery) run on the calling thread.
+    hp2::nativeSceneSerialJobs.store(debugFlags.find('j') != std::string::npos, std::memory_order_relaxed);
+    // y: catch-up captures that are never drawn do all of a capture's work (A/B, run 69).
+    hp2::testFullCatchUpCaptures.store(debugFlags.find('y') != std::string::npos, std::memory_order_relaxed);
+    // m: the audio device lock also takes a kernel mutex, as before run 72 (A/B).
+    hp2::testAudioKernelLock.store(debugFlags.find('m') != std::string::npos, std::memory_order_relaxed);
+    hp2::testGeneralMixer.store(debugFlags.find('o') != std::string::npos, std::memory_order_relaxed);
+    hp2::testMixerCheck.store(debugFlags.find('A') != std::string::npos, std::memory_order_relaxed);
+    ApplyTestSwitches();
     linearTextures = debugFlags.find('P') != std::string::npos;
     threaded = debugFlags.find('S') == std::string::npos; // S: render on the game thread
     ConfigureVideo();
@@ -455,18 +803,34 @@ void RsxDevice::Impl::Initialize()
     TakeCommandBuffer();
     gcmSetFlipMode(GCM_FLIP_VSYNC);
 
-    colorPitch = width * 4;
-    depthPitch = width * 4;
+    // The buffers are laid out so that they can be tile regions (SetTiles): a pitch the tile
+    // hardware takes (gcmGetTiledPitchSize: 5120 bytes at 1280 wide, unchanged), whole 32-row
+    // tile heights, 64 KB boundaries and sizes.
+    colorPitch = gcmGetTiledPitchSize(width * 4);
+    if (colorPitch < width * 4) colorPitch = width * 4; // no tiled pitch fits: SetTiles declines
+    depthPitch = colorPitch;
+    colorBytes = AlignUp(AlignUp(height, GCM_TILE_LOCAL_ALIGN_HEIGHT) * colorPitch, GCM_TILE_ALIGN_SIZE);
     for (unsigned i = 0; i < kBufferCount; ++i) {
-        color[i] = static_cast<u32*>(rsxMemalign(64, height * colorPitch));
+        color[i] = static_cast<u32*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, colorBytes));
         if (!color[i]) throw std::runtime_error("RSX colour buffer allocation failed");
-        std::memset(color[i], 0, height * colorPitch);
+        std::memset(color[i], 0, colorBytes);
         rsxAddressToOffset(color[i], &colorOffset[i]);
         gcmSetDisplayBuffer(static_cast<u8>(i), colorOffset[i], colorPitch, width, height);
     }
-    depth = static_cast<u32*>(rsxMemalign(64, height * depthPitch));
+    // Z-cull wants the buffer on a 4 KB boundary (64 KB here) and covers whole 64x64 blocks.
+    const u32 zcullWidth = AlignUp(width, GCM_ZCULL_ALIGN_WIDTH), zcullHeight = AlignUp(height, GCM_ZCULL_ALIGN_HEIGHT);
+    depthBytes = AlignUp(zcullHeight * depthPitch, GCM_TILE_ALIGN_SIZE);
+    depth = static_cast<u32*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, depthBytes));
     if (!depth) throw std::runtime_error("RSX depth buffer allocation failed");
     rsxAddressToOffset(depth, &depthOffset);
+    // FXAA's scene image, laid out like a display buffer. Without the memory there is no FXAA.
+    sceneColor = static_cast<u32*>(rsxMemalign(GCM_TILE_ALIGN_OFFSET, colorBytes));
+    if (sceneColor) rsxAddressToOffset(sceneColor, &sceneOffset);
+    else log("rsx.fxaa", "unavailable: no RSX memory for the scene image");
+    SetTiles(debugFlags.find('N') == std::string::npos);
+    zcullBound = gcmBindZcull(0, depthOffset, zcullWidth, zcullHeight, 0, GCM_ZCULL_Z24S8, GCM_SURFACE_CENTER_1,
+        GCM_ZCULL_LESS, GCM_ZCULL_LONES, GCM_SCULL_SFUNC_ALWAYS, 0, 0xff) == 0;
+    if (!zcullBound) log("rsx.zcull", "unavailable");
 
     // Programs are cgcomp output embedded at build time; the fragment program runs from
     // RSX memory.
@@ -515,6 +879,15 @@ void RsxDevice::Impl::Initialize()
     if (!fogUcode) throw std::runtime_error("RSX fog program allocation failed");
     std::memcpy(fogUcode, fogSource, fogSize);
     rsxAddressToOffset(fogUcode, &fogOffset);
+    LoadExtraFragment(hp2_lean_f_program, leanFragment, "hp2_lean_f");
+    LoadExtraFragment(hp2_mod0_f_program, modulateFragments[0], "hp2_mod0_f");
+    LoadExtraFragment(hp2_mod1_f_program, modulateFragments[1], "hp2_mod1_f");
+    LoadExtraFragment(hp2_mod2_f_program, modulateFragments[2], "hp2_mod2_f");
+    LoadExtraFragment(hp2_part0_f_program, particleFragments[0], "hp2_part0_f");
+    LoadExtraFragment(hp2_part1_f_program, particleFragments[1], "hp2_part1_f");
+    LoadExtraFragment(hp2_part2_f_program, particleFragments[2], "hp2_part2_f");
+    LoadExtraFragment(hp2_fxaa_f_program, fxaaFragment, "hp2_fxaa_f");
+    if (!fxaaFragment.ucode) log("rsx.fxaa", "unavailable: hp2_fxaa_f.fcg did not load");
     const auto* fogDepth = rsxFragmentProgramGetAttrib(fogProgram, "uDepth");
     const auto* fogPalette = rsxFragmentProgramGetAttrib(fogProgram, "uPalette");
     if (!fogDepth || !fogPalette) throw std::runtime_error("RSX fog program lacks uDepth/uPalette");
@@ -559,13 +932,321 @@ void RsxDevice::Impl::Initialize()
     depthTexture.height = static_cast<u16>(height);
     depthTexture.pitch = depthPitch;
     depthTexture.offset = depthOffset;
+    // FXAA's view of the scene image: bilinear, clamped at the screen's edges.
+    sceneTexture.gcm = white.gcm;
+    sceneTexture.gcm.width = static_cast<u16>(width);
+    sceneTexture.gcm.height = static_cast<u16>(height);
+    sceneTexture.gcm.pitch = colorPitch;
+    sceneTexture.gcm.offset = sceneOffset;
+    sceneTexture.minFilter = sceneTexture.magFilter = GCM_TEXTURE_LINEAR;
 
     SetRenderTarget(currentBuffer);
+    Benchmark();
+    CheckInlineCommands();
+    loopBinds = loopPrograms = loopConstants = loopArrays = 0; // the bench's and the check's
     char detail[200];
     std::snprintf(detail, sizeof(detail), "width=%u height=%u buffers=%u texture_budget_kb=%u geometry_kb=%u",
         static_cast<unsigned>(width), static_cast<unsigned>(height), kBufferCount, kTextureBudget / 1024,
         kGeometryBytes / 1024);
     log("rsx.ready", detail);
+}
+
+// rsx.bench (run 72): what the batch loop's building blocks cost on this PPU, measured once at
+// start-up. The commands go after the context's current position and are dropped again
+// (current is put back): the RSX never fetches them, since the put pointer does not move.
+void RsxDevice::Impl::Benchmark()
+{
+    const double nsPerTick = 1e9 / static_cast<double>(sysGetTimebaseFrequency());
+    u32* const saved = context->current;
+    constexpr unsigned kCalls = 10000;
+    const auto time = [&](auto&& body) {
+        const std::uint64_t begin = __builtin_ppc_get_timebase();
+        body();
+        const std::uint64_t ticks = __builtin_ppc_get_timebase() - begin;
+        context->current = saved;
+        return static_cast<double>(ticks) * nsPerTick;
+    };
+    volatile std::uint64_t sink = 0;
+    const double timebase = time([&] {
+        std::uint64_t sum = 0;
+        for (unsigned k = 0; k < kCalls; ++k) sum += __builtin_ppc_get_timebase();
+        sink = sum;
+    }) / kCalls;
+    // Word stores into 1 MB, twice the L2, so each line misses: the command buffer (mapped
+    // for the RSX) against the heap. The first pass of each only touches the memory.
+    constexpr unsigned kWords = 256u * 1024u;
+    std::vector<u32> heap(kWords);
+    const auto fill = [](volatile u32* to) {
+        for (unsigned k = 0; k < kWords; ++k) to[k] = k;
+    };
+    fill(saved);
+    fill(heap.data());
+    const double commandPerKb = time([&] { fill(saved); }) / 1024.0;
+    const double heapPerKb = time([&] { fill(heap.data()); }) / 1024.0;
+    static const float kValue[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const double vertexParameter = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k) rsxSetVertexProgramParameter(context, vertexProgram, modeConstant, kValue);
+    }) / kCalls;
+    // The same constant through SetConstant's inline path (CheckInlineCommands runs later).
+    const bool inlineWas = inlineConstants;
+    inlineConstants = true;
+    const double vertexInline = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k) SetConstant(modeConstant, kValue);
+    }) / kCalls;
+    inlineConstants = inlineWas;
+    const bool texturesWere = inlineCommands;
+    inlineCommands = false;
+    const double bindTexture = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k) BindTexture(white, false);
+    }) / kCalls;
+    inlineCommands = true;
+    const double bindInline = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k) BindTexture(white, false);
+    }) / kCalls;
+    inlineCommands = texturesWere;
+    const double draw = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k)
+            rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, geometryOffset, 6, GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+    }) / kCalls;
+    volatile float logInput = 1.7f;
+    const double logarithm = time([&] {
+        double sum = 0.0;
+        for (unsigned k = 0; k < kCalls; ++k) sum += std::log(std::fabs(logInput)) * 1.4426950408889634;
+        sink = static_cast<std::uint64_t>(sum);
+    }) / kCalls;
+    volatile int intInput = 3;
+    const double intToFloat = time([&] { // the PPU moves the integer to a float register through memory
+        float sum = 0.0f;
+        for (unsigned k = 0; k < kCalls; ++k) sum += static_cast<float>(intInput + static_cast<int>(k));
+        sink = static_cast<std::uint64_t>(sum);
+    }) / kCalls;
+    // A load that misses the L2 and that the next load depends on: a chain through 4 MB, one
+    // step per 128-byte line, in a shuffled order.
+    constexpr unsigned kLines = 4u * 1024u * 1024u / 128u, kStride = 128u / sizeof(std::uint32_t);
+    std::vector<std::uint32_t> order(kLines), chain(kLines * kStride);
+    for (unsigned k = 0; k < kLines; ++k) order[k] = k;
+    std::uint32_t random = 20261203u;
+    for (unsigned k = kLines - 1; k > 0; --k) {
+        random = random * 1664525u + 1013904223u;
+        std::swap(order[k], order[(random >> 8) % (k + 1)]);
+    }
+    for (unsigned k = 0; k < kLines; ++k) chain[order[k] * kStride] = order[(k + 1) % kLines] * kStride;
+    const double miss = time([&] {
+        std::uint32_t at = 0;
+        for (unsigned k = 0; k < kCalls; ++k) at = chain[at];
+        sink = at;
+    }) / kCalls;
+    // A lock and an unlock with no other thread in the way: a std::mutex (an lv2 kernel mutex
+    // here, ps3_pthread.c) and the firmware's lightweight mutex.
+    std::mutex kernelMutex;
+    const double kernelPair = time([&] {
+        for (unsigned k = 0; k < kCalls; ++k) {
+            kernelMutex.lock();
+            kernelMutex.unlock();
+        }
+    }) / kCalls;
+    double lightweightPair = -1.0;
+    sys_lwmutex_t lightweight{};
+    sys_lwmutex_attr_t attributes{};
+    attributes.attr_protocol = SYS_LWMUTEX_PROTOCOL_PRIO;
+    attributes.attr_recursive = SYS_LWMUTEX_ATTR_NOT_RECURSIVE;
+    std::memcpy(attributes.name, "hp2bench", sizeof(attributes.name));
+    if (sysLwMutexCreate(&lightweight, &attributes) == 0) {
+        lightweightPair = time([&] {
+            for (unsigned k = 0; k < kCalls; ++k) {
+                sysLwMutexLock(&lightweight, 0);
+                sysLwMutexUnlock(&lightweight);
+            }
+        }) / kCalls;
+        sysLwMutexDestroy(&lightweight);
+    }
+    char detail[360];
+    std::snprintf(detail, sizeof(detail),
+        "timebase_ns=%.1f command_ns_per_kb=%.0f heap_ns_per_kb=%.0f vertex_parameter_ns=%.1f vertex_inline_ns=%.1f "
+        "bind_texture_ns=%.1f bind_inline_ns=%.1f draw_ns=%.1f log_ns=%.1f int_to_float_ns=%.1f miss_ns=%.1f "
+        "mutex_pair_ns=%.0f lwmutex_pair_ns=%.0f",
+        timebase, commandPerKb, heapPerKb, vertexParameter, vertexInline, bindTexture, bindInline, draw, logarithm,
+        intToFloat, miss, kernelPair, lightweightPair);
+    log("rsx.bench", detail);
+}
+
+void RsxDevice::Impl::CheckInlineCommands()
+{
+    // Every constant the programs use, written both ways into the command buffer's free space
+    // (as in Benchmark: nothing is submitted) and compared word for word.
+    u32* const saved = context->current;
+    static const float kValue[4] = {1.5f, -2.25f, 3.0e-7f, 65504.0f};
+    const rsxProgramConst* constants[2 + kResidentConstants] = {modeConstant, lodConstant};
+    std::copy(std::begin(residentConstants), std::end(residentConstants), constants + 2);
+    unsigned notFloat4 = 0, differ = 0;
+    for (const auto* constant : constants) {
+        if (constant->type != PARAM_FLOAT4) {
+            ++notFloat4;
+            continue;
+        }
+        context->current = saved;
+        rsxSetVertexProgramParameter(context, vertexProgram, constant, kValue);
+        const auto theirs = context->current - saved;
+        u32 expected[6]{};
+        if (theirs == 6) std::memcpy(expected, saved, sizeof(expected));
+        context->current = saved;
+        inlineConstants = true;
+        SetConstant(constant, kValue[0], kValue[1], kValue[2], kValue[3]);
+        inlineConstants = false;
+        if (theirs != 6 || context->current - saved != 6 || std::memcmp(expected, saved, sizeof(expected)) != 0) ++differ;
+    }
+    context->current = saved;
+    constantsChecked = notFloat4 == 0 && differ == 0;
+    inlineConstants = constantsChecked && !Debug('i');
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "checked=%u not_float4=%u differ=%u inline=%d",
+        static_cast<unsigned>(sizeof(constants) / sizeof(constants[0])), notFloat4, differ, constantsChecked ? 1 : 0);
+    log("rsx.inline_constants", detail);
+
+    // Texture binds: the white texture and two made-up ones that set every field, with each
+    // filter and wrap the renderer uses, through the main unit and the last one.
+    gcmTexture large = white.gcm, small = white.gcm;
+    large.format = GCM_TEXTURE_FORMAT_A8R8G8B8 | GCM_TEXTURE_FORMAT_LIN;
+    large.mipmap = 11;
+    large.dimension = GCM_TEXTURE_DIMS_2D;
+    large.cubemap = GCM_FALSE;
+    large.remap = 0xaae4u;
+    large.width = 1024;
+    large.height = 512;
+    large.depth = 1;
+    large.location = GCM_LOCATION_CELL;
+    large.pitch = 4096;
+    large.offset = 0x0123'4500u;
+    small.format = GCM_TEXTURE_FORMAT_B8;
+    small.mipmap = 1;
+    small.cubemap = GCM_TRUE;
+    small.width = 1;
+    small.height = 3;
+    small.depth = 4095;
+    small.location = GCM_LOCATION_RSX;
+    small.pitch = 64;
+    small.offset = 0x0fff'ff00u;
+    const gcmTexture* tests[] = {&white.gcm, &large, &small};
+    const u8 units[] = {textureUnit, 15};
+    const u8 filters[][2] = {{GCM_TEXTURE_NEAREST, GCM_TEXTURE_NEAREST}, {GCM_TEXTURE_LINEAR, GCM_TEXTURE_LINEAR},
+        {GCM_TEXTURE_LINEAR_MIPMAP_LINEAR, GCM_TEXTURE_LINEAR}, {GCM_TEXTURE_NEAREST_MIPMAP_LINEAR, GCM_TEXTURE_NEAREST}};
+    const u8 wraps[][2] = {{GCM_TEXTURE_CLAMP_TO_EDGE, GCM_TEXTURE_CLAMP_TO_EDGE}, {GCM_TEXTURE_REPEAT, GCM_TEXTURE_REPEAT},
+        {GCM_TEXTURE_MIRRORED_REPEAT, GCM_TEXTURE_REPEAT}, {GCM_TEXTURE_REPEAT, GCM_TEXTURE_CLAMP_TO_EDGE}};
+    unsigned bindings = 0, bindDiffer = 0;
+    for (const auto* test : tests)
+        for (const auto unit : units)
+            for (const auto& filter : filters)
+                for (const auto& wrap : wraps) {
+                    ++bindings;
+                    context->current = saved;
+                    inlineCommands = false;
+                    EmitTexture(unit, *test, filter[0], filter[1], wrap[0], wrap[1]);
+                    const auto theirs = context->current - saved;
+                    u32 expected[15]{};
+                    if (theirs == 15) std::memcpy(expected, saved, sizeof(expected));
+                    context->current = saved;
+                    inlineCommands = true;
+                    EmitTexture(unit, *test, filter[0], filter[1], wrap[0], wrap[1]);
+                    if (theirs != 15 || context->current - saved != 15 || std::memcmp(expected, saved, sizeof(expected)) != 0)
+                        ++bindDiffer;
+                }
+    // Fragment program loads: every program the batch loop uses, at two offsets.
+    const rsxFragmentProgram* programs[] = {fragmentProgram, fogProgram, leanFragment.program, modulateFragments[0].program,
+        modulateFragments[1].program, modulateFragments[2].program, particleFragments[0].program,
+        particleFragments[1].program, particleFragments[2].program, fxaaFragment.program};
+    unsigned loads = 0, loadDiffer = 0;
+    for (const auto* program : programs)
+        for (const u32 offset : {fragmentOffset, 0x0abc'de40u}) {
+            if (!program) continue;
+            ++loads;
+            context->current = saved;
+            inlineCommands = false;
+            EmitFragmentProgram(program, offset);
+            const auto theirs = context->current - saved;
+            u32 expected[36]{};
+            if (theirs <= 36) std::memcpy(expected, saved, static_cast<std::size_t>(theirs) * sizeof(u32));
+            context->current = saved;
+            inlineCommands = true;
+            EmitFragmentProgram(program, offset);
+            if (theirs > 36 || context->current - saved != theirs ||
+                std::memcmp(expected, saved, static_cast<std::size_t>(theirs) * sizeof(u32)) != 0)
+                ++loadDiffer;
+        }
+    // Vertex arrays: each attribute with both layouts' strides, sizes and offsets.
+    unsigned arrays = 0, arrayDiffer = 0;
+    for (const u8 attribute : {positionAttribute, normalAttribute, texcoordAttribute, colorAttribute, u8{15}})
+        for (const auto& layout : {std::array<u32, 3>{{geometryOffset + 16u, sizeof(DrawVertex), 4}},
+                 std::array<u32, 3>{{residentOffset + 32u, kResidentStride, 3}}, std::array<u32, 3>{{0x0fff'fffcu, 255, 2}}}) {
+            ++arrays;
+            const auto offset = layout[0];
+            const auto stride = static_cast<u8>(layout[1]), elements = static_cast<u8>(layout[2]);
+            context->current = saved;
+            inlineCommands = false;
+            EmitVertexArray(attribute, offset, stride, elements, GCM_VERTEX_DATA_TYPE_F32);
+            const auto theirs = context->current - saved;
+            u32 expected[4]{};
+            if (theirs == 4) std::memcpy(expected, saved, sizeof(expected));
+            context->current = saved;
+            inlineCommands = true;
+            EmitVertexArray(attribute, offset, stride, elements, GCM_VERTEX_DATA_TYPE_F32);
+            if (theirs != 4 || context->current - saved != 4 || std::memcmp(expected, saved, sizeof(expected)) != 0)
+                ++arrayDiffer;
+        }
+    context->current = saved;
+    commandsChecked = bindDiffer == 0 && loadDiffer == 0 && arrayDiffer == 0;
+    inlineCommands = commandsChecked && !Debug('i');
+    std::snprintf(detail, sizeof(detail), "textures=%u programs=%u arrays=%u differ=%u,%u,%u inline=%d", bindings, loads,
+        arrays, bindDiffer, loadDiffer, arrayDiffer, commandsChecked ? 1 : 0);
+    log("rsx.inline_commands", detail);
+}
+
+// One more fragment program: its ucode copied to RSX memory. It must read its texture through
+// the same unit as hp2_f.fcg; a program that cannot be used is logged and left empty.
+void RsxDevice::Impl::LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name)
+{
+    out = {};
+    const auto* program = reinterpret_cast<const rsxFragmentProgram*>(blob);
+    void* source = nullptr;
+    u32 size = 0;
+    rsxFragmentProgramGetUCode(program, &source, &size);
+    const auto* sampler = rsxFragmentProgramGetAttrib(program, "uTexture");
+    auto* ucode = sampler && sampler->index == textureUnit && size ? static_cast<u32*>(rsxMemalign(64, size)) : nullptr;
+    if (!ucode) {
+        log("rsx.fragment_program", (std::string(name) + " unavailable: hp2_f.fcg draws instead").c_str());
+        return;
+    }
+    std::memcpy(ucode, source, size);
+    out.program = program;
+    out.ucode = ucode;
+    rsxAddressToOffset(ucode, &out.offset);
+}
+
+// The FXAA screen triangle after the frame's geometry: clip (-1,-1), (3,-1), (-1,3) covers the
+// screen and its uv the same pixels (rsxSetSurface's window puts pixel centres at x + 0.5, so
+// every pixel samples its own texel's centre); the colour carries one pixel in uv for
+// hp2_fxaa_f.fcg. RSX memory is mapped uncached, where a misaligned 8-byte store faults:
+// written one 32-bit word at a time.
+void RsxDevice::Impl::WriteFxaaTriangle(std::size_t vertexByte, std::size_t indexByte)
+{
+    const float corners[3][4] = {{-1.0f, -1.0f, 0.0f, 0.0f}, {3.0f, -1.0f, 2.0f, 0.0f}, {-1.0f, 3.0f, 0.0f, 2.0f}};
+    auto* out = reinterpret_cast<volatile float*>(geometry + vertexByte);
+    for (const auto& corner : corners) {
+        DrawVertex vertex{};
+        vertex.position[0] = corner[0];
+        vertex.position[1] = corner[1];
+        vertex.position[3] = 1.0f;
+        vertex.uvq[0] = corner[2];
+        vertex.uvq[1] = corner[3];
+        vertex.uvq[2] = 1.0f;
+        vertex.color[0] = 1.0f / static_cast<float>(width);
+        vertex.color[1] = 1.0f / static_cast<float>(height);
+        vertex.color[3] = 1.0f;
+        const auto* words = reinterpret_cast<const float*>(&vertex);
+        for (std::size_t k = 0; k < sizeof(DrawVertex) / sizeof(float); ++k) *out++ = words[k];
+    }
+    auto* index = reinterpret_cast<volatile std::uint32_t*>(geometry + indexByte);
+    const auto first = static_cast<std::uint32_t>(vertexByte / sizeof(DrawVertex));
+    for (std::uint32_t k = 0; k < 3; ++k) index[k] = first + k;
 }
 
 void RsxDevice::Impl::Shutdown()
@@ -588,6 +1269,11 @@ void RsxDevice::Impl::Shutdown()
     fragmentUcode = nullptr;
     if (fogUcode) rsxFree(fogUcode);
     fogUcode = nullptr;
+    for (auto* extra : {&leanFragment, &modulateFragments[0], &modulateFragments[1], &modulateFragments[2],
+             &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment}) {
+        if (extra->ucode) rsxFree(extra->ucode);
+        *extra = {};
+    }
     for (auto& target : offscreen) {
         if (target.color) rsxFree(target.color);
         if (target.depth) rsxFree(target.depth);
@@ -673,15 +1359,41 @@ bool RsxDevice::Impl::EnsureOffscreen(int id, int targetWidth, int targetHeight)
     return true;
 }
 
+// Flips wait for a vertical blank (GCM_FLIP_VSYNC). The RSX waits for the previous flip
+// right before it queues this one, so at most one flip is waiting and neither the RSX nor the
+// PPU waits for the blank after a frame: with three colour buffers the next frame draws into
+// the one that is neither shown nor waiting. The game thread then no longer waits for the
+// blank in SubmitFrame, and a frame that misses one is shown at the next instead of holding
+// up the frame after it.
+// rsx_debug D (A/B): the previous discipline, two buffers' worth: the PPU waits for the
+// previous flip before queueing this one, and the RSX waits for this one before the next
+// frame's draws.
 void RsxDevice::Impl::Flip()
 {
-    if (!firstFlip) {
-        while (gcmGetFlipStatus() != 0) usleep(200);
+    const bool waitAfter = Debug('D');
+    bool first = firstFlip;
+    if (!first && waitAfter != flipWaitsAfter) {
+        // A change of discipline: let every queued flip complete first.
+        gcmSetWaitFlip(context);
+        rsxSetWriteBackendLabel(context, kFrameLabel, ++labelValue);
+        rsxFlushBuffer(context);
+        WaitForLabel(labelValue);
+        first = true;
     }
-    gcmResetFlipStatus();
-    gcmSetFlip(context, static_cast<u8>(currentBuffer));
-    rsxFlushBuffer(context);
-    gcmSetWaitFlip(context);
+    if (waitAfter) {
+        if (!first)
+            while (gcmGetFlipStatus() != 0) usleep(200);
+        gcmResetFlipStatus();
+        gcmSetFlip(context, static_cast<u8>(currentBuffer));
+        rsxFlushBuffer(context);
+        gcmSetWaitFlip(context);
+    } else {
+        if (!first) gcmSetWaitFlip(context);
+        gcmResetFlipStatus();
+        gcmSetFlip(context, static_cast<u8>(currentBuffer));
+        rsxFlushBuffer(context);
+    }
+    flipWaitsAfter = waitAfter;
     currentBuffer = (currentBuffer + 1) % kBufferCount;
     firstFlip = false;
 }
@@ -697,10 +1409,10 @@ void RsxDevice::Impl::CheckAllocation(const void* memory, unsigned bytes)
     const char* what = nullptr;
     if (overlaps(geometry, kGeometryBytes)) what = "geometry";
     else if (overlaps(fragmentUcode, fragmentBytes)) what = "fragment ucode";
-    else if (overlaps(depth, height * depthPitch)) what = "depth buffer";
+    else if (overlaps(depth, depthBytes)) what = "depth buffer";
     else if (overlaps(white.memory, 128)) what = "white texture";
     for (unsigned i = 0; i < kBufferCount && !what; ++i)
-        if (overlaps(color[i], height * colorPitch)) what = "colour buffer";
+        if (overlaps(color[i], colorBytes)) what = "colour buffer";
     for (const auto& entry : textures)
         if (!what && entry.second.memory && entry.second.memory != memory && overlaps(entry.second.memory, entry.second.bytes))
             what = "another texture";
@@ -743,6 +1455,52 @@ void RsxDevice::Impl::DropTextures()
     textureBytes = 0;
 }
 
+// Tile regions (PSL1GHT's rsxtest_tile recipe): the RSX memory controller stores a bound region
+// in tiles, so a block of pixels the RSX draws lies in a few DRAM pages instead of one page per
+// row; every reader (the display, the fog program's depth texture, screenshots) still sees the
+// linear buffer. Colour in bank 0 and depth in bank 2, both uncompressed (Z compression would
+// change the depth bytes the fog program reads). rsx_debug N: unbound, also when switched at the
+// 300-frame reload, with the GPU idle; the frame shown then may be scrambled once.
+void RsxDevice::Impl::SetTiles(bool on)
+{
+    if (on == tilesBound) return;
+    s32 failed = 0;
+    unsigned bound = 0;
+    // Regions: the display buffers, the depth buffer, then FXAA's scene image when there is one.
+    const unsigned regions = kBufferCount + (sceneColor ? 2u : 1u);
+    for (unsigned i = 0; i < regions; ++i) {
+        const bool isDepth = i == kBufferCount;
+        const bool isScene = i == kBufferCount + 1;
+        const auto index = static_cast<u8>(i);
+        if (!on) {
+            const s32 result = gcmUnbindTile(index);
+            if (result != 0 && failed == 0) failed = result;
+            continue;
+        }
+        if (gcmGetTiledPitchSize(isDepth ? depthPitch : colorPitch) != (isDepth ? depthPitch : colorPitch)) {
+            failed = -1;
+            break;
+        }
+        s32 result = gcmSetTileInfo(index, GCM_LOCATION_RSX,
+            isDepth ? depthOffset : isScene ? sceneOffset : colorOffset[i], isDepth ? depthBytes : colorBytes,
+            isDepth ? depthPitch : colorPitch, GCM_COMPMODE_DISABLED, 0, isDepth ? 2 : isScene ? 1 : 0);
+        if (result == 0) result = gcmBindTile(index);
+        if (result != 0) {
+            failed = result;
+            break;
+        }
+        ++bound;
+    }
+    if (on && failed != 0)
+        for (unsigned i = 0; i < bound; ++i) gcmUnbindTile(static_cast<u8>(i));
+    tilesBound = on && failed == 0;
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "frame=%llu wanted=%d bound=%d result=%d pitch=%u colour_bytes=%u depth_bytes=%u",
+        static_cast<unsigned long long>(frameNumber), on ? 1 : 0, tilesBound ? 1 : 0, static_cast<int>(failed),
+        static_cast<unsigned>(colorPitch), static_cast<unsigned>(colorBytes), static_cast<unsigned>(depthBytes));
+    log("rsx.tiles", detail);
+}
+
 void RsxDevice::Impl::EnsureGpuIdle()
 {
     if (gpuIdle) return;
@@ -773,10 +1531,12 @@ void RsxDevice::Impl::ReadGpuTiming()
         if (category / 128 < passMs.size()) passMs[category / 128] += ms;
     }
     const double total = static_cast<double>(previous - first) / 1e6;
-    char line[400];
-    int n = std::snprintf(line, sizeof(line), "frame=%llu total_ms=%.2f stamps=%u%s",
-        static_cast<unsigned long long>(frameNumber - 1), total, timingCount, timingCount >= kTimingSlots ? " (truncated)" : "");
-    for (unsigned pass = 0; pass < passMs.size() && n < 360; ++pass)
+    char line[600];
+    int n = std::snprintf(line, sizeof(line),
+        "frame=%llu total_ms=%.2f stamps=%u%s particle_quads=%u particle_kpixels=%.0f particle_offcentre=%u/%.0f",
+        static_cast<unsigned long long>(frameNumber - 1), total, timingCount, timingTruncated ? " (truncated)" : "",
+        timingParticleQuads, timingParticlePixels / 1000.0, timingParticleOffCentre, timingParticleOffCentrePixels / 1000.0);
+    for (unsigned pass = 0; pass < passMs.size() && n < 540; ++pass)
         if (passMs[pass] > 0.0) n += std::snprintf(line + n, sizeof(line) - n, " pass%u=%.2f", pass, passMs[pass]);
     log("rsx.gputime", line);
     std::vector<std::pair<double, u16>> order;
@@ -784,17 +1544,21 @@ void RsxDevice::Impl::ReadGpuTiming()
     std::sort(order.rbegin(), order.rend());
     n = 0;
     line[0] = 0;
-    for (std::size_t i = 0; i < order.size() && i < 14 && n < 340; ++i) {
+    // name=ms/draws (fog included); the fixed costs (clear, setup, passend, rest): name=ms/stamps.
+    for (std::size_t i = 0; i < order.size() && i < 16 && n < 540; ++i) {
         const u16 category = order[i].second;
         const unsigned pass = category / 128, sub = category % 128;
         char name[24];
         if (sub == kCostFog) std::snprintf(name, sizeof(name), "fog");
+        else if (sub == kCostFxaa) std::snprintf(name, sizeof(name), "fxaa");
         else if (sub == kCostClear) std::snprintf(name, sizeof(name), "clear");
         else if (sub == kCostPassSetup) std::snprintf(name, sizeof(name), "setup");
         else if (sub == kCostPassEnd) std::snprintf(name, sizeof(name), "passend");
+        else if (sub == kCostRest) std::snprintf(name, sizeof(name), "rest");
         else std::snprintf(name, sizeof(name), "%s%s", (sub & 31) < 17 ? kKinds[sub & 31] : "?", sub >= 32 ? "+b" : "");
+        const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa;
         n += std::snprintf(line + n, sizeof(line) - n, "%sp%u:%s=%.2f/%u", n ? " " : "", pass, name, order[i].first,
-            costs[category].stamps);
+            run && category < timingDraws.size() ? timingDraws[category] : costs[category].stamps);
     }
     log("rsx.gpucost", line);
 }
@@ -992,12 +1756,9 @@ RsxDevice::Impl::Texture* RsxDevice::Impl::ResolveTexture(const TextureInfo& tex
 
 void RsxDevice::Impl::BindTexture(const Texture& texture, bool interfaceFilter)
 {
-    rsxLoadTexture(context, textureUnit, &texture.gcm);
-    rsxTextureControl(context, textureUnit, GCM_TRUE, 0 << 8, 12 << 8, GCM_TEXTURE_MAX_ANISO_1);
+    ++loopBinds;
     const u8 minFilter = interfaceFilter ? GCM_TEXTURE_LINEAR : texture.minFilter;
-    rsxTextureFilter(context, textureUnit, 0, minFilter, texture.magFilter, GCM_TEXTURE_CONVOLUTION_QUINCUNX);
-    rsxTextureWrapMode(context, textureUnit, texture.wrapS, texture.wrapT, GCM_TEXTURE_CLAMP_TO_EDGE, 0,
-        GCM_TEXTURE_ZFUNC_LESS, 0);
+    EmitTexture(textureUnit, texture.gcm, minFilter, texture.magFilter, texture.wrapS, texture.wrapT);
 }
 
 void RsxDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing)
@@ -1137,8 +1898,7 @@ void RsxDevice::Impl::DrawTestPattern(unsigned byteOffset)
     rsxSetScissor(context, 0, 0, static_cast<u16>(width), static_cast<u16>(height));
     for (int row = 0; row < 4; ++row) {
         BindTexture(row == 1 || row == 2 ? testTexture : white, false);
-        const float mode[4] = {row == 2 ? 1.0f : 0.0f, 0.0f, row == 0 ? 1.0f : 0.0f, 0.0f};
-        rsxSetVertexProgramParameter(context, vertexProgram, modeConstant, mode);
+        SetConstant(modeConstant, row == 2 ? 1.0f : 0.0f, 0.0f, row == 0 ? 1.0f : 0.0f, 0.0f);
         rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, geometryOffset + indexOffset + row * 24u * 4u, 24,
             GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
     }
@@ -1197,7 +1957,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     const auto start = Clock::now();
     ++frameNumber;
 
-    HP2_STAGE_DETAIL(1001);
+    HP2_RENDER_DETAIL(1001);
     // A/B tests: rsx_debug.txt is read again every 300 frames (S still only at start-up).
     if (frameNumber % 300 == 0 && !shotStage) {
         std::string text;
@@ -1207,13 +1967,25 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             std::fclose(file);
         }
         if (text != debugFlags) {
-            debugFlags = text;
+            SetDebugFlags(text);
             materializeOrder.store(debugFlags.find('M') != std::string::npos, std::memory_order_relaxed);
             ApplyBoundsMode();
+            hp2::nativeParticleCenterCull.store(debugFlags.find('c') == std::string::npos, std::memory_order_relaxed);
+            hp2::nativeSceneSerialJobs.store(debugFlags.find('j') != std::string::npos, std::memory_order_relaxed);
+            hp2::testFullCatchUpCaptures.store(debugFlags.find('y') != std::string::npos, std::memory_order_relaxed);
+            hp2::testAudioKernelLock.store(debugFlags.find('m') != std::string::npos, std::memory_order_relaxed);
+            hp2::testGeneralMixer.store(debugFlags.find('o') != std::string::npos, std::memory_order_relaxed);
+            hp2::testMixerCheck.store(debugFlags.find('A') != std::string::npos, std::memory_order_relaxed);
+            ApplyTestSwitches();
             const bool linear = debugFlags.find('P') != std::string::npos;
             if (linear != linearTextures) {
                 linearTextures = linear;
                 DropTextures();
+            }
+            const bool tiles = debugFlags.find('N') == std::string::npos;
+            if (tiles != tilesBound) {
+                EnsureGpuIdle(); // nothing may read or write a region while its layout changes
+                SetTiles(tiles);
             }
             char detail[64];
             std::snprintf(detail, sizeof(detail), "frame=%llu flags=%s", static_cast<unsigned long long>(frameNumber),
@@ -1228,11 +2000,22 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     // and output pixels are the same (the PC host does the same with its canvas).
     options.logicalWidth = width;
     options.logicalHeight = height;
-    for (const auto& draw : frame.Commands())
+    // O: A/B, the previous CPU paths of everything the game thread waits for (the draw-list
+    // split, strip prefetch and raster reuse in the builder, the texture lookups, the fog
+    // palette scan and the per-frame ucode check).
+    const bool legacy = Debug('O');
+    options.legacyBuild = legacy;
+    // The offscreen targets this frame draws into or samples: one pass over the commands in
+    // capture order, fetching ahead (each miss stalls the PPU).
+    const auto& commands = frame.Commands();
+    for (std::size_t c = 0; c < commands.size(); ++c) {
+        if (!legacy && c + 8 < commands.size()) __builtin_prefetch(&commands[c + 8].target);
+        const auto& draw = commands[c];
         for (const auto* target : {draw.target, draw.sampledTarget})
             if (target && target->id >= 7 && target->id <= 14 && !options.targetSize[target->id][0] &&
                 EnsureOffscreen(target->id, target->width, target->height))
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
+    }
     options.residentSolidStrips = debugFlags.find('R') == std::string::npos; // R: CPU path (bring-up)
     options.residentGeneration = residentGeneration;
     options.unsharedResidentState = debugFlags.find('H') != std::string::npos; // H: A/B, no shared transforms/lighting
@@ -1241,17 +2024,22 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         builder.KeepPartsSeparate(true);
         builderConfigured = true;
     }
+    HP2_RENDER_DETAIL(1012); // the builder's split and set-up, until its per-command phases
     builder.Build(frame, options);
-    HP2_STAGE_DETAIL(1002);
+    HP2_RENDER_DETAIL(1002);
     const auto built = Clock::now();
 
     // The geometry buffer, residents and texture memory are single-buffered: see EnsureGpuIdle.
     gpuIdle = false;
     if (Debug('W')) EnsureGpuIdle(); // A/B: wait for the GPU before retirement (old order)
-    HP2_STAGE_DETAIL(1004);
+    HP2_RENDER_DETAIL(1004);
     PrepareResidents(builder.Residents(), builder.MissingResidents());
+    HP2_RENDER_DETAIL(1009); // ucode check, fog palettes
     HP2_PROFILE_SWITCH(hp2::kProfileUpload);
-    if (!ucodeLogged && fragmentUcode && std::memcmp(fragmentUcode, fragmentCopy.data(), fragmentBytes) != 0) {
+    // Bring-up check, every 300 frames (O: every frame): the PPU reads RSX memory uncached,
+    // one slow transfer per load.
+    if (!ucodeLogged && fragmentUcode && (legacy || frameNumber % 300 == 0) &&
+        std::memcmp(fragmentUcode, fragmentCopy.data(), fragmentBytes) != 0) {
         ucodeLogged = true;
         char detail[96];
         std::snprintf(detail, sizeof(detail), "frame=%llu fragment ucode overwritten",
@@ -1262,13 +2050,13 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         EnsureGpuIdle();
         WriteScreenshot();
         screenshotPath.clear();
-        debugFlags = savedFlags;
+        SetDebugFlags(savedFlags);
         shotStage = 0;
     }
     const bool logColours = shotStage == 1 && !firstFlip; // bring-up: per-kind audit of the shown frame
     if (logColours) {
         savedFlags = debugFlags;
-        debugFlags = shotFlags;
+        SetDebugFlags(shotFlags);
         shotStage = 2;
         log("rsx.shot_flags", debugFlags.c_str());
     }
@@ -1293,14 +2081,26 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     const auto& batches = builder.Batches();
     const std::size_t vertexBytes = vertexCount * sizeof(DrawVertex);
     const std::size_t indexStart = AlignUp(static_cast<unsigned>(vertexBytes), 128);
-    // Fog palettes (256x1 A8R8G8B8 textures) follow the indices, one per distinct palette.
+    // Fog palettes (256x1 A8R8G8B8 textures) follow the indices, one per distinct palette. The
+    // builder lists them (O: found by a scan of every batch, as before).
     std::vector<std::pair<const std::array<std::uint32_t, 256>*, u32>> palettes;
-    for (const auto& batch : batches)
-        if (batch.depthPalette &&
-            std::none_of(palettes.begin(), palettes.end(), [&](const auto& p) { return p.first == batch.depthPalette; }))
-            palettes.emplace_back(batch.depthPalette, 0u);
+    if (legacy) {
+        for (const auto& batch : batches)
+            if (batch.depthPalette && std::none_of(palettes.begin(), palettes.end(),
+                                          [&](const auto& p) { return p.first == batch.depthPalette; }))
+                palettes.emplace_back(batch.depthPalette, 0u);
+    } else {
+        for (const auto* palette : builder.DepthPalettes()) palettes.emplace_back(palette, 0u);
+    }
     const std::size_t paletteStart = AlignUp(static_cast<unsigned>(indexStart + indexCount * sizeof(std::uint32_t)), 128);
     const bool fits = paletteStart + palettes.size() * 1024u <= kGeometryBytes;
+    // FXAA (rsx_debug e: off) on frames that mark where their HUD starts: its screen triangle
+    // follows the palettes (3 vertices on a vertex boundary, then 3 indices).
+    const std::size_t fxaaVertexByte =
+        (paletteStart + palettes.size() * 1024u + sizeof(DrawVertex) - 1) / sizeof(DrawVertex) * sizeof(DrawVertex);
+    const std::size_t fxaaIndexByte = AlignUp(static_cast<unsigned>(fxaaVertexByte + 3 * sizeof(DrawVertex)), 16);
+    const bool fxaaFrame = fits && fxaaIndexByte + 3 * sizeof(std::uint32_t) <= kGeometryBytes && !batches.empty() &&
+        frame.HasOverlay() && sceneColor && fxaaFragment.ucode && !Debug('e');
     // The palettes live in the frame: convert them now. Vertices and indices belong to the
     // builder and are copied after the frame is retired (they overlap the game's next frame).
     std::vector<std::array<std::uint8_t, 1024>> stagedPalettes(fits ? palettes.size() : 0);
@@ -1326,6 +2126,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         builder.CopyIndices(reinterpret_cast<std::uint32_t*>(geometry + indexStart));
         for (std::size_t p = 0; p < stagedPalettes.size(); ++p)
             std::memcpy(geometry + paletteStart + p * 1024u, stagedPalettes[p].data(), 1024u);
+        if (fxaaFrame) WriteFxaaTriangle(fxaaVertexByte, fxaaIndexByte);
     };
     if (fits && copyEarly) {
         EnsureGpuIdle();
@@ -1335,31 +2136,79 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     // Resolve every texture while the frame still lends its bytes.
     HP2_PROFILE_SWITCH(hp2::kProfileTextures);
     std::vector<Texture*> batchTextures(batches.size(), nullptr);
+    const bool prefetchBatches = !legacy && !hp2::TestActive(hp2::kTestNoPrefetch);
     if (fits)
-        for (std::size_t i = 0; i < batches.size(); ++i)
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            // The batch four ahead (128 bytes, two lines unless aligned): the builder's output
+            // has mostly left the cache by now, and each miss stalls the PPU.
+            if (prefetchBatches && i + 4 < batches.size()) {
+                const auto* ahead = reinterpret_cast<const char*>(&batches[i + 4]);
+                __builtin_prefetch(ahead);
+                __builtin_prefetch(ahead + sizeof(DrawBatch) - 1);
+            }
             if (batches[i].sampledTarget < 0 && batches[i].texture && !batches[i].untextured)
             {
-                HP2_STAGE_DETAIL(200000 + static_cast<int>(i));
-                batchTextures[i] = ResolveTexture(*batches[i].texture);
+                HP2_RENDER_DETAIL(200000 + static_cast<int>(i));
+                const auto* info = batches[i].texture;
+                if (legacy) {
+                    batchTextures[i] = ResolveTexture(*info);
+                    continue;
+                }
+                const auto hash = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(info) >> 4) * 0x9e3779b1u;
+                auto& slot = resolvedSlots[hash >> 23];
+                if (slot.frame != frameNumber || slot.info != info) slot = {info, ResolveTexture(*info), frameNumber};
+                batchTextures[i] = slot.texture;
             }
-    HP2_STAGE_DETAIL(1005);
-    HP2_PROFILE_SWITCH(hp2::kProfileCommands);
+        }
+    HP2_RENDER_DETAIL(1005);
+    HP2_PROFILE_SWITCH(hp2::kProfileRelease);
     frame.MarkSubmitted();
-    frame.Complete();
+    HP2_RENDER_DETAIL(1010); // the frame's release, texture animations
+    // The frame's commands, posed strips and world polygons are destroyed at the end of this
+    // call, after the flip, not while the game thread waits for retirement (run 83; rsx_debug
+    // B: here, as before). They are this device's by then: the frame may be gone.
+    const bool lateRelease = !hp2::TestActive(hp2::kTestEarlyRelease);
+    frame.Complete(lateRelease ? &retiredFrame : nullptr);
+    struct LateRelease {
+        EcstasyFrame::RetiredStorage* storage;
+        ~LateRelease()
+        {
+            if (!storage) return;
+            HP2_PROFILE_SWITCH(hp2::kProfileReleaseLate);
+            HP2_RENDER_DETAIL(1013); // the frame's release after the flip
+            storage->Release();
+        }
+    } releaseAtEnd{lateRelease ? &retiredFrame : nullptr};
+    HP2_PROFILE_SWITCH(hp2::kProfileCommands);
     const auto uploaded = Clock::now(); // retirement: upload_ms is what the game thread waits for
     SignalRetired(); // the game thread may continue; nothing below reads the frame
+    HP2_RENDER_DETAIL(1011); // waiting for the RSX to finish the previous frame
     EnsureGpuIdle();
     if (timingPending) ReadGpuTiming(); // the previous frame is finished on the GPU
-    timingFrame = frameNumber % kTimingInterval == 0;
+    // g: every 15th frame, for effects that last a few seconds (race-start smoke).
+    timingFrame = frameNumber % (Debug('g') ? 15u : kTimingInterval) == 0;
     timingCount = 0;
-    HP2_STAGE_DETAIL(1003);
+    timingTruncated = false;
+    runOpen = false;
+    if (timingFrame) {
+        timingDraws.fill(0);
+        timingParticleQuads = timingParticleOffCentre = 0;
+        timingParticlePixels = timingParticleOffCentrePixels = 0.0;
+    }
+    HP2_RENDER_DETAIL(1003);
     RewindCommandBuffer();
     HP2_PROFILE_SWITCH(hp2::kProfileUpload);
     if (fits && !copyEarly) copyGeometry(); // before any command: a full command buffer is flushed
     HP2_PROFILE_SWITCH(hp2::kProfileCommands);
 
+    // The screen pass's colour: FXAA's scene image while the filter is pending, else the
+    // display buffer.
+    const auto bindScreen = [&] {
+        if (fxaaFrame) BindSurface(sceneOffset, colorPitch, depthOffset, depthPitch, width, height);
+        else SetRenderTarget(currentBuffer);
+    };
     // Frame state.
-    SetRenderTarget(currentBuffer);
+    bindScreen();
     rsxSetColorMask(context, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
     rsxSetColorMaskMrt(context, 0);
     rsxSetShadeModel(context, GCM_SHADE_MODEL_SMOOTH);
@@ -1393,8 +2242,8 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             sizeof(DrawVertex), 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
         rsxLoadVertexProgram(context, vertexProgram, vertexUcode);
         static const float kNotResident[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kResident], kNotResident);
-        rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kReflect], kNotResident);
+        SetConstant(residentConstants[kResident], kNotResident);
+        SetConstant(residentConstants[kReflect], kNotResident);
         std::array<float, 4> residentReflect{}, residentFlag{};
         bool residentMode = false, overlayOffset = false;
         rsxSetPolygonOffsetFillEnable(context, GCM_FALSE);
@@ -1404,22 +2253,23 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         const auto useResident = [&](bool resident) {
             if (resident == residentMode) return;
             residentMode = resident;
+            ++loopArrays;
             if (resident) {
                 const u32 base = residentOffset;
-                rsxBindVertexArrayAttrib(context, positionAttribute, 0, base, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, normalAttribute, 0, base + 12, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, texcoordAttribute, 0, base + 24, kResidentStride, 2, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, colorAttribute, 0, base + 32, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
+                EmitVertexArray(positionAttribute, base, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(normalAttribute, base + 12, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(texcoordAttribute, base + 24, kResidentStride, 2, GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(colorAttribute, base + 32, kResidentStride, 3, GCM_VERTEX_DATA_TYPE_F32);
             } else {
-                rsxBindVertexArrayAttrib(context, positionAttribute, 0, geometryOffset + offsetof(DrawVertex, position),
-                    sizeof(DrawVertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, normalAttribute, 0, geometryOffset + offsetof(DrawVertex, position),
-                    sizeof(DrawVertex), 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, texcoordAttribute, 0, geometryOffset + offsetof(DrawVertex, uvq),
-                    sizeof(DrawVertex), 3, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxBindVertexArrayAttrib(context, colorAttribute, 0, geometryOffset + offsetof(DrawVertex, color),
-                    sizeof(DrawVertex), 4, GCM_VERTEX_DATA_TYPE_F32, GCM_LOCATION_RSX);
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kResident], kNotResident);
+                EmitVertexArray(positionAttribute, geometryOffset + offsetof(DrawVertex, position), sizeof(DrawVertex), 4,
+                    GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(normalAttribute, geometryOffset + offsetof(DrawVertex, position), sizeof(DrawVertex), 3,
+                    GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(texcoordAttribute, geometryOffset + offsetof(DrawVertex, uvq), sizeof(DrawVertex), 3,
+                    GCM_VERTEX_DATA_TYPE_F32);
+                EmitVertexArray(colorAttribute, geometryOffset + offsetof(DrawVertex, color), sizeof(DrawVertex), 4,
+                    GCM_VERTEX_DATA_TYPE_F32);
+                SetConstant(residentConstants[kResident], kNotResident);
                 residentFlag = {};
             }
         };
@@ -1431,25 +2281,25 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         const auto setResidentConstants = [&](const ResidentStrip& strip) {
             const std::array<float, 4> flag{{1.0f, strip.alphaScale, strip.scroll[0], strip.scroll[1]}};
             if (flag != residentFlag) {
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kResident], flag.data());
+                SetConstant(residentConstants[kResident], flag[0], flag[1], flag[2], flag[3]);
                 residentFlag = flag;
             }
             const std::array<float, 4> reflect{{strip.reflection ? 1.0f : 0.0f, strip.reflectionColour ? 1.0f : 0.0f,
                 strip.reflectionAlphaScale, 0.0f}};
             if (reflect != residentReflect) {
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kReflect], reflect.data());
+                SetConstant(residentConstants[kReflect], reflect[0], reflect[1], reflect[2], reflect[3]);
                 residentReflect = reflect;
             }
             if (!residentMatrixValid || strip.transform != loadedTransform) {
                 const auto& transform = residentTransforms[strip.transform];
-                std::array<float, 20> matrix{};
-                std::copy(transform.modelToClip.begin(), transform.modelToClip.end(), matrix.begin());
-                std::copy(transform.unit.begin(), transform.unit.end(), matrix.begin() + 16);
-                if (!residentMatrixValid || matrix != residentMatrix) {
-                    for (int c = 0; c < 4; ++c)
-                        rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kColumn0 + c], matrix.data() + c * 4);
-                    rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kUnit], matrix.data() + 16);
-                    residentMatrix = matrix;
+                // Compared and uploaded from the transform itself (a copy would be read back
+                // while its stores are still on their way); equal bits, not equal values.
+                if (!residentMatrixValid || !SameBits(transform.modelToClip.data(), residentMatrix.data(), 16) ||
+                    !SameBits(transform.unit.data(), residentMatrix.data() + 16, 4)) {
+                    for (int c = 0; c < 4; ++c) SetConstant(residentConstants[kColumn0 + c], transform.modelToClip.data() + c * 4);
+                    SetConstant(residentConstants[kUnit], transform.unit.data());
+                    std::memcpy(residentMatrix.data(), transform.modelToClip.data(), 16 * sizeof(float));
+                    std::memcpy(residentMatrix.data() + 16, transform.unit.data(), 4 * sizeof(float));
                 }
                 residentMatrixValid = true;
                 loadedTransform = strip.transform;
@@ -1458,38 +2308,124 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             loadedLighting = strip.lighting;
             const auto& l = residentLightings[strip.lighting];
             if (residentLightValid && std::memcmp(&l, &residentLight, sizeof(l)) == 0) return;
-            const float light[4] = {l.lit ? 1.0f : 0.0f, l.alphaLit ? 1.0f : 0.0f, l.colourScale, l.alphaSpecularScale};
-            const float shine[4] = {l.exponent, l.amplitude, l.alphaExponent, l.alphaAmplitude};
-            const float shine2[4] = {l.minimumBase, l.litSpecular ? 1.0f : 0.0f, l.alphaSpecular ? 1.0f : 0.0f, l.alphaBase};
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kLight], light);
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kAmbient], l.ambient.data());
+            SetConstant(residentConstants[kLight], l.lit ? 1.0f : 0.0f, l.alphaLit ? 1.0f : 0.0f, l.colourScale,
+                l.alphaSpecularScale);
+            SetConstant(residentConstants[kAmbient], l.ambient.data());
             for (int k = 0; k < 3; ++k) {
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kDiffuse0 + k], l.diffuse[k].data());
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kDirection0 + k], l.direction[k].data());
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kSpecular0 + k], l.specular[k].data());
+                SetConstant(residentConstants[kDiffuse0 + k], l.diffuse[k].data());
+                SetConstant(residentConstants[kDirection0 + k], l.direction[k].data());
+                SetConstant(residentConstants[kSpecular0 + k], l.specular[k].data());
             }
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kEye], l.eye.data());
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kShine], shine);
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kShine2], shine2);
-            for (int k = 0; k < 3; ++k)
-                rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kEnvironment0 + k], l.environment[k].data());
-            const float environmentAlpha[4] = {l.environmentAlphaBase, l.environmentAlphaScale, 0.0f, 0.0f};
-            rsxSetVertexProgramParameter(context, vertexProgram, residentConstants[kEnvironmentAlpha], environmentAlpha);
+            SetConstant(residentConstants[kEye], l.eye.data());
+            SetConstant(residentConstants[kShine], l.exponent, l.amplitude, l.alphaExponent, l.alphaAmplitude);
+            SetConstant(residentConstants[kShine2], l.minimumBase, l.litSpecular ? 1.0f : 0.0f, l.alphaSpecular ? 1.0f : 0.0f,
+                l.alphaBase);
+            for (int k = 0; k < 3; ++k) SetConstant(residentConstants[kEnvironment0 + k], l.environment[k].data());
+            SetConstant(residentConstants[kEnvironmentAlpha], l.environmentAlphaBase, l.environmentAlphaScale, 0.0f, 0.0f);
             std::memcpy(&residentLight, &l, sizeof(l));
             residentLightValid = true;
         };
-        rsxLoadFragmentProgramLocation(context, fragmentProgram, fragmentOffset, GCM_LOCATION_RSX);
-        bool fogProgramLoaded = false;
+        // Fragment program per draw, loaded when it changes: hp2_mod{0,1,2}_f.fcg where the
+        // batch's mode allows (G: never, an A/B switch), else hp2_f.fcg; hp2_fog_f.fcg for fog.
+        // GPU cost experiments: q draws with hp2_lean_f.fcg; k cuts every draw's scissor to 8x8
+        // pixels, which leaves the vertex, set-up and state work and almost no pixels.
+        const bool leanOnly = Debug('q') && leanFragment.ucode;
+        const bool generalOnly = Debug('G');
+        const bool tinyScissor = Debug('k');
+        // Z-cull (z: off, A/B) on the screen pass only (pass 0, drawn last), from a depth
+        // clear at its start, so the region matches that buffer whatever the offscreen passes
+        // did to Z-cull. It keeps only depth that LEQUAL draws move towards the viewer, so the
+        // first draw that writes depth without the test switches it off for the rest of the
+        // pass. Run 63: pixel-identical frames, 1.9 ms less RSX time a frame on scenario 64.
+        const bool zcullWanted = zcullBound && !Debug('z');
+        bool zcullActive = false;
+        const void* boundFragment = nullptr;
+        const auto useFragment = [&](const rsxFragmentProgram* program, u32 offset) {
+            if (boundFragment == program) return;
+            ++loopPrograms;
+            EmitFragmentProgram(program, offset);
+            boundFragment = program;
+        };
+        // Particle quads (w = 1, q = 1) with a modulate mode use hp2_part{0,1,2}_f.fcg (p: the
+        // modulate programs, an A/B switch).
+        const bool particlePrograms = !Debug('p');
+        const bool tallyModes = (frameNumber & 15u) == 0;
+        if (tallyModes) ++modeFrames;
+        // alphaTest: mode[1] as an integer.
+        const auto useMainFragment = [&](const std::array<float, 4>& mode, unsigned alphaTest, bool particle) {
+            const ExtraFragment* chosen = nullptr;
+            std::size_t counter = 3; // hp2_f.fcg
+            if (leanOnly) {
+                chosen = &leanFragment;
+            } else if (!generalOnly && mode[0] == 0.0f && mode[2] == 0.0f && mode[3] == 0.0f && alphaTest <= 2u) {
+                const std::size_t test = alphaTest;
+                if (particle && particlePrograms && particleFragments[test].ucode) {
+                    chosen = &particleFragments[test];
+                    counter = 4;
+                } else if (modulateFragments[test].ucode) {
+                    chosen = &modulateFragments[test];
+                    counter = test;
+                }
+            }
+            if (chosen) useFragment(chosen->program, chosen->offset);
+            else useFragment(fragmentProgram, fragmentOffset);
+            if (chosen != &leanFragment) ++fragmentDraws[counter];
+            if (!chosen && tallyModes)
+                ++generalModes[static_cast<int>(mode[0]) * 1000 + static_cast<int>(mode[1]) * 100 +
+                    static_cast<int>(mode[2]) * 10 + static_cast<int>(mode[3])];
+        };
 
-        lastBatches.assign(batches.size(), BatchRecord{});
+        // The stall report's record of every drawn batch, kept only with L (a label after every
+        // batch, for finding a stall): 168 bytes a batch, 420-920 KB for a race frame's
+        // 2,500-5,500 batches (run 69), cleared and rewritten every frame: about the size of
+        // the 512 KB L2 both PPU threads share, or more. n (A/B, run 72): kept without L, as
+        // before run 72.
+        const bool recordBatches = Debug('L') || Debug('n');
+        if (recordBatches) lastBatches.assign(batches.size(), BatchRecord{});
+        else lastBatches.clear();
+        frameBatches = static_cast<unsigned>(batches.size());
+        BatchRecord unrecordedBatch; // logColours without L
         bool afterSkippedSample = false;
         *gcmGetLabelAddress(kBatchLabel) = 0;
         // Targets are drawn so that every image is complete before it is sampled: the six
         // environment faces, the environment image built from them, the mirror, the screen.
         // Batch order inside each target is the frame's order.
         std::array<bool, 15> targetUsed{};
-        for (const auto& batch : batches) targetUsed[static_cast<std::size_t>(batch.target)] = true;
+        // E (A/B): the previous encoder: every pass scans all the batches, no prefetch, and
+        // the GPU gets the frame's commands only at the flip.
+        const bool legacyEncode = Debug('E');
+        for (auto& list : passBatches) list.clear();
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            const auto target = static_cast<std::size_t>(batches[i].target);
+            targetUsed[target] = true;
+            if (!legacyEncode) passBatches[target].push_back(static_cast<u32>(i));
+        }
+        // The GPU starts on the frame while the rest is encoded: the geometry, residents and
+        // textures are all in place before the first command, and nothing below writes them.
+        constexpr unsigned kDrawsPerFlush = 64;
+        unsigned drawsSinceFlush = 0;
+        const auto afterDraw = [&] {
+            if (!legacyEncode && ++drawsSinceFlush == kDrawsPerFlush) {
+                rsxFlushBuffer(context);
+                drawsSinceFlush = 0;
+            }
+        };
         bool offscreenDrawn = false;
+        bool fxaaPending = fxaaFrame;
+        // rsx.loop: the whole loop every frame; with h, the phases of each drawn batch.
+        const bool timePhases = Debug('h');
+        const std::uint64_t loopBegin = __builtin_ppc_get_timebase();
+        std::uint64_t phaseMark = loopBegin, batchBegin = loopBegin;
+        std::array<std::uint64_t, kLoopPhases> batchPhases{};
+        const auto phase = [&](unsigned k) {
+            if (!timePhases) return;
+            const std::uint64_t now = __builtin_ppc_get_timebase();
+            batchPhases[k] = now - phaseMark;
+            phaseMark = now;
+        };
+        // The Q scale of the last batch whose texture LOD needed its logarithm: the batches of
+        // one view share it.
+        float logQScale = 0.0f, log2QScale = 0.0f;
         for (const int pass : {8, 9, 10, 11, 12, 13, 14, 7, 0}) {
           u32 passWidth = width, passHeight = height;
           if (pass) {
@@ -1500,11 +2436,22 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             passHeight = target.height;
             offscreenDrawn = true;
           } else if (offscreenDrawn) {
-            SetRenderTarget(currentBuffer);
+            bindScreen();
           }
           if (pass || offscreenDrawn) {
             for (u8 v = 0; v < 8; ++v) rsxSetViewportClip(context, v, static_cast<u16>(passWidth), static_cast<u16>(passHeight));
             rsxSetScissor(context, 0, 0, static_cast<u16>(passWidth), static_cast<u16>(passHeight));
+          }
+          if (zcullBound) {
+            zcullActive = zcullWanted && pass == 0;
+            if (zcullActive) {
+              rsxSetZCullControl(context, GCM_ZCULL_LESS, GCM_ZCULL_LONES);
+              rsxSetDepthWriteEnable(context, GCM_TRUE);
+              rsxSetClearDepthStencil(context, 0xffffff00u);
+              rsxClearSurface(context, GCM_CLEAR_S | GCM_CLEAR_Z);
+              ++zcullFrames;
+            }
+            rsxSetZCullEnable(context, zcullActive ? GCM_TRUE : GCM_FALSE, GCM_FALSE);
           }
           if (pass) {
             // The environment image keeps blending face patches into its previous content.
@@ -1517,6 +2464,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             rsxClearSurface(context, (keepColour ? 0u : (GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A)) |
                 GCM_CLEAR_S | GCM_CLEAR_Z);
             target.initialized = true;
+            CloseRun();
             Stamp(static_cast<u16>(pass * 128 + kCostPassSetup));
           }
           const u32 surfaceWidth = passWidth, surfaceHeight = passHeight;
@@ -1542,11 +2490,61 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
           bool boundInterface = false;
           std::array<float, 4> boundMode{{-1.0f, -1.0f, -1.0f, -1.0f}}; // never a real mode
           std::array<float, 4> boundLod{{-1.0f, -1.0f, -1.0f, -1.0f}};
-        for (std::size_t i = 0; i < batches.size(); ++i) {
+          // FXAA: the 3D image is complete at the screen pass's first overlay batch (or at
+          // its end). Filter it into the display buffer, which the rest of the pass draws on.
+          const auto resolveFxaa = [&] {
+              fxaaPending = false;
+              TimeDraw(static_cast<u16>(pass * 128 + kCostFxaa));
+              rsxSetWaitForIdle(context); // the scene image must be in memory before it is sampled
+              rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
+              SetRenderTarget(currentBuffer);
+              useResident(false);
+              useFragment(fxaaFragment.program, fxaaFragment.offset);
+              rsxSetBlendEnable(context, GCM_FALSE);
+              rsxSetDepthFunc(context, GCM_ALWAYS);
+              rsxSetDepthWriteEnable(context, GCM_FALSE);
+              const float scale[4] = {width * 0.5f, height * 0.5f, 1.0f, 0.0f};
+              const float offset[4] = {width * 0.5f, height * 0.5f, 0.0f, 0.0f};
+              rsxSetViewport(context, 0, 0, static_cast<u16>(width), static_cast<u16>(height), 0.0f, 1.0f, scale,
+                  offset);
+              rsxSetScissor(context, 0, 0, static_cast<u16>(width), static_cast<u16>(height));
+              BindTexture(sceneTexture, false);
+              rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, geometryOffset + static_cast<u32>(fxaaIndexByte), 3,
+                  GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+              afterDraw();
+              stateValid = false; // blend, depth, viewport and scissor again for the next draw
+              boundTexture = nullptr;
+              ++fxaaFrames;
+          };
+          const auto& passOrder = passBatches[static_cast<std::size_t>(pass)];
+          const std::size_t passCount = legacyEncode ? batches.size() : passOrder.size();
+        for (std::size_t n = 0; n < passCount; ++n) {
+            if (timePhases) { // since the last drawn batch: skipped batches, a pass's set-up
+                const std::uint64_t now = __builtin_ppc_get_timebase();
+                loopOtherTicks += now - phaseMark;
+                phaseMark = batchBegin = now;
+            }
+            const std::size_t i = legacyEncode ? n : passOrder[n];
+            if (!legacyEncode) {
+                // The batch after next, and what the next one points at (its own lines were
+                // prefetched an iteration ago).
+                if (n + 2 < passCount) {
+                    const auto* ahead = reinterpret_cast<const char*>(&batches[passOrder[n + 2]]);
+                    __builtin_prefetch(ahead);
+                    __builtin_prefetch(ahead + 128);
+                    __builtin_prefetch(ahead + sizeof(DrawBatch) - 1);
+                }
+                if (n + 1 < passCount) {
+                    const auto next = passOrder[n + 1];
+                    if (batches[next].resident >= 0) __builtin_prefetch(&residents[static_cast<std::size_t>(batches[next].resident)]);
+                    if (batchTextures[next]) __builtin_prefetch(batchTextures[next]);
+                }
+            }
             const auto& batch = batches[i];
             if (batch.target != pass) continue;
+            if (pass == 0 && fxaaPending && batch.overlay) resolveFxaa();
             if (batch.resident >= 0 && !residents[static_cast<std::size_t>(batch.resident)].indexCount) continue;
-            HP2_STAGE_DETAIL(300000 + static_cast<int>(i));
+            HP2_RENDER_DETAIL(300000 + static_cast<int>(i));
             Texture* sampledImage = nullptr;
             if (batch.sampledTarget >= 0) {
                 const auto source = static_cast<std::size_t>(batch.sampledTarget);
@@ -1580,11 +2578,20 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 continue;
             }
             const int x0 = std::max(0, batch.scissor[0]), y0 = std::max(0, batch.scissor[1]);
-            const int x1 = std::min<int>(static_cast<int>(surfaceWidth), batch.scissor[0] + batch.scissor[2]);
-            const int y1 = std::min<int>(static_cast<int>(surfaceHeight), batch.scissor[1] + batch.scissor[3]);
+            int x1 = std::min<int>(static_cast<int>(surfaceWidth), batch.scissor[0] + batch.scissor[2]);
+            int y1 = std::min<int>(static_cast<int>(surfaceHeight), batch.scissor[1] + batch.scissor[3]);
             if (x1 <= x0 || y1 <= y0 || !batch.indexCount) continue;
+            if (tinyScissor) {
+                x1 = std::min(x1, x0 + 8);
+                y1 = std::min(y1, y0 + 8);
+            }
+            phase(0); // checks: skips, blend reduction, scissor
 
             if (Debug('b')) blend.enabled = false;
+            // Every batch that gets here is drawn (fog included): its state commands and draw
+            // belong to its category's run.
+            TimeDraw(static_cast<u16>(pass * 128 +
+                (batch.depthPalette ? kCostFog : (batch.sourceKind & 31) + (blend.enabled ? 32 : 0))));
             BlendKey blendKey{blend.enabled, 0, 0, 0, 0};
             if (blend.enabled) {
                 blendKey.source = GcmFactor(blend.source, blend.factor);
@@ -1607,6 +2614,12 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 boundBlend = blendKey;
             }
             const u32 depthFunc = batch.depthTest && !Debug('d') ? GCM_LEQUAL : GCM_ALWAYS;
+            if (zcullActive && depthFunc == GCM_ALWAYS && batch.depthWrite) {
+                rsxSetZCullEnable(context, GCM_FALSE, GCM_FALSE);
+                rsxSetZCullInvalidate(context);
+                zcullActive = false;
+                ++zcullBreaks;
+            }
             if (!stateValid || depthFunc != boundDepthFunc) {
                 rsxSetDepthFunc(context, depthFunc);
                 boundDepthFunc = depthFunc;
@@ -1634,15 +2647,13 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 boundScissor = scissorKey;
             }
             stateValid = true;
+            phase(1); // state: blend, depth, viewport, scissor
 
             if (batch.depthPalette) {
                 // The depth written so far must be in memory before it is sampled.
                 rsxSetWaitForIdle(context);
                 rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
-                if (!fogProgramLoaded) {
-                    rsxLoadFragmentProgramLocation(context, fogProgram, fogOffset, GCM_LOCATION_RSX);
-                    fogProgramLoaded = true;
-                }
+                useFragment(fogProgram, fogOffset);
                 gcmTexture palette = white.gcm;
                 palette.width = 256;
                 palette.height = 1;
@@ -1658,21 +2669,16 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                         GCM_TEXTURE_CLAMP_TO_EDGE, 0, GCM_TEXTURE_ZFUNC_LESS, 0);
                 }
                 useResident(false);
-                const float fogMode[4] = {batch.depthScale, 0.0f, 0.0f, 0.0f};
-                rsxSetVertexProgramParameter(context, vertexProgram, modeConstant, fogMode);
+                SetConstant(modeConstant, batch.depthScale, 0.0f, 0.0f, 0.0f);
                 rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES,
                     geometryOffset + static_cast<u32>(indexStart) + batch.firstIndex * 4u, batch.indexCount,
                     GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
-                Stamp(static_cast<u16>(pass * 128 + kCostFog));
                 if (Debug('L') || i % kBatchLabelStride == 0) rsxSetWriteBackendLabel(context, kBatchLabel, static_cast<u32>(i));
+                afterDraw();
                 if (logColours) ++kindTally[batch.sourceKind & 31].drawn;
                 boundTexture = nullptr; // the fog units may share the main texture unit
                 boundMode = {{-1.0f, -1.0f, -1.0f, -1.0f}};
                 continue;
-            }
-            if (fogProgramLoaded) {
-                rsxLoadFragmentProgramLocation(context, fragmentProgram, fragmentOffset, GCM_LOCATION_RSX);
-                fogProgramLoaded = false;
             }
             const Texture* bind = texture && !Debug('w') ? texture : &white;
             const bool interfaceFilter = batch.minification < 0;
@@ -1682,27 +2688,33 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 boundInterface = interfaceFilter;
             }
             const bool untextured = batch.untextured || !texture;
-            const std::array<float, 4> mode{{Debug('T') ? 1.0f : static_cast<float>(batch.textureFunction), // T: decal
-                Debug('a') ? 0.0f : static_cast<float>(batch.alphaTest),
+            const unsigned alphaTest = Debug('a') ? 0u : batch.alphaTest;
+            const std::array<float, 4> mode{{Debug('T') ? 1.0f : kByteFloats.value[batch.textureFunction], // T: decal
+                kByteFloats.value[alphaTest],
                 untextured || Debug('u') ? 1.0f : 0.0f,
                 Debug('W') ? 3.0f : Debug('C') ? 2.0f : batch.showcaseEnvironmentBlend ? 1.0f : 0.0f}};
+            useMainFragment(mode, alphaTest, batch.particle);
             if (mode != boundMode) {
-                rsxSetVertexProgramParameter(context, vertexProgram, modeConstant, mode.data());
+                SetConstant(modeConstant, mode[0], mode[1], mode[2], mode[3]);
                 boundMode = mode;
             }
             // The GS level of detail, (log2(1/|Q|) << L) + K: Q = T / w with a Q scale T (3D
             // views), so L*log2|w| - L*log2|T| + K; else the texture q. 0 for UI: level 0, magnified.
             std::array<float, 4> lod{};
             if (batch.lodScale > 0.0f && batch.textureQScale != 0.0f) {
-                const float log2Scale = static_cast<float>(std::log(std::fabs(batch.textureQScale)) * 1.4426950408889634);
-                lod = {{batch.lodScale, 0.0f, batch.lodK - batch.lodScale * log2Scale, 0.0f}};
+                if (batch.textureQScale != logQScale) {
+                    logQScale = batch.textureQScale;
+                    log2QScale = static_cast<float>(std::log(std::fabs(logQScale)) * 1.4426950408889634);
+                }
+                lod = {{batch.lodScale, 0.0f, batch.lodK - batch.lodScale * log2QScale, 0.0f}};
             } else if (batch.lodScale > 0.0f) {
                 lod = {{0.0f, -batch.lodScale, batch.lodK, 0.0f}};
             }
             if (lod != boundLod) {
-                rsxSetVertexProgramParameter(context, vertexProgram, lodConstant, lod.data());
+                SetConstant(lodConstant, lod[0], lod[1], lod[2], lod[3]);
                 boundLod = lod;
             }
+            phase(2); // texture: binding, fragment program, mode and LOD constants
             useResident(batch.resident >= 0);
             if (batch.resident >= 0) setResidentConstants(residents[static_cast<std::size_t>(batch.resident)]);
             // CPU-built passes drawn over resident geometry without writing depth (car
@@ -1715,9 +2727,10 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                 rsxSetPolygonOffsetFillEnable(context, overlay ? GCM_TRUE : GCM_FALSE);
                 if (overlay) rsxSetPolygonOffset(context, -0.25f, -32.0f);
             }
-            {
+            phase(3); // resident: vertex arrays, transform and lighting constants, polygon offset
+            if (recordBatches || logColours) {
                 const auto& bound = texture ? *texture : white;
-                auto& record = lastBatches[i];
+                auto& record = recordBatches ? lastBatches[i] : unrecordedBatch;
                 record.width = bound.gcm.width;
                 record.height = bound.gcm.height;
                 record.pitch = bound.gcm.pitch;
@@ -1811,6 +2824,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             } else if (batch.resident >= 0) {
                 ++residentDrawn;
                 const auto& resident = residents[static_cast<std::size_t>(batch.resident)];
+                residentTriangles += resident.indexCount / 3u;
                 if (context->current == afterResidentDraw && resident.indexOffset == residentDrawEnd) ++residentMergeable;
                 rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, residentOffset + resident.indexOffset, resident.indexCount,
                     GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
@@ -1821,15 +2835,68 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
                     geometryOffset + static_cast<u32>(indexStart) + batch.firstIndex * 4u, batch.indexCount,
                     GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
             }
-            Stamp(static_cast<u16>(pass * 128 + (batch.sourceKind & 31) + (blend.enabled ? 32 : 0)));
+            if (timingFrame && batch.particle && batch.resident < 0 && !batch.lines) {
+                // The screen pixels of the particle quads (two triangles of six indices each),
+                // inside the scissor: the quad's own area times the part of its bounding box
+                // the scissor keeps.
+                for (std::uint32_t k = 0; k + 6 <= batch.indexCount; k += 6) {
+                    float px[6], py[6];
+                    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+                    for (int c = 0; c < 6; ++c) {
+                        const auto& p = vertexAt(batch.firstIndex + k + static_cast<std::uint32_t>(c)).position;
+                        const float w = p[3] != 0.0f ? p[3] : 1.0f;
+                        px[c] = offset[0] + scale[0] * p[0] / w;
+                        py[c] = offset[1] + scale[1] * p[1] / w;
+                        minX = std::min(minX, px[c]);
+                        maxX = std::max(maxX, px[c]);
+                        minY = std::min(minY, py[c]);
+                        maxY = std::max(maxY, py[c]);
+                    }
+                    float area = 0.0f;
+                    for (int t = 0; t < 6; t += 3)
+                        area += 0.5f * std::fabs((px[t + 1] - px[t]) * (py[t + 2] - py[t]) -
+                            (px[t + 2] - px[t]) * (py[t + 1] - py[t]));
+                    const float boxW = maxX - minX, boxH = maxY - minY;
+                    const float keptW = std::min(maxX, static_cast<float>(x1)) - std::max(minX, static_cast<float>(x0));
+                    const float keptH = std::min(maxY, static_cast<float>(y1)) - std::max(minY, static_cast<float>(y0));
+                    ++timingParticleQuads;
+                    const float centreX = (minX + maxX) * 0.5f, centreY = (minY + maxY) * 0.5f;
+                    const bool offCentre = centreX < batch.viewport[0] || centreX > batch.viewport[0] + batch.viewport[2] ||
+                        centreY < batch.viewport[1] || centreY > batch.viewport[1] + batch.viewport[3];
+                    timingParticleOffCentre += offCentre ? 1u : 0u;
+                    if (boxW > 0.0f && boxH > 0.0f && keptW > 0.0f && keptH > 0.0f) {
+                        const double pixels = static_cast<double>(area) * (keptW * keptH) / (boxW * boxH);
+                        timingParticlePixels += pixels;
+                        if (offCentre) timingParticleOffCentrePixels += pixels;
+                    }
+                }
+            }
             if (Debug('L') || i % kBatchLabelStride == 0) rsxSetWriteBackendLabel(context, kBatchLabel, static_cast<u32>(i));
+            afterDraw();
+            phase(4); // draw: the record (L, n), the draw, label and flush
+            ++loopDrawn;
+            if (timePhases) {
+                const std::uint64_t ticks = phaseMark - batchBegin;
+                if (ticks > kLoopGapTicks) {
+                    ++loopGaps;
+                    loopGapTicks += ticks;
+                } else {
+                    ++loopTimed;
+                    for (unsigned k = 0; k < kLoopPhases; ++k) loopPhaseTicks[k] += batchPhases[k];
+                }
+            }
         }
+          if (pass == 0 && fxaaPending) resolveFxaa();
+          CloseRun();
           if (pass) { // later passes sample this image
             rsxSetWaitForIdle(context);
             rsxInvalidateTextureCache(context, GCM_INVALIDATE_TEXTURE);
           }
           Stamp(static_cast<u16>(pass * 128 + kCostPassEnd));
         }
+        const std::uint64_t loopEnd = __builtin_ppc_get_timebase();
+        loopTicks += loopEnd - loopBegin;
+        if (timePhases) loopOtherTicks += loopEnd - phaseMark;
         if (logColours) // bring-up: what each draw kind contributed to the screenshot frame
             for (unsigned kind = 0; kind < 32; ++kind) {
                 const auto& t = kindTally[kind];
@@ -1860,12 +2927,13 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             DrawTestPattern(AlignUp(static_cast<unsigned>(indexStart + indexCount * sizeof(std::uint32_t)), 128));
     }
 
-    HP2_STAGE_DETAIL(1006);
+    HP2_RENDER_DETAIL(1006);
     HP2_PROFILE_SWITCH(hp2::kProfileSubmit);
+    StampFrameEnd();
     if (timingFrame && timingCount > 1) timingPending = true;
     rsxSetWriteBackendLabel(context, kFrameLabel, ++labelValue);
     Flip();
-    HP2_STAGE_DETAIL(1007);
+    HP2_RENDER_DETAIL(1007);
     const auto end = Clock::now();
 
     const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
@@ -1875,19 +2943,39 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     if (lastFrame.time_since_epoch().count()) frameMs += ms(start - lastFrame);
     lastFrame = start;
     ++periodFrames;
-    if (!periodStart.time_since_epoch().count()) periodStart = end;
+    if (!periodStart.time_since_epoch().count()) {
+        periodStart = end;
+        periodFlips = g_flipsDone.load(std::memory_order_relaxed);
+        periodBlanks = gcmGetVBlankCount();
+    }
     if (end - periodStart >= std::chrono::seconds(5)) {
         const double n = periodFrames;
         const auto& s = builder.Statistics();
         unsigned mipmapped = 0;
         for (const auto& entry : textures) mipmapped += entry.second.gcm.mipmap > 1 ? 1u : 0u;
-        char detail[800];
+        // The four most frequent hp2_f.fcg modes, draws per frame: "mode:draws,...".
+        std::vector<std::pair<std::uint64_t, int>> top;
+        for (const auto& entry : generalModes) top.emplace_back(entry.second, entry.first);
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string generalText;
+        for (std::size_t k = 0; k < top.size() && k < 4; ++k) {
+            char item[32];
+            std::snprintf(item, sizeof(item), "%s%04d:%.1f", k ? "," : "", top[k].second,
+                static_cast<double>(top[k].first) / std::max(modeFrames, 1u));
+            generalText += item;
+        }
+        if (generalText.empty()) generalText = "-";
+        const u32 flips = g_flipsDone.load(std::memory_order_relaxed);
+        const u64 blanks = gcmGetVBlankCount();
+        char detail[1100];
         std::snprintf(detail, sizeof(detail),
             "frames=%llu avg_frame_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u skipped_passes=%u skipped_targets=%u skipped_samples=%u skipped_blends=%u missing_textures=%u overflow=%u "
             "textures=%u mipmapped=%u texture_kb=%u uploads=%u evictions=%u command_kb=%u command_wraps=%u gpu_wait_ms=%.2f "
             "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
-            "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u",
+            "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u "
+            "resident_triangles=%u fragment_draws=%u/%u/%u/%u particle_draws=%u general_modes=%s shown=%u vblanks=%u "
+            "zcull=%u/%u fxaa=%u",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
             skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), mipmapped, textureBytes / 1024, uploadsThisPeriod,
@@ -1896,14 +2984,57 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             static_cast<unsigned>((residentVertices * kResidentStride + residentIndices * 4u) / 1024u), s.litVertices,
             s.reflectionVertices, s.residentTransforms, s.residentLightings, static_cast<unsigned>(residentMergeable / n),
             ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed),
-            ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed));
+            ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed),
+            static_cast<unsigned>(residentTriangles / n), static_cast<unsigned>(fragmentDraws[0] / n),
+            static_cast<unsigned>(fragmentDraws[1] / n), static_cast<unsigned>(fragmentDraws[2] / n),
+            static_cast<unsigned>(fragmentDraws[3] / n), static_cast<unsigned>(fragmentDraws[4] / n),
+            generalText.c_str(), flips - periodFlips,
+            static_cast<unsigned>(blanks - periodBlanks), static_cast<unsigned>(zcullFrames),
+            static_cast<unsigned>(zcullBreaks), static_cast<unsigned>(fxaaFrames));
+        periodFlips = flips;
+        periodBlanks = blanks;
         log("rsx.stats", detail);
+        // The batch loop: ms a frame, drawn batches a frame and ns a drawn batch; with h, ns a
+        // timed batch for each phase, the rest (skipped batches, pass set-up) in ms a frame,
+        // and the gaps (batches longer than 20 us) a frame with their ms.
+        static const double nsPerTick = 1e9 / static_cast<double>(sysGetTimebaseFrequency());
+        const double drawn = static_cast<double>(loopDrawn);
+        const double perDrawn = drawn ? 1.0 / drawn : 0.0;
+        int used = std::snprintf(detail, sizeof(detail),
+            "frames=%u loop_ms=%.2f drawn=%.0f loop_ns_per_drawn=%.0f binds=%.2f programs=%.2f constants=%.2f "
+            "arrays=%.2f",
+            periodFrames, static_cast<double>(loopTicks) * nsPerTick / 1e6 / n, drawn / n,
+            drawn ? static_cast<double>(loopTicks) * nsPerTick / drawn : 0.0, static_cast<double>(loopBinds) * perDrawn,
+            static_cast<double>(loopPrograms) * perDrawn, static_cast<double>(loopConstants) * perDrawn,
+            static_cast<double>(loopArrays) * perDrawn);
+        if (loopTimed && used > 0 && static_cast<std::size_t>(used) < sizeof(detail)) {
+            const double timed = static_cast<double>(loopTimed);
+            std::snprintf(detail + used, sizeof(detail) - static_cast<std::size_t>(used),
+                " timed=%.0f checks_ns=%.0f state_ns=%.0f texture_ns=%.0f resident_ns=%.0f draw_ns=%.0f other_ms=%.2f "
+                "gaps=%.1f gap_ms=%.2f",
+                timed / n, static_cast<double>(loopPhaseTicks[0]) * nsPerTick / timed,
+                static_cast<double>(loopPhaseTicks[1]) * nsPerTick / timed,
+                static_cast<double>(loopPhaseTicks[2]) * nsPerTick / timed,
+                static_cast<double>(loopPhaseTicks[3]) * nsPerTick / timed,
+                static_cast<double>(loopPhaseTicks[4]) * nsPerTick / timed,
+                static_cast<double>(loopOtherTicks) * nsPerTick / 1e6 / n, static_cast<double>(loopGaps) / n,
+                static_cast<double>(loopGapTicks) * nsPerTick / 1e6 / n);
+        }
+        log("rsx.loop", detail);
+        loopTicks = loopDrawn = loopTimed = loopOtherTicks = loopGaps = loopGapTicks = 0;
+        loopBinds = loopPrograms = loopConstants = loopArrays = 0;
+        loopPhaseTicks = {};
         buildMs = uploadMs = submitMs = frameMs = waitMs = 0;
         periodFrames = 0;
         periodStart = end;
         uploadsThisPeriod = evictionsThisPeriod = skippedSamples = skippedBlends = missingTextures = overflow = 0;
         reuploadLogs = 8;
         residentDrawn = residentUploads = residentResets = residentMergeable = 0;
+        residentTriangles = 0;
+        fragmentDraws = {};
+        generalModes.clear();
+        modeFrames = 0;
+        zcullFrames = zcullBreaks = fxaaFrames = 0;
     }
 }
 
@@ -1926,6 +3057,7 @@ void RsxDevice::Impl::RenderLoop()
         lock.unlock();
         std::exception_ptr failure;
         try {
+            hp2::HoldAbVariant(); // the game thread waits in the hand-off: this frame's A/B variant
             HP2_PROFILE(hp2::kProfileSubmit);
             Render(*frame);
         } catch (...) {

@@ -1,0 +1,25 @@
+// RSX fragment program for particle quads with texture function 0 (modulate), textured, no
+// Select Car premultiply and no bring-up view: hp2_mod_f.cgh without its level-of-detail
+// arithmetic. The draw list builds every particle quad in clip space with w = 1 and q = 1
+// (EcstasyParticleQuad), so both log2 terms of the GS level of detail are zero, the level is
+// the draw's K (vExtra.w), and texcoord.xy / q is texcoord.xy. With w = 1 at every vertex an
+// input arrives the same with or without perspective correction, so unlike hp2_f.fcg the
+// inputs are read directly (no ADD copies). The result of hp2_mod{0,1,2}_f.fcg (cgc may
+// order the alpha product differently: at most one float rounding step) in 6/9/9 instead
+// of 16/19/19 instructions and one register instead of three (cgc fp40), for the draws that
+// cover the most pixels: smoke and dust near the camera. HP2_ALPHA_TEST as in
+// hp2_mod_f.cgh (test 2 without hp2_f.fcg's floor and clamp); no branches.
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    const float4 s = tex2Dlod(uTexture, float4(vTexcoord.xy, 0.0, vExtra.w));
+    float4 r;
+    r.rgb = s.rgb * vColorIn.rgb;
+    r.a = (s.a * (255.0 / 128.0)) * vExtra.x;
+#if HP2_ALPHA_TEST == 1
+    clip(r.a - 1.0 / 65536.0);
+#elif HP2_ALPHA_TEST == 2
+    clip(r.a - 49.0 / 128.0);
+#endif
+    return r;
+}

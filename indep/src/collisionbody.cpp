@@ -514,6 +514,7 @@ void collisionParticipantCapture(CollisionSystem* system, CollisionParticipant* 
         collisionShapeCapture(participant->shape,rewind);
         const float captured=carMovementCapture(participant->movement,rewind);
         if (captured<rewind) {
+            ++collisionStepCounters.splitCaptures; // diagnostics (gameplay.collision)
             collisionParticipantNotify(participant,NULL);
             carMovementCapture(participant->movement,rewind-captured);
         }

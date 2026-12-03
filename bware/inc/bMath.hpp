@@ -12,13 +12,15 @@ extern "C" {
 #endif
 
 // Native PC floating-point operations. Historical bScalar* symbol names are
-// retained for binary/source compatibility, not as a PS2 FPU/VU emulator.
+// retained for source compatibility, not as a PS2 FPU/VU emulator.
 // Render and physics use hardware float arithmetic; no bit-level FPU model.
-float bScalarAdd(float left, float right);
-float bScalarMultiply(float left, float right);
-float bScalarDivide(float numerator, float denominator);
-float bScalarFiniteRatio(float numerator, float denominator);
-float bScalarSquareRoot(float value);
+// Inline (PS3 run 81): out of line, each of their 1,300 call sites in the
+// physics was a call. The game libraries build with -ffp-contract=off and
+// without fast-math, so each remains one rounded float operation, in order.
+static inline float bScalarAdd(float left, float right) { return left + right; }
+static inline float bScalarMultiply(float left, float right) { return left * right; }
+static inline float bScalarDivide(float numerator, float denominator) { return numerator / denominator; }
+static inline float bScalarSquareRoot(float value) { return sqrtf(value); }
 
 // Component ratios retain the PC domain guard for an actual zero divisor
 // and overflowing quotient. Nonzero divisors and representable subnormal
@@ -33,6 +35,13 @@ static inline float finiteRatio(float numerator, float denominator)
     if (isinf(quotient))
         return copysignf(FLT_MAX, quotient);
     return quotient;
+}
+
+// Preserve the PC game's explicit guard for invalid physical ratios, not a
+// console floating-point implementation. This retains finite zero handling.
+static inline float bScalarFiniteRatio(float numerator, float denominator)
+{
+    return finiteRatio(numerator, denominator);
 }
 
 static inline int32_t convertFloatToInt32(float value)

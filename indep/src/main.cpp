@@ -47,6 +47,7 @@
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/AnimatedDriver.hpp"
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <thread>
@@ -362,13 +363,14 @@ struct ApplicationRuntime::Storage {
         const auto* movement=car?static_cast<const CarMovement*>(car->movement):nullptr;
         const auto* vehicle=movement?movement->bindings.state:nullptr;
         const auto* replay=simulation->replay?simulation->replay->manager:nullptr;
-        std::snprintf(detail,sizeof(detail),"world_loop=%d timer=%d scenario=%d cars=%d player_model=%d mover=%d "
+        const auto* driver=car?static_cast<const CarDriver*>(car->controller):nullptr;
+        std::snprintf(detail,sizeof(detail),"world_loop=%d timer=%d scenario=%d cars=%d player_model=%d mover=%d driver=%d "
             "position=(%.3f,%.3f,%.3f) speed=%.3f restoring=%d recording=%d exhausted=%d desynchronized=%d "
             "source_sync_policy=%d source_samples=%u source_mismatches=%u first_source_mismatch_loop=%d "
             "application_fps=%.2f frame_ms=%.3f cpu_ms=%.3f gpu_ms=%.3f gpu_available=%d "
             "catch_up=%d disable_catch_up_pref=%d opponent_difficulty=%d stronger_opponents=%d",
             clock.worldLoopCounter,clock.worldTimer,parameters.selectedScenario,world.totalCars,state[5],movement?movement->mode:-1,
-            static_cast<double>(car?car->position[0]:0.0f),static_cast<double>(car?car->position[1]:0.0f),
+            driver?static_cast<int>(driver->kind):-1,static_cast<double>(car?car->position[0]:0.0f),static_cast<double>(car?car->position[1]:0.0f),
             static_cast<double>(car?car->position[2]:0.0f),static_cast<double>(vehicle?vehicle->speed:0.0f),
             replay?replay->restoring:0,replay?replay->recording:0,replay?replay->exhausted:0,replay?replay->desynchronized:0,
             replay?static_cast<int>(replay->synchronizationPolicy):0,
@@ -382,6 +384,26 @@ struct ApplicationRuntime::Storage {
             applicationNativeGameplay.strongerOpponents?1:0);
         if(demoReplay.active)demoReplay.RecordSessionEvent("demo.status",nullptr,detail);
         else host.RecordSessionEvent("gameplay.status",detail);
+        {
+            // Diagnostics: per collision step since the last record (shapes in the space,
+            // active ones, searched ones, captured participants, pairs before and after the
+            // obsolete ones go, contact responses, live impacts).
+            CollisionStepCounters counters{};
+            collisionTakeStepCounters(&counters);
+            if(counters.steps) {
+                const auto per=[&](uint64_t value) {return static_cast<double>(value)/static_cast<double>(counters.steps);};
+                std::snprintf(detail,sizeof(detail),"world_loop=%d steps=%llu shapes=%.1f active=%.1f dirty=%.1f "
+                    "captured=%.1f objects=%.1f simulating=%.2f split=%.2f modes=%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f/%.1f "
+                    "pairs_before=%.1f pairs=%.1f responses=%.2f impacts=%.1f",
+                    clock.worldLoopCounter,static_cast<unsigned long long>(counters.steps),per(counters.shapes),
+                    per(counters.activeShapes),per(counters.dirtyShapes),per(counters.captured),per(counters.capturedObjects),
+                    per(counters.simulatingObjects),per(counters.splitCaptures),
+                    per(counters.carModes[0]),per(counters.carModes[1]),per(counters.carModes[2]),per(counters.carModes[3]),
+                    per(counters.carModes[4]),per(counters.carModes[5]),per(counters.carModes[6]),per(counters.carModes[7]),
+                    per(counters.pairsBefore),per(counters.pairs),per(counters.iterations),per(counters.impacts));
+                host.RecordSessionEvent("gameplay.collision",detail);
+            }
+        }
         if(!demoReplay.active) {
             // One periodic record from the actual World/Car/Driver owners.
             // Runtime evidence separates a wrong Catch Up preference from an
@@ -832,6 +854,10 @@ ApplicationRuntime::ApplicationRuntime(GameResources& files,NativeApplicationHos
     :storage_(std::make_unique<Storage>(files,host,profileDirectory,legacyProfileDirectory))
 {
     Require(!applicationHost,"Only one source application process may own input");applicationHost=&host;
+    // Test switch (NativeProfile.hpp): HP2_AUTOPILOT lets the AI drive the player's car.
+    if(std::getenv("HP2_AUTOPILOT"))hp2::testAutopilot.store(true,std::memory_order_relaxed);
+    if(const char* seed=std::getenv("HP2_RACE_SEED"))
+        hp2::testRaceSeed.store(static_cast<std::uint32_t>(std::strtoul(seed,nullptr,0)),std::memory_order_relaxed);
 }
 ApplicationRuntime::~ApplicationRuntime()
 {
@@ -1041,7 +1067,7 @@ void ApplicationRuntime::Initialize(const std::filesystem::path& configFile)
 
 // PS3 bring-up: the last frame stage reached (HP2_STAGE), reported by the host's watchdog.
 #if defined(__PPU__)
-std::atomic<int> hp2MainStage{0},hp2StageDetail{0};
+std::atomic<int> hp2MainStage{0},hp2StageDetail{0},hp2RenderDetail{0};
 std::atomic<std::uintptr_t> hp2StackLow{0};
 #endif
 
@@ -1324,6 +1350,7 @@ bool ApplicationRuntime::Tick()
                 Require(carCinematicAdvanceOwned(screen.last)==CAR_CINEMATIC_OK,"Active camera mover update failed");
             HP2_STAGE(23);HP2_PROFILE_SWITCH(hp2::kProfileSound);
             s.AudioResult(soundUpdate(s.soundBindings,s.trackPhase->Simulation(),s.speechStream,s.profilesOwner,s.parameters,s.flow,&s.joylog),"Original sound frame");
+            HP2_PROFILE_SWITCH(hp2::kProfileAudioPump);
             if(s.audioOpened)s.AudioResult(s.host.PumpAudio(s.sound),"Physical audio frame");
             HP2_STAGE(24);HP2_PROFILE_SWITCH(hp2::kProfileTick);
             joystickUpdatePortRumblers(s.input,s.clock);
@@ -1341,7 +1368,7 @@ bool ApplicationRuntime::Tick()
             s.pendingClockAdvance=true;
             HP2_STAGE(25);
             s.simulationClock.CompleteStep(s.scheduledStepQuanta);
-            ++updates;
+            ++updates;HP2_COUNT(hp2::kCountSteps,1);
         }
         // The same observed deadline controls both catch-up and submission.
         // A superseded step still runs ordered display-side state changes.
@@ -1357,7 +1384,17 @@ bool ApplicationRuntime::Tick()
         s.RememberPreparedScene();
         const auto* renderSession=s.Session();
         scene.retainPausedScenery=s.preparedSceneValid && renderSession->state==RC_STATE_PAUSE;
-        scene.emitSceneryGeometry=!catchingUp;
+        // HP2_TEST_NO_GEOMETRY (test runs): every capture in a race session takes the
+        // superseded path. A run compared with a normal one shows whether that path changes
+        // any game state; both need the same HP2_RACE_SEED, since the random state behind the
+        // quick race's pick is seeded from the clock. The menus keep their normal captures:
+        // the comparison is about racing.
+        static const bool testNoGeometry=std::getenv("HP2_TEST_NO_GEOMETRY")!=nullptr;
+        scene.emitGeometry=!(catchingUp && !hp2::testFullCatchUpCaptures.load(std::memory_order_relaxed)) &&
+            !(testNoGeometry && renderSession);
+        // PS3 profile (run 79): a superseded capture and its seal in a bucket of their own.
+        HP2_PROFILE_SWITCH(hp2::kProfileTick);
+        hp2::ProfileSupersededCapture(!scene.emitGeometry);
         const auto captureStarted=std::chrono::steady_clock::now();
         HP2_STAGE(40);
         EcstasyDisplayFrame(scene,*s.frame);
@@ -1366,10 +1403,11 @@ bool ApplicationRuntime::Tick()
         s.frame->KeepDrawOrderIndirect(s.host.ConsumesDrawOrder());
         s.frame->Seal();
         HP2_STAGE(438);HP2_PROFILE_SWITCH(hp2::kProfileTick);
+        hp2::ProfileSupersededCapture(false);
         const auto sealCompleted=std::chrono::steady_clock::now();
         captureMilliseconds+=std::chrono::duration<double,std::milli>(sealStarted-captureStarted).count();
         sealMilliseconds+=std::chrono::duration<double,std::milli>(sealCompleted-sealStarted).count();
-        ++captures;
+        ++captures;HP2_COUNT(hp2::kCountCaptures,1);
         // Bound work per host call while carrying outstanding logical steps
         // forward. This capture cannot take the submission path below.
         if(catchingUp && updates<8u) {
@@ -1403,9 +1441,10 @@ bool ApplicationRuntime::Tick()
         return !s.demo.ExitRequested();
     }
     if(!reusedPreparation) {
-        HP2_STAGE(50);HP2_PROFILE_SWITCH(hp2::kProfileSubmit);
+        HP2_STAGE(50);HP2_PROFILE_SWITCH(hp2::kProfilePresent);
         platform::ScopedNativeDuration measure(s.presentationTiming);s.host.SubmitFrame(*s.frame);
         HP2_PROFILE_SWITCH(hp2::kProfileTick);
+        hp2::AdvanceAbFrame(); // PS3 A/B (rsx_debug X): the next frame's variant
     }
     // Native timings have separate clock domains. CPU work includes capture,
     // Gather and recording/submission; waiting and presentation are reported

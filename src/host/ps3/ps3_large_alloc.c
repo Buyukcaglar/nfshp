@@ -37,6 +37,10 @@ static int g_largeState; /* 0 untried, 1 ready, -1 unavailable */
 
 /* Read by the host: bytes mapped for large blocks, live blocks, failed maps. */
 volatile uint64_t hp2LargeBytes, hp2LargeBlocks, hp2LargeFailures;
+/* Read by the host (profile.counts allocations): malloc, calloc and realloc calls from every
+ * thread. Each one takes newlib's heap lock, a lightweight mutex (about 0.2 us a lock and
+ * unlock on its own, rsx.bench in run 72), and so does each free. */
+uint64_t hp2AllocationCalls;
 /* Last failure: step (1 allocate, 2 map), lv2 result, size, and free user memory then. */
 volatile uint64_t hp2LargeFailStep, hp2LargeFailCode, hp2LargeFailBytes, hp2LargeFailFreeKb;
 
@@ -308,6 +312,7 @@ static size_t SmallUsable(void* pointer)
 
 static void* AllocateFrom(size_t size, uint64_t first, uint64_t second)
 {
+    __atomic_fetch_add(&hp2AllocationCalls, 1, __ATOMIC_RELAXED);
     if (size >= LARGE_THRESHOLD) {
         void* large = LargeAllocate(size, first);
         if (large) return large;

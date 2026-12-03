@@ -1,0 +1,15 @@
+// RSX fragment program for a GPU cost experiment only (rsx_debug q): the texture times the
+// colour, nothing else. Same inputs as hp2_f.fcg, read once with an ADD for the same reason
+// (cgcomp drops perspective correction for inputs read by MUL/DIV). It ignores the texture
+// function, the alpha test, the GS level of detail and the bring-up views, so the image is
+// wrong; the difference in GPU time against hp2_f.fcg is that program's arithmetic.
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    const float4 zero = vExtra.zzzz;
+    const float4 extra = vExtra + zero;
+    const float4 colourIn = vColorIn + zero;
+    const float4 texcoord = vTexcoord + zero;
+    const float4 s = tex2D(uTexture, texcoord.xy / texcoord.z);
+    return s * float4(colourIn.rgb, extra.x);
+}

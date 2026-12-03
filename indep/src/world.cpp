@@ -42,8 +42,17 @@
 
 // Original World::DoTimestepMove PAL14D898..14D940. Freeze the active
 // traversal before running any concrete mover/lifetime owner.
+CollisionStepCounters collisionStepCounters;
+
+void collisionTakeStepCounters(CollisionStepCounters* out)
+{
+    *out=collisionStepCounters;
+    collisionStepCounters=CollisionStepCounters{};
+}
+
 CollisionSystemResult worldServicesAdvanceParticipants(CollisionSystem* system, float elapsed)
 {
+    // Profile: the shape walk stays in "collide"; each participant is charged to its kind.
     CollisionParticipant* active[COLLISION_ID_COUNT];
     size_t count=0;
     for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
@@ -54,10 +63,22 @@ CollisionSystemResult worldServicesAdvanceParticipants(CollisionSystem* system, 
             return system->result=COLLISION_SYSTEM_MISSING_OWNER;
         active[count++]=participant;
     }
+    collisionStepCounters.captured+=count;
     for (size_t index=0;index<count;++index) {
+        const CarMovement* movement=active[index]->movement;
+        const bool car=movement!=NULL;
+        if (car) ++collisionStepCounters.carModes[movement->mode>=0 && movement->mode<7 ? movement->mode : 7];
+        else {
+            ++collisionStepCounters.capturedObjects;
+            const CollisionBreakable* object=active[index]->breakable;
+            if (object && (object->munition || object->simulating)) ++collisionStepCounters.simulatingObjects;
+        }
+        HP2_PROFILE_SWITCH(!car ? hp2::kProfileCollideObjects
+            : movement->mode==1 ? hp2::kProfileCollideCapture : hp2::kProfileCollideMovers);
         collisionParticipantCapture(system,active[index],elapsed);
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
     }
+    HP2_PROFILE_SWITCH(hp2::kProfileCollision); // nothing after the loop is charged to its last kind
     return COLLISION_SYSTEM_OK;
 }
 
@@ -626,19 +647,33 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
     (void)elapsed;
     system->result=COLLISION_SYSTEM_OK;
     if (!system->randomState) return system->result=COLLISION_SYSTEM_MISSING_OWNER;
+    auto& counters=collisionStepCounters; // diagnostics, logged as gameplay.collision
+    ++counters.steps;
+    HP2_PROFILE_SWITCH(hp2::kProfileCollideObsolete);
     CollisionPair* pair=system->pairRoot.next;
     while (pair!=&system->pairRoot) {
         CollisionPair* next=pair->next;
+        ++counters.pairsBefore;
         if (collisionPairObsolete(system,pair)) collisionPairDestroy(system,pair);
         pair=next;
     }
-    for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next)
-        if (shape->active && shape->dirty) collisionSystemFindPairs(system,system->participants[shape->id]);
+    HP2_PROFILE_SWITCH(hp2::kProfileCollideFind);
+    for (CollisionShape* shape=system->space->root.next;shape!=&system->space->root;shape=shape->next) {
+        ++counters.shapes;
+        if (shape->active) ++counters.activeShapes;
+        if (shape->active && shape->dirty) {
+            ++counters.dirtyShapes;
+            collisionSystemFindPairs(system,system->participants[shape->id]);
+        }
+    }
+    HP2_PROFILE_SWITCH(hp2::kProfileCollideQueue);
     for (pair=system->pairRoot.next;pair!=&system->pairRoot;pair=pair->next) {
+        ++counters.pairs;
         pair->processedCount=0;
         collisionPairQueueContact(system,pair);
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
     }
+    HP2_PROFILE_SWITCH(hp2::kProfileCollideResolve);
     system->responseIterations=0;
     while (system->contactRoot.next!=&system->contactRoot && system->responseIterations<20) {
         CollisionQueuedContact* contact=system->contactRoot.next;
@@ -670,15 +705,19 @@ CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed
         if (system->result!=COLLISION_SYSTEM_OK) return system->result;
     }
     while (system->contactRoot.next!=&system->contactRoot) collisionSystemDetachContact(system->contactRoot.next);
+    counters.iterations+=(uint64_t)system->responseIterations;
+    HP2_PROFILE_SWITCH(hp2::kProfileCollideImpacts);
     // PAL14DC58..14DC8C traverses the live collision list, including
     // expanded pool blocks. Save next before the actual destructor unlinks.
     for (CollisionImpact* impact=system->firstImpact;impact;) {
+        ++counters.impacts;
         CollisionImpact* next=impact->next;
         const uint32_t bits=(uint32_t)system->nowTicks-(uint32_t)impact->lastTicks;
         int32_t ticks;memcpy(&ticks,&bits,sizeof(ticks));
         if (!((float)ticks*0.0002500000118743628f<0.3f)) collisionSystemRemoveImpact(system,impact->pair);
         impact=next;
     }
+    HP2_PROFILE_SWITCH(hp2::kProfileCollision);
     return system->result;
 }
 

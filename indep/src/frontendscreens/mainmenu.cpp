@@ -7,6 +7,7 @@
 #include "GameFlow.hpp"
 #include "Flags.hpp"
 #include "bware/inc/bMath.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include <climits>
 #include <vector>
 #include "FMenus.hpp"
@@ -402,6 +403,9 @@ void StartQuickRace(MainMenuScreenServices& services,std::int32_t manualTransmis
     auto& race=*setup.parameters;
     auto& frontend=*services.frontend;
     auto& profile=*frontend.players[0];
+    // Test switch (NativeProfile.hpp): the same seed, the same track and car.
+    if(const auto seed=hp2::testRaceSeed.load(std::memory_order_relaxed))
+        (void)vectorRandomSeed(seed,&vectorDefaultRandomState);
     raceParametersInitializeDefaults(&race,setup.applicationOptions,&setup.language->currentLanguage);
     services.screens->StopMovie();
     const auto cops=frontend.copsEnabled;

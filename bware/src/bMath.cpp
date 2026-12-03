@@ -5,20 +5,8 @@
 #include <math.h>
 #include <string.h>
 
-// These entry points retain existing caller ABI, but perform native CPU
-// arithmetic. The PS2 mantissa/carry/divider/root state machines were
-// removed from the PC runtime completely.
-float bScalarAdd(float left, float right) { return left + right; }
-float bScalarMultiply(float left, float right) { return left * right; }
-float bScalarDivide(float numerator, float denominator) { return numerator / denominator; }
-float bScalarSquareRoot(float value) { return sqrtf(value); }
-
-// Preserve the PC game's explicit guard for invalid physical ratios, not a
-// console floating-point implementation. This retains finite zero handling.
-float bScalarFiniteRatio(float numerator, float denominator)
-{
-    return finiteRatio(numerator, denominator);
-}
+// The bScalar* operations are inline in bMath.hpp. The PS2 mantissa/carry/
+// divider/root state machines were removed from the PC runtime completely.
 
 uint32_t vectorIntegerSquareRoot(uint32_t value)
 {

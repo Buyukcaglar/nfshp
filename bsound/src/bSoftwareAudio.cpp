@@ -12,6 +12,8 @@
 #ifndef _WIN32
 #include "bsound/include/bSound.h"
 #include "bsound/include/NativeEnvelope.hpp"
+#include "bsound/include/NativeMixKernel.hpp"
+#include "indep/inc/NativeProfile.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +28,19 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#if defined(__PPU__)
+#include <sys/mutex.h>
+#endif
+#include <atomic>
+// The mixer's fast path (NativeMixKernel.hpp): on the PS3, where the general path is slow.
+// Another build can define HP2_MIX_FAST_PATH=1 to test it.
+#if !defined(HP2_MIX_FAST_PATH)
+#if defined(__PPU__)
+#define HP2_MIX_FAST_PATH 1
+#else
+#define HP2_MIX_FAST_PATH 0
+#endif
+#endif
 
 namespace {
 uint32_t LittleWord(const uint8_t* bytes,size_t at) noexcept
@@ -33,9 +48,100 @@ uint32_t LittleWord(const uint8_t* bytes,size_t at) noexcept
     return uint32_t{bytes[at]} | uint32_t{bytes[at+1]}<<8 | uint32_t{bytes[at+2]}<<16 | uint32_t{bytes[at+3]}<<24;
 }
 constexpr double kMaximumRatio=1024.0;
+// 16-bit PCM to float, bit for bit x*(1.0f/32768.0f), through tables (NativeMixKernel.hpp).
+constexpr const hp2::audio::MixSampleScale& kSampleScale=hp2::audio::kMixSampleScale;
+// The source cursor of one MixVoice call: Voice::position, and its integer part as an
+// integer and as a double, kept by comparisons while the position advances (for the same
+// reason: each conversion between the two would be a trip through memory). Every frame
+// index and fraction is the one the position itself gives. MixVoice keeps the cursor in
+// locals and writes the position back once, since the PPU forwards no store to a later
+// load: a voice field stored and read again every frame would stall too. The cursor also
+// holds the front buffer's layout (SoftwareDevice::Load), read once per buffer, not per
+// frame (its frame count was a 64-bit division by the channel count).
+struct SourceCursor {
+    double position{};
+    size_t index{};
+    double base{};
+    const int16_t* samples{};
+    size_t count{},loopStart{},loopEnd{};
+    bool buffered{},loop{},stereo{};
+    void Sync() noexcept { index=static_cast<size_t>(position);base=static_cast<double>(index); }
+    void Advance(double step) noexcept {
+        position+=step;
+        if (!(position-base<8.0)) { Sync();return; }
+        while (position>=base+1.0) { base+=1.0;++index; }
+    }
+};
 // Held by the output thread while it mixes and by Open/Close while the device changes,
 // so a mix never runs against a device being destroyed.
 std::mutex g_lifetime;
+// The device lock. On the PS3 a thread that finds it taken times its wait (profile
+// audio_lock: the pump waiting behind a mix, or the mix behind the pump).
+#if defined(__PPU__)
+// There a std::mutex is an lv2 kernel mutex: a system call to take it and another to release
+// it, and the pump takes this lock for every voice it looks at, every logical step. This is a
+// lightweight mutex (the firmware's sys_lwmutex): an atomic operation unless another thread
+// holds it. rsx_debug m (A/B): each acquisition also takes a std::mutex, the cost of the lock
+// before run 72. If the lightweight mutex cannot be created, the std::mutex is the lock.
+class DeviceLock {
+public:
+    DeviceLock()
+    {
+        sys_lwmutex_attr_t attributes{};
+        attributes.attr_protocol=SYS_LWMUTEX_PROTOCOL_PRIO; // as the std::mutex (ps3_pthread.c)
+        attributes.attr_recursive=SYS_LWMUTEX_ATTR_NOT_RECURSIVE;
+        std::memcpy(attributes.name,"hp2audio",sizeof(attributes.name));
+        lightweight_=sysLwMutexCreate(&mutex_,&attributes)==0;
+    }
+    ~DeviceLock() { if (lightweight_)sysLwMutexDestroy(&mutex_); }
+    DeviceLock(const DeviceLock&)=delete;
+    DeviceLock& operator=(const DeviceLock&)=delete;
+    void lock()
+    {
+        if (!try_lock()) {
+            HP2_PROFILE(hp2::kProfileAudioLock);
+            if (lightweight_)sysLwMutexLock(&mutex_,0);
+            else kernel_.lock();
+            Acquired();
+        }
+    }
+    bool try_lock()
+    {
+        if (lightweight_ ? sysLwMutexTryLock(&mutex_)!=0:!kernel_.try_lock())return false;
+        Acquired();
+        return true;
+    }
+    void unlock()
+    {
+        if (kernelToo_) { kernelToo_=false;kernel_.unlock(); }
+        if (lightweight_)sysLwMutexUnlock(&mutex_);
+        else kernel_.unlock();
+    }
+private:
+    // The holder alone reads and writes kernelToo_.
+    void Acquired()
+    {
+        HP2_COUNT(hp2::kCountAudioLocks,1);
+        if (lightweight_ && hp2::testAudioKernelLock.load(std::memory_order_relaxed)) {
+            kernel_.lock();
+            kernelToo_=true;
+        }
+    }
+    sys_lwmutex_t mutex_{};
+    bool lightweight_{};
+    bool kernelToo_{};
+    std::mutex kernel_;
+};
+#else
+class DeviceLock {
+public:
+    void lock() { mutex_.lock(); }
+    bool try_lock() { return mutex_.try_lock(); }
+    void unlock() { mutex_.unlock(); }
+private:
+    std::mutex mutex_;
+};
+#endif
 }
 
 struct bSound::SoftwareDevice {
@@ -85,7 +191,7 @@ struct bSound::SoftwareDevice {
     std::array<Voice,48> voices{};
     std::map<const WorldAudioBank*,hp2::audio::NativeSoundBankCache> banks;
     hp2::audio::NativeAudioCommandPump commands;
-    std::mutex lock; // guards every Voice mixer field and outputFrames
+    DeviceLock lock; // guards every Voice mixer field and outputFrames
 
     explicit SoftwareDevice(bSound& owner):library(owner),queue(*owner.Driver()),generation(queue.generation) {}
 
@@ -99,7 +205,7 @@ struct bSound::SoftwareDevice {
     void Mix(float* output,size_t frames) noexcept
     {
         std::memset(output,0,frames*2*sizeof(float));
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         uint32_t mixed=0;
         for (auto& voice:voices) {
             if (!voice.active || (!voice.started && !voice.releaseTail) || voice.paused)continue;
@@ -115,82 +221,236 @@ struct bSound::SoftwareDevice {
     }
     float peak{};             // largest output sample since the last statistics read
     uint32_t maximumVoices{}; // most voices mixed in one block since the last read
-    // Reads the next source frame (both channels) and advances; false at the queue's end.
-    bool Fetch(Voice& voice,std::array<float,2>& frame) noexcept
+    // Reads the next source frame (both channels; read false: none) and advances; false at
+    // the queue's end. cursor holds position's integer part (SourceCursor); a comparison of
+    // that integer with a whole frame count is the comparison of the position itself.
+    // Always inlined: as a call its frame and cursor would pass through memory every frame
+    // (SourceCursor), and GCC 13 at -O2 keeps it a call.
+    __attribute__((always_inline)) bool Fetch(Voice& voice,SourceCursor& cursor,std::array<float,2>& frame,
+        bool read) noexcept
     {
-        while (!voice.queued.empty()) {
-            auto& buffer=voice.queued.front();
-            const auto& pcm=*buffer.pcm;
-            const size_t channels=pcm.channels;
-            const size_t count=pcm.samples.size()/channels;
-            size_t loopEnd=count,loopStart=0;
-            if (buffer.loop && pcm.loopEndFrame>pcm.loopStartFrame && pcm.loopEndFrame<=count) {
-                loopStart=pcm.loopStartFrame;loopEnd=pcm.loopEndFrame;
+        while (cursor.buffered) {
+            if (cursor.loop && cursor.index>=cursor.loopEnd) {
+                const double span=static_cast<double>(cursor.loopEnd-cursor.loopStart);
+                cursor.position=cursor.loopStart+std::fmod(cursor.position-static_cast<double>(cursor.loopStart),span);
+                cursor.Sync();
             }
-            if (buffer.loop && voice.position>=static_cast<double>(loopEnd)) {
-                const double span=static_cast<double>(loopEnd-loopStart);
-                voice.position=loopStart+std::fmod(voice.position-static_cast<double>(loopStart),span);
-            }
-            if (voice.position<static_cast<double>(count)) {
-                const size_t index=static_cast<size_t>(voice.position);
-                const float fraction=static_cast<float>(voice.position-static_cast<double>(index));
+            if (cursor.index<cursor.count) {
+                const size_t index=cursor.index;
                 size_t next=index+1;
-                if (buffer.loop && next>=loopEnd)next=loopStart;
-                const bool haveNext=next<count;
-                for (size_t channel=0;channel<channels;++channel) {
-                    const float a=pcm.samples[index*channels+channel]*(1.0f/32768.0f);
-                    const float b=haveNext ? pcm.samples[next*channels+channel]*(1.0f/32768.0f):a;
-                    frame[channel]=a+(b-a)*fraction;
+                if (cursor.loop && next>=cursor.loopEnd)next=cursor.loopStart;
+                if (read) {
+                    const float fraction=static_cast<float>(cursor.position-cursor.base);
+                    const bool haveNext=next<cursor.count;
+                    const int16_t* samples=cursor.samples;
+                    if (cursor.stereo) {
+                        const float a0=kSampleScale(samples[index*2]),a1=kSampleScale(samples[index*2+1]);
+                        const float b0=haveNext ? kSampleScale(samples[next*2]):a0;
+                        const float b1=haveNext ? kSampleScale(samples[next*2+1]):a1;
+                        frame[0]=a0+(b0-a0)*fraction;
+                        frame[1]=a1+(b1-a1)*fraction;
+                    } else {
+                        const float a=kSampleScale(samples[index]);
+                        const float b=haveNext ? kSampleScale(samples[next]):a;
+                        frame[0]=a+(b-a)*fraction;
+                        frame[1]=frame[0];
+                    }
                 }
-                if (channels==1)frame[1]=frame[0];
-                voice.position+=voice.step;
+                cursor.Advance(voice.step);
                 return true;
             }
-            voice.position-=static_cast<double>(count);
+            cursor.position-=static_cast<double>(cursor.count);
+            cursor.Sync();
             voice.queued.pop_front();
+            Load(voice,cursor);
         }
         return false;
+    }
+    // The front buffer's layout into the cursor (buffered false: the queue is empty). The
+    // queue holds only buffers with the voice's own 1 or 2 channels (submit()).
+    static void Load(const Voice& voice,SourceCursor& cursor) noexcept
+    {
+        cursor.buffered=!voice.queued.empty();
+        if (!cursor.buffered)return;
+        const auto& buffer=voice.queued.front();
+        const auto& pcm=*buffer.pcm;
+        cursor.stereo=pcm.channels==2;
+        cursor.samples=pcm.samples.data();
+        cursor.count=cursor.stereo ? pcm.samples.size()>>1:pcm.samples.size();
+        cursor.loop=buffer.loop;
+        cursor.loopStart=0;
+        cursor.loopEnd=cursor.count;
+        if (buffer.loop && pcm.loopEndFrame>pcm.loopStartFrame && pcm.loopEndFrame<=cursor.count) {
+            cursor.loopStart=pcm.loopStartFrame;
+            cursor.loopEnd=pcm.loopEndFrame;
+        }
     }
     void MixVoice(Voice& voice,float* output,size_t frames) noexcept
     {
         const auto& mix=voice.mix;
         const size_t channels=mix.channels==2 ? 2:1;
-        constexpr size_t kGainStep=16;
+        constexpr size_t kGainStep=hp2::audio::kMixSpanFrames;
+        // The owner thread may have moved the position between two mixes.
+        SourceCursor cursor;
+        cursor.position=voice.position;
+        cursor.Sync();
+        Load(voice,cursor);
+        std::array<float,2> last=voice.lastInput;
+        const bool hold=voice.holdInput;
+        const float leftFrom0=mix.output[0][0],rightFrom0=mix.output[0][1];
+        const float leftFrom1=mix.output[1][0],rightFrom1=mix.output[1][1];
+#if HP2_MIX_FAST_PATH
+        // Whole spans inside the front buffer take the fast path (NativeMixKernel.hpp), which
+        // keeps the position in 32.32 fixed point. While `fixed`, the cursor's position, index
+        // and base are stale; its buffer fields are not, since no fast span leaves the buffer.
+        // rsx_debug o: every span takes the general path, as before run 73. rsx_debug A: the
+        // shadow cursor follows the fast spans through the general path (CheckSpan), and each
+        // fast run ends with a comparison of the two positions.
+        const bool fastPath=!hold && !hp2::testGeneralMixer.load(std::memory_order_relaxed);
+        const bool check=fastPath && hp2::testMixerCheck.load(std::memory_order_relaxed);
+        const auto fixedStep=static_cast<uint64_t>(static_cast<int64_t>(voice.step*4294967296.0+0.5));
+        bool fixed=false;
+        uint64_t fixedPosition=0,fastSpans=0,generalSpans=0;
+        SourceCursor shadow;
+        const auto unfix=[&] {
+            cursor.position=static_cast<double>(static_cast<int64_t>(fixedPosition))*(1.0/4294967296.0);
+            cursor.Sync();
+            fixed=false;
+            if (check)RecordWorst(hp2::mixerCheckDriftBits,static_cast<float>(std::fabs(shadow.position-cursor.position)));
+        };
+#endif
         for (size_t start=0;start<frames;start+=kGainStep) {
             const size_t end=std::min(frames,start+kGainStep);
             voice.envelope.AdvanceTo(outputFrames+start);
             const float from=voice.envelope.Gain();
             voice.envelope.AdvanceTo(outputFrames+end);
             const float to=voice.envelope.Gain();
-            if (voice.envelope.Silent() && from==0.0f) {
+            const bool silent=voice.envelope.Silent() && from==0.0f;
+#if HP2_MIX_FAST_PATH
+            if (fastPath && end-start==kGainStep && cursor.buffered && (fixed || cursor.position>=0.0)) {
+                const uint64_t position=fixed ? fixedPosition:
+                    static_cast<uint64_t>(static_cast<int64_t>(cursor.position*4294967296.0));
+                // Every frame's index inside the buffer and short of its loop end; a read
+                // also needs the next index there (the general path: haveNext, no wrap).
+                const size_t limit=cursor.loop ? cursor.loopEnd:cursor.count;
+                const uint64_t lastIndex=(position+(kGainStep-1)*fixedStep)>>32;
+                if (silent ? lastIndex<limit:lastIndex+1<limit) {
+                    if (!fixed) {
+                        fixed=true;
+                        if (check)shadow=cursor;
+                    }
+                    if (!silent) {
+                        const hp2::audio::MixSpanGains gains{from,to,leftFrom0,rightFrom0,leftFrom1,rightFrom1};
+                        float checked[kGainStep*2]{};
+                        float* out=check ? checked:output+start*2;
+                        hp2::audio::MixInput tail{};
+                        if (cursor.stereo) {
+                            if (channels==2)hp2::audio::MixSpan<true,true>(cursor.samples,position,fixedStep,gains,out,tail);
+                            else hp2::audio::MixSpan<true,false>(cursor.samples,position,fixedStep,gains,out,tail);
+                        } else {
+                            if (channels==2)hp2::audio::MixSpan<false,true>(cursor.samples,position,fixedStep,gains,out,tail);
+                            else hp2::audio::MixSpan<false,false>(cursor.samples,position,fixedStep,gains,out,tail);
+                        }
+                        last={tail.channel0,tail.channel1};
+                        if (check) {
+                            CheckSpan(voice,shadow,checked,from,to,channels,leftFrom0,rightFrom0,leftFrom1,rightFrom1);
+                            for (size_t at=0;at<kGainStep*2;++at)output[start*2+at]+=checked[at];
+                        }
+                    } else if (check) {
+                        std::array<float,2> skip{};
+                        for (size_t frame=0;frame<kGainStep;++frame)Fetch(voice,shadow,skip,false);
+                    }
+                    fixedPosition=position+kGainStep*fixedStep;
+                    ++fastSpans;
+                    continue;
+                }
+            }
+            if (fixed)unfix();
+            ++generalSpans;
+#endif
+            if (silent) {
                 // Keep the source cursor moving so a silent voice still drains its buffers.
                 std::array<float,2> skip{};
-                for (size_t frame=start;frame<end && !voice.holdInput;++frame)
-                    if (!Fetch(voice,skip))break;
+                for (size_t frame=start;frame<end && !hold;++frame)
+                    if (!Fetch(voice,cursor,skip,false))break;
                 continue;
             }
+            // The gain ramps from `from` to `to` over the block: frame k of n gets
+            // from+(to-from)*k/n. k counts in a float (exact), and for a whole block (n = 16)
+            // the division is the exact multiplication by 1/16; a shorter last block divides.
+            const size_t span=end-start;
+            const bool wholeBlock=span==kGainStep;
+            const float spanValue=wholeBlock ? static_cast<float>(kGainStep):static_cast<float>(span);
+            float step=0.0f;
             for (size_t frame=start;frame<end;++frame) {
                 std::array<float,2> input{};
-                if (!voice.holdInput) {
-                    if (!Fetch(voice,input)) { voice.lastInput={};break; }
-                    voice.lastInput=input;
-                } else input=voice.lastInput;
-                const float gain=from+(to-from)*static_cast<float>(frame-start+1)/static_cast<float>(end-start);
+                if (!hold) {
+                    if (!Fetch(voice,cursor,input,true)) { last={};break; }
+                    last=input;
+                } else input=last;
+                step+=1.0f;
+                const float gain=wholeBlock ? from+((to-from)*step)*(1.0f/static_cast<float>(kGainStep))
+                                            : from+(to-from)*step/spanValue;
                 float left=0.0f,right=0.0f;
-                for (size_t source=0;source<channels;++source) {
-                    left+=input[source]*mix.output[source][0];
-                    right+=input[source]*mix.output[source][1];
+                left+=input[0]*leftFrom0;
+                right+=input[0]*rightFrom0;
+                if (channels==2) {
+                    left+=input[1]*leftFrom1;
+                    right+=input[1]*rightFrom1;
                 }
                 output[frame*2]+=left*gain;
                 output[frame*2+1]+=right*gain;
             }
         }
+#if HP2_MIX_FAST_PATH
+        if (fixed)unfix();
+        hp2::mixerFastSpans.fetch_add(fastSpans,std::memory_order_relaxed);
+        hp2::mixerGeneralSpans.fetch_add(generalSpans,std::memory_order_relaxed);
+#endif
+        voice.position=cursor.position;
+        voice.lastInput=last;
     }
+#if HP2_MIX_FAST_PATH
+    // rsx_debug A: the general path's contributions for one fast span (the general loop
+    // above, from the shadow cursor, which this advances) against the fast path's (checked);
+    // the largest difference goes to hp2::mixerCheckWorstBits.
+    void CheckSpan(Voice& voice,SourceCursor& shadow,const float* checked,float from,float to,size_t channels,
+        float leftFrom0,float rightFrom0,float leftFrom1,float rightFrom1) noexcept
+    {
+        constexpr size_t kGainStep=hp2::audio::kMixSpanFrames;
+        float worst=0.0f,step=0.0f;
+        for (size_t frame=0;frame<kGainStep;++frame) {
+            std::array<float,2> input{};
+            if (!Fetch(voice,shadow,input,true)) { // a fast span ends inside the buffer
+                worst=HUGE_VALF;
+                break;
+            }
+            step+=1.0f;
+            const float gain=from+((to-from)*step)*(1.0f/static_cast<float>(kGainStep));
+            float left=input[0]*leftFrom0,right=input[0]*rightFrom0;
+            if (channels==2) {
+                left+=input[1]*leftFrom1;
+                right+=input[1]*rightFrom1;
+            }
+            worst=std::max(worst,std::max(std::fabs(left*gain-checked[frame*2]),std::fabs(right*gain-checked[frame*2+1])));
+        }
+        RecordWorst(hp2::mixerCheckWorstBits,worst);
+        hp2::mixerCheckedSpans.fetch_add(1,std::memory_order_relaxed);
+    }
+    // A float that is not negative orders as its bits do.
+    static void RecordWorst(std::atomic<uint32_t>& worst,float value) noexcept
+    {
+        uint32_t bits;
+        std::memcpy(&bits,&value,sizeof(bits));
+        uint32_t seen=worst.load(std::memory_order_relaxed);
+        while (bits>seen && !worst.compare_exchange_weak(seen,bits,std::memory_order_relaxed)) {}
+    }
+#endif
 
     // ------------------------------------------------------------ owner thread
     void destroy(Voice& voice)
     {
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         voice=Voice{};
     }
     Voice* find(const WorldAudioRequest& operation)
@@ -221,7 +481,7 @@ struct bSound::SoftwareDevice {
         const auto envelope=hp2::audio::CaptureVoiceEnvelope(operation);
         const int core=usesEffect(operation) ? static_cast<int>((&voice-voices.data())/24):-1;
         {
-            std::lock_guard<std::mutex> guard(lock);
+            std::lock_guard<DeviceLock> guard(lock);
             voice.active=true;
             voice.sample={operation.instance,operation.instanceGeneration};
             voice.envelope=hp2::audio::NativeEnvelope(envelope);
@@ -257,7 +517,7 @@ struct bSound::SoftwareDevice {
     {
         // The mixer reads the coefficients; publish them under the lock.
         auto mix=voice.mix;change(mix);
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         voice.mix=mix;
     }
     void pitch(Voice& voice,uint32_t frequency)
@@ -265,19 +525,19 @@ struct bSound::SoftwareDevice {
         const double ratio=static_cast<double>(frequency)/static_cast<double>(voice.rate);
         if (!(ratio>=1.0/kMaximumRatio) || ratio>kMaximumRatio)
             throw invalid("Authored sound pitch exceeds device range");
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         voice.step=static_cast<double>(frequency)/SoftwareOutputRate;
     }
     void submit(Voice& voice,std::shared_ptr<const hp2::audio::PcmWave> pcm,bool loop)
     {
         if (!pcm || pcm->sampleRate!=voice.rate || pcm->channels!=voice.mix.channels || pcm->samples.empty())
             throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"PCM buffer does not match its retained physical voice"};
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         voice.queued.push_back({std::move(pcm),loop});
     }
     size_t queuedCount(Voice& voice)
     {
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         return voice.queued.size();
     }
     static size_t cueOffset(const WorldAudioBank& bank,const WorldAudioCue& cue)
@@ -301,7 +561,7 @@ struct bSound::SoftwareDevice {
     {
         // Decode happens here, outside the lock; the mixer only sees finished buffers.
         while (voice.fileStream && !voice.fileEnd && queuedCount(voice)<3) {
-            auto chunk=voice.fileStream->Read();
+            auto chunk=[&] { HP2_PROFILE(hp2::kProfileAudioDecode);return voice.fileStream->Read(); }();
             voice.fileEnd=chunk.last;
             submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
         }
@@ -318,7 +578,11 @@ struct bSound::SoftwareDevice {
         if (!liveMovie(voice))return;
         while (queuedCount(voice)<3) {
             hp2::audio::PcmWave pcm;
-            if (!hp2::audio::ReadMoviePcmChunk(*voice.movieSource,voice.movieHistory,pcm))break;
+            const bool read=[&] {
+                HP2_PROFILE(hp2::kProfileAudioDecode);
+                return hp2::audio::ReadMoviePcmChunk(*voice.movieSource,voice.movieHistory,pcm);
+            }();
+            if (!read)break;
             submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(pcm)),false);
         }
     }
@@ -340,18 +604,19 @@ struct bSound::SoftwareDevice {
     }
     void observe(const WorldAudioRequest& operation)
     {
+        HP2_PROFILE(hp2::kProfileAudioObserve);
         bVoiceStatusSnapshot snapshot{};
         for (uint16_t id=0;id<voices.size();++id) {
             auto& voice=voices[id];if (!voice.active)continue;
             if (voice.releaseTail) {
                 bool done;
                 {
-                    std::lock_guard<std::mutex> guard(lock);
+                    std::lock_guard<DeviceLock> guard(lock);
                     done=voice.queued.empty() || voice.envelope.Silent();
                 }
                 if (done) {
                     if (voice.releaseAfterTail) { destroy(voice);continue; }
-                    std::lock_guard<std::mutex> guard(lock);
+                    std::lock_guard<DeviceLock> guard(lock);
                     voice.queued.clear();voice.position=0;voice.releaseTail=false;voice.holdInput=false;
                 }
                 snapshot[id]={voice.sample,voice.sequence,false,false,voice.mix.channels};
@@ -406,7 +671,7 @@ struct bSound::SoftwareDevice {
     }
     void keyOn(Voice& voice)
     {
-        std::lock_guard<std::mutex> guard(lock);
+        std::lock_guard<DeviceLock> guard(lock);
         voice.envelope.KeyOn(outputFrames);voice.holdInput=false;voice.lastInput={};
         voice.started=true;voice.paused=false;voice.releaseTail=false;voice.releaseAfterTail=false;
     }
@@ -462,7 +727,10 @@ struct bSound::SoftwareDevice {
                 const auto bank=banks.find(operation.bank);
                 if (bank==banks.end() || !operation.cue)
                     throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Sample bank is not physically loaded"};
-                auto pcm=bank->second.Acquire(cueOffset(*operation.bank,*operation.cue));
+                auto pcm=[&] {
+                    HP2_PROFILE(hp2::kProfileAudioDecode);
+                    return bank->second.Acquire(cueOffset(*operation.bank,*operation.cue));
+                }();
                 voice=&allocate(operation,pcm->sampleRate,pcm->channels);
                 submit(*voice,std::move(pcm),hp2::audio::GetLoop(operation.cue->metadata[0x21])!=0);
             } else if (!voice || !voice->opened) {
@@ -487,7 +755,10 @@ struct bSound::SoftwareDevice {
             if (operation.kind==WORLD_AUDIO_OPEN_STREAM && operation.instance &&
                 operation.instance->completionKind==WORLD_AUDIO_COMPLETION_JUKEBOX) {
                 // Music: a bounded file cursor, decoded chunk by chunk on this thread.
-                auto prepared=hp2::audio::PrepareJukeboxStream(hp2::audio::CaptureStreamDecodeRange(operation));
+                auto prepared=[&] {
+                    HP2_PROFILE(hp2::kProfileAudioDecode);
+                    return hp2::audio::PrepareJukeboxStream(hp2::audio::CaptureStreamDecodeRange(operation));
+                }();
                 auto& chunk=prepared.first;
                 auto& voice=allocate(operation,chunk.pcm.sampleRate,chunk.pcm.channels);
                 voice.fileStream=std::move(prepared.stream);voice.fileEnd=chunk.last;
@@ -495,7 +766,10 @@ struct bSound::SoftwareDevice {
                 voice.opened=true;voice.sequence=operation.sequence;
                 return;
             }
-            auto pcm=hp2::audio::DecodeSoundStreamRange(operation);
+            auto pcm=[&] {
+                HP2_PROFILE(hp2::kProfileAudioDecode);
+                return hp2::audio::DecodeSoundStreamRange(operation);
+            }();
             Voice* voice=find(operation);
             const size_t queuedBuffers=voice ? queuedCount(*voice):0;
             const bool append=operation.kind!=WORLD_AUDIO_OPEN_STREAM && voice &&
@@ -528,7 +802,7 @@ struct bSound::SoftwareDevice {
             }
             bool tail;
             {
-                std::lock_guard<std::mutex> guard(lock);
+                std::lock_guard<DeviceLock> guard(lock);
                 tail=voice->started && !voice->paused && !voice->queued.empty();
                 if (tail) {
                     // Resident voices key off into their authored release; a stream stop
@@ -544,7 +818,7 @@ struct bSound::SoftwareDevice {
             voice->opened=false;voice->movieSource=nullptr;voice->movieHistory={};
             voice->fileStream.reset();voice->fileEnd=false;
             if (operation.releaseDeviceVoice) {
-                if (tail) { std::lock_guard<std::mutex> guard(lock);voice->sample={}; }
+                if (tail) { std::lock_guard<DeviceLock> guard(lock);voice->sample={}; }
                 else destroy(*voice);
             }
             required(library.Voices().CompleteStop(operation),"Matched stopped voice identity was rejected");
@@ -563,7 +837,7 @@ struct bSound::SoftwareDevice {
         }
         case WORLD_AUDIO_SET_PAUSED: {
             auto& voice=requireVoice(operation);
-            std::lock_guard<std::mutex> guard(lock);
+            std::lock_guard<DeviceLock> guard(lock);
             voice.paused=operation.parameterValue!=0.0f;
             return;
         }
@@ -606,8 +880,12 @@ struct bSound::SoftwareDevice {
             return result;
         };
         try {
-            for (auto& voice:voices)if (voice.active && !voice.releaseTail)refillFile(voice);
+            {
+                HP2_PROFILE(hp2::kProfileAudioRefill);
+                for (auto& voice:voices)if (voice.active && !voice.releaseTail)refillFile(voice);
+            }
             const auto result=commands.Pump(queue,maximum,[&](const WorldAudioRequest& operation) {
+                HP2_COUNT(hp2::kCountAudioRequests,1);
                 using Applied=hp2::audio::NativeAudioApply;
                 if (operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP)
                     return Applied::Cancelled;
@@ -678,7 +956,7 @@ bool bSound::TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& fr
     std::lock_guard<std::mutex> lifetime(g_lifetime);
     if (!softwareDevice_)return false;
     auto& device=*softwareDevice_;
-    std::lock_guard<std::mutex> guard(device.lock);
+    std::lock_guard<DeviceLock> guard(device.lock);
     voices=device.maximumVoices;peak=device.peak;frames=device.outputFrames;
     device.maximumVoices=0;device.peak=0.0f;
     return true;
@@ -689,14 +967,20 @@ std::string bSound::DescribeSoftwareVoices() const
     std::lock_guard<std::mutex> lifetime(g_lifetime);
     if (!softwareDevice_)return "closed";
     auto& device=*softwareDevice_;
-    std::lock_guard<std::mutex> guard(device.lock);
+    std::lock_guard<DeviceLock> guard(device.lock);
     std::string text="master="+std::to_string(device.masterGain);
     for (size_t index=0;index<device.voices.size();++index) {
         const auto& voice=device.voices[index];
         if (!voice.active)continue;
+        // The peak of the front buffer's first 4096 samples: a whole engine loop or stream
+        // chunk, for every voice, under the device lock, held up the mixer and the frame.
         int maximum=0;
-        if (!voice.queued.empty())
-            for (const auto sample:voice.queued.front().pcm->samples)maximum=std::max(maximum,std::abs(static_cast<int>(sample)));
+        if (!voice.queued.empty()) {
+            const auto& samples=voice.queued.front().pcm->samples;
+            const size_t scanned=std::min<size_t>(samples.size(),4096);
+            for (size_t index=0;index<scanned;++index)
+                maximum=std::max(maximum,std::abs(static_cast<int>(samples[index])));
+        }
         char entry[200];
         std::snprintf(entry,sizeof(entry)," v%zu{st=%d pa=%d mu=%d env=%u/%d mix=%.3f,%.3f,%.3f,%.3f vol=%u q=%zu max=%d pos=%.0f step=%.3f}",
             index,voice.started,voice.paused,voice.muted,static_cast<unsigned>(voice.envelope.Level()),
@@ -711,7 +995,7 @@ std::string bSound::DescribeSoftwareVoices() const
 void bSound::SetSoftwareMasterVolume(float gain) noexcept
 {
     if (!softwareDevice_ || !std::isfinite(gain))return;
-    std::lock_guard<std::mutex> guard(softwareDevice_->lock);
+    std::lock_guard<DeviceLock> guard(softwareDevice_->lock);
     softwareDevice_->masterGain=std::clamp(gain,0.0f,1.0f);
 }
 

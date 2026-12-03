@@ -11,6 +11,7 @@
 #include "indep/inc/Car.hpp"
 #include "indep/inc/Pursuit.hpp"
 #include "indep/src/speech/mgr.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "Race.hpp"
 #include <limits.h>
 
@@ -383,6 +384,19 @@ static int32_t validRace(const RaceFrame* race)
 
 }
 
+// Test autopilot (hp2::testAutopilot): the finish-line takeover of raceFrameFinishParticipant, made
+// at the green light. A car whose AI driver cannot be built keeps a human driver.
+static WorldServicesResult raceEngageTestAutopilot(RaceCarEntry* entry, CarDriver* driver)
+{
+    const auto* movement = (const CarMovement*)entry->car->movement;
+    const auto* info = movement ? movement->bindings.info : nullptr;
+    if (!info) return WORLD_SERVICES_INVALID_BINDING;
+    if (carDriverChange(driver, entry->car, info->bodyCategory == 2 ? CAR_DRIVER_TRAFFIC : CAR_DRIVER_AI) == CAR_DRIVER_OK)
+        return WORLD_SERVICES_OK;
+    return carDriverChange(driver, entry->car, CAR_DRIVER_REAL) == CAR_DRIVER_OK ? WORLD_SERVICES_OK :
+        WORLD_SERVICES_OWNER_FAILURE;
+}
+
 WorldServicesResult raceFrameSetState(RaceFrame* race, int32_t state)
 
 {
@@ -413,6 +427,14 @@ WorldServicesResult raceFrameSetState(RaceFrame* race, int32_t state)
         CarDriver* driver = (CarDriver*)entry->car->controller;
 
         if (!driver) return fail(race, WORLD_SERVICES_INVALID_BINDING);
+
+        if (driver->kind == CAR_DRIVER_REAL && state == 4 && hp2::testAutopilot.load(std::memory_order_relaxed)) {
+
+            const WorldServicesResult engaged = raceEngageTestAutopilot(entry, driver);
+
+            if (engaged != WORLD_SERVICES_OK) return fail(race, engaged);
+
+        }
 
         if (driver->kind == CAR_DRIVER_REAL) {
 

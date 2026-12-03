@@ -87,6 +87,7 @@ public:
         LogEvent("audit.colors", line.c_str());
         if (residentCheck_) CheckResidents(frame, number);
         if (lodCheck_) CheckLod(frame, number);
+        if (buildCheck_) CheckBuildPaths(frame, number);
         // HP2_ORIGINAL_LOD=0/1: force NativeRenderSettings::originalLod from the next frame.
         if (const char* lod = std::getenv("HP2_ORIGINAL_LOD")) {
             auto settings = hp2::nativeRenderSettings();
@@ -185,6 +186,80 @@ private:
             line += part;
         }
         LogEvent("audit.lod", line.c_str());
+    }
+
+    // HP2_BUILD_CHECK=1: build the frame with two threads as the PS3 does, once with the
+    // current paths and once with DrawListOptions::legacyBuild (split by estimated cost, no
+    // strip prefetch, raster state computed for every command), and compare the results:
+    // batches, residents (with their transforms and lightings resolved, since the two splits
+    // share them differently), vertices, indices and the fog palette list.
+    bool buildCheck_{std::getenv("HP2_BUILD_CHECK") != nullptr};
+    hp2::render::DrawListBuilder currentBuilder_{true}, legacyBuilder_{true};
+    void CheckBuildPaths(const hp2::EcstasyFrame& frame, std::uint64_t number)
+    {
+        hp2::render::DrawListOptions options;
+        options.width = 1280;
+        options.height = 720;
+        options.residentSolidStrips = true;
+        options.textureLod = true;
+        auto legacy = options;
+        legacy.legacyBuild = true;
+        double seconds[2]{};
+        try {
+            for (int pass = 0; pass < 2; ++pass) {
+                const auto start = std::chrono::steady_clock::now();
+                (pass ? legacyBuilder_ : currentBuilder_).Build(frame, pass ? legacy : options);
+                seconds[pass] = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            }
+        } catch (const std::exception& error) {
+            LogEvent("audit.build_failed", error.what());
+            return;
+        }
+        const auto& a = currentBuilder_;
+        const auto& b = legacyBuilder_;
+        std::uint64_t batchMismatches = a.Batches().size() == b.Batches().size() ? 0 : 1;
+        for (std::size_t i = 0; i < a.Batches().size() && i < b.Batches().size(); ++i) {
+            auto x = a.Batches()[i], y = b.Batches()[i];
+            const bool same = x.resident == y.resident && x.firstIndex == y.firstIndex && x.indexCount == y.indexCount &&
+                x.sourceKind == y.sourceKind;
+            x.resident = y.resident = -1; // SameState compares non-resident batches only
+            if (!same || !x.SameState(y)) ++batchMismatches;
+        }
+        std::uint64_t residentMismatches = a.Residents().size() == b.Residents().size() ? 0 : 1;
+        for (std::size_t i = 0; i < a.Residents().size() && i < b.Residents().size(); ++i) {
+            const auto& x = a.Residents()[i];
+            const auto& y = b.Residents()[i];
+            const auto& tx = a.ResidentTransforms()[x.transform];
+            const auto& ty = b.ResidentTransforms()[y.transform];
+            const auto& lx = a.ResidentLightings()[x.lighting];
+            const auto& ly = b.ResidentLightings()[y.lighting];
+            if (x.strip != y.strip || x.revision != y.revision || x.command != y.command ||
+                x.indexOffset != y.indexOffset || x.indexCount != y.indexCount || x.alphaScale != y.alphaScale ||
+                x.scroll != y.scroll || x.reflection != y.reflection || x.reflectionColour != y.reflectionColour ||
+                x.reflectionAlphaScale != y.reflectionAlphaScale || std::memcmp(&tx, &ty, sizeof(tx)) != 0 ||
+                std::memcmp(&lx, &ly, sizeof(lx)) != 0)
+                ++residentMismatches;
+        }
+        const bool verticesEqual = a.Vertices().size() == b.Vertices().size() &&
+            std::memcmp(a.Vertices().data(), b.Vertices().data(), a.Vertices().size() * sizeof(hp2::render::DrawVertex)) == 0;
+        const bool indicesEqual = a.Indices() == b.Indices();
+        // The palette list against the scan of every batch the RSX device made before.
+        std::vector<const std::array<std::uint32_t, 256>*> scanned;
+        for (const auto& batch : b.Batches())
+            if (batch.depthPalette && std::find(scanned.begin(), scanned.end(), batch.depthPalette) == scanned.end())
+                scanned.push_back(batch.depthPalette);
+        const bool palettesEqual = a.DepthPalettes() == scanned && b.DepthPalettes() == scanned;
+        const bool missingEqual = a.MissingResidents() == b.MissingResidents();
+        char detail[400];
+        std::snprintf(detail, sizeof(detail),
+            "frame=%llu commands=%zu batches=%zu residents=%zu palettes=%zu batch_mismatches=%llu "
+            "resident_mismatches=%llu vertices_equal=%d indices_equal=%d palettes_equal=%d missing_equal=%d "
+            "current_ms=%.3f legacy_ms=%.3f",
+            static_cast<unsigned long long>(number), frame.Commands().size(), a.Batches().size(), a.Residents().size(),
+            scanned.size(), static_cast<unsigned long long>(batchMismatches),
+            static_cast<unsigned long long>(residentMismatches), verticesEqual ? 1 : 0, indicesEqual ? 1 : 0,
+            palettesEqual ? 1 : 0, missingEqual ? 1 : 0, seconds[0] * 1e3, seconds[1] * 1e3);
+        LogEvent("audit.build_paths", detail);
     }
 
     // HP2_RESIDENT_CHECK=1: build the frame again with resident solid strips and evaluate

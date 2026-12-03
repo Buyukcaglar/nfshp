@@ -14,6 +14,15 @@ if(PS3)
     # its own address table, so the shared TOC stays well under 64 KB. (This target has
     # no -mcmodel.)
     add_compile_options(-mminimal-toc)
+    # Link-time optimization: small functions inline across source files (vector, matrix and
+    # curve helpers, Require). Measured in run 82: per-unit costs within 1-2% of run 81's (strip
+    # capture and visibility, draw list, batch loop, mover step), so it is off by default.
+    option(HP2_PS3_LTO "PS3: link-time optimization (inlining across source files)" OFF)
+    if(HP2_PS3_LTO)
+        # No FP contraction anywhere then, not only in the game libraries: a game function
+        # inlined into the host's code must keep its separately rounded operations.
+        add_compile_options(-ffp-contract=off)
+    endif()
     # Diagnostic build: record the game thread's call chain (src/host/ps3/ps3_trace.cpp)
     # so a fault, which the retail kernel reports only as a vanished thread, can be located.
     option(HP2_PS3_FUNCTION_TRACE "Instrument function entry/exit on PS3" OFF)
@@ -424,7 +433,8 @@ if(PS3)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(HP2_RSX_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/rsx_shaders)
     set(HP2_RSX_SHADER_HEADERS)
-    foreach(shader hp2_v.vcg hp2_f.fcg hp2_fog_f.fcg)
+    foreach(shader hp2_v.vcg hp2_f.fcg hp2_fog_f.fcg hp2_lean_f.fcg hp2_mod0_f.fcg hp2_mod1_f.fcg hp2_mod2_f.fcg
+            hp2_part0_f.fcg hp2_part1_f.fcg hp2_part2_f.fcg hp2_fxaa_f.fcg)
         get_filename_component(stem ${shader} NAME_WE)
         get_filename_component(extension ${shader} EXT)
         if(extension STREQUAL ".vcg")
@@ -439,13 +449,32 @@ if(PS3)
             COMMAND $ENV{PS3DEV}/bin/cgcomp ${kind} ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader} ${blob}
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ps3/bin2header.py
                 ${blob} ${HP2_RSX_SHADER_DIR}/${stem}_program.h ${stem}_program
-            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader} tools/ps3/bin2header.py
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader}
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/hp2_mod_f.cgh
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/hp2_part_f.cgh tools/ps3/bin2header.py
             VERBATIM)
         list(APPEND HP2_RSX_SHADER_HEADERS ${HP2_RSX_SHADER_DIR}/${stem}_program.h)
     endforeach()
+    # SPU program (run 86): particle projection, built with the ps3toolchain's spu-gcc and
+    # embedded like the shaders. -ffp-contract=off: no fused operations (see particle_job.h).
+    set(HP2_SPU_PARTICLE_ELF ${HP2_RSX_SHADER_DIR}/particle_spu.elf)
+    add_custom_command(OUTPUT ${HP2_RSX_SHADER_DIR}/particle_spu_program.h
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${HP2_RSX_SHADER_DIR}
+        COMMAND $ENV{PS3DEV}/spu/bin/spu-gcc -O2 -Wall -Wextra -Werror -ffp-contract=off -mdual-nops -fmodulo-sched
+            -I$ENV{PS3DEV}/spu/include -o ${HP2_SPU_PARTICLE_ELF}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/particle_spu.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/digest_spu.c -L$ENV{PS3DEV}/spu/lib -lsputhread
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ps3/bin2header.py
+            ${HP2_SPU_PARTICLE_ELF} ${HP2_RSX_SHADER_DIR}/particle_spu_program.h hp2_particle_spu_program
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/particle_spu.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/digest_spu.c
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/spu_shared.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/render/common/draw_digest.h
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/particle_job.h tools/ps3/bin2header.py
+        VERBATIM)
     add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c
-        src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/render/rsx/rsx_device.cpp
-        ${HP2_RSX_SHADER_HEADERS})
+        src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/host/ps3/ps3_spu_particles.cpp
+        src/render/rsx/rsx_device.cpp ${HP2_RSX_SHADER_HEADERS} ${HP2_RSX_SHADER_DIR}/particle_spu_program.h)
     target_include_directories(NFSHP2PS3 PRIVATE ${HP2_RSX_SHADER_DIR})
     # newlib lacks C99 %zu/%td/%jd; src/host/ps3/ps3_printf.c rewrites them for every caller.
     target_link_options(NFSHP2PS3 PRIVATE
@@ -455,6 +484,15 @@ if(PS3)
         -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc)
     set_target_properties(NFSHP2PS3 PROPERTIES SUFFIX ".elf")
     target_compile_options(NFSHP2PS3 PRIVATE -Wall -Wextra -Werror)
+    if(HP2_PS3_LTO)
+        set_property(TARGET NFSHP2Core NFSHP2Engine NFSHP2PS3 PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
+        # The --wrap implementations (malloc and printf families) and sbrk stay ordinary objects.
+        set_source_files_properties(src/host/ps3/ps3_large_alloc.c src/host/ps3/ps3_printf.c
+            src/host/ps3/ps3_sbrk.c PROPERTIES COMPILE_OPTIONS -fno-lto)
+        # Code is generated at the link: the per-object TOC (see -mminimal-toc above) and the
+        # contraction rule must hold there too.
+        target_link_options(NFSHP2PS3 PRIVATE -mminimal-toc -ffp-contract=off)
+    endif()
     target_link_libraries(NFSHP2PS3 PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
         # libstdc++ decides whether threads exist from weak pthread symbols;

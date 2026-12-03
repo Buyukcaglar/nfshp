@@ -2,6 +2,7 @@
 #define NFSHP2_NATIVE_RENDER_SETTINGS_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -50,6 +51,21 @@ inline bool nativeEnvironmentFacesSupported=true;
 // limit). Faces that are due but not rendered stay pending and are taken in turn, so a
 // slow host refreshes the reflection gradually instead of rendering six extra views.
 inline std::uint32_t nativeEnvironmentFaceBudget=0;
+// Host setting: particles are culled on their centre only, as the PS2 did (PAL), instead of
+// also keeping the quads whose centre is off screen but which still overlap it (the PC
+// renderer clips those to the screen). Near the camera such quads are the largest (up to
+// the authored 512-pixel cap scaled to the display), and in tyre smoke or dust the RSX
+// cannot fill them; the PS3 renderer's rsx_debug c keeps them (an A/B). Atomic: that
+// renderer sets it from its own thread.
+#if defined(__PPU__)
+inline std::atomic<bool> nativeParticleCenterCull{true};
+#else
+inline std::atomic<bool> nativeParticleCenterCull{false};
+#endif
+// Host A/B switch (PS3 rsx_debug j): the scene jobs run on the calling thread only
+// (NativeSceneEffectiveHardwareConcurrency reports one processor). Atomic: the PS3
+// renderer sets it from its own thread.
+inline std::atomic<bool> nativeSceneSerialJobs{false};
 inline float nativeViewDistanceScale(std::int32_t viewId) noexcept
 {
     return viewId==3 ? nativeRenderSettings().mirrorDistanceScale :

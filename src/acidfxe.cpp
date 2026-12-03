@@ -1,5 +1,7 @@
 #include <exception>
 #include "indep/inc/AcidFX.hpp"
+#include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeParticleOffload.hpp"
 #include "indep/inc/Car.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/eMath.hpp"
@@ -73,43 +75,95 @@ float dragAcceleration(float velocity, float drag)
     return signedDrag * square;
 }
 
-void advanceParticle(WorldParticle& particle, const WorldParticleDefinition& definition,
-                     const CarMovement* car, float elapsed, int32_t ticks)
+// The particle step. Since run 81 its group's constants are worked out once per group instead
+// of for every particle, with the same operations in the same order, so the results are the
+// same bit for bit (compared with the old step on about 3 million particle steps). The PPU
+// makes a float of an integer by storing the integer and loading it back (a load-hit-store
+// stall each, five a particle); the byte and 16-bit fields here come from tables instead,
+// which hold exactly the same floats (a 16-bit value as the exact sum of its high and low
+// bytes' floats).
+struct ParticleFloatTables {
+    float signedByte[256];   // static_cast<float>(int8_t(index))
+    float unsignedByte[256]; // static_cast<float>(index)
+    float highByte[256];     // static_cast<float>(index * 256)
+};
+
+constexpr ParticleFloatTables MakeParticleFloatTables()
+{
+    ParticleFloatTables tables{};
+    for (int index = 0; index < 256; ++index) {
+        tables.signedByte[index] = static_cast<float>(index < 128 ? index : index - 256);
+        tables.unsignedByte[index] = static_cast<float>(index);
+        tables.highByte[index] = static_cast<float>(index * 256);
+    }
+    return tables;
+}
+
+constexpr ParticleFloatTables kParticleFloats = MakeParticleFloatTables();
+
+struct ParticleGroupConstants {
+    bool animated;
+    int32_t period;
+    uint32_t cellMask;
+    float drag;
+    float gravity;
+    bool follows;
+    float follow[3];
+};
+
+ParticleGroupConstants particleGroupConstants(const WorldParticleDefinition& definition,
+                                              const CarMovement* car, float elapsed)
+{
+    ParticleGroupConstants constants{};
+    constants.animated = definition.animationRate != 0;
+    if (constants.animated) {
+        const float periodValue = 1024.0f * (1.0f / static_cast<float>(definition.animationRate));
+        constants.period = convertFloatToInt32(periodValue);
+        const uint32_t cells = (1u << static_cast<uint8_t>(definition.atlasWidthPower)) <<
+            static_cast<uint8_t>(definition.atlasHeightPower);
+        constants.cellMask = cells - 1u;
+    }
+    constants.drag = definition.drag;
+    constants.gravity = definition.gravity;
+    constants.follows = definition.followsCar && car && definition.carMotionScale > 0.0f;
+    if (constants.follows) {
+        const VehicleState& state = *car->bindings.state;
+        for (size_t axis = 0; axis < 3; ++axis) constants.follow[axis] = elapsed * state.velocity[axis];
+    }
+    return constants;
+}
+
+void advanceParticleGrouped(WorldParticle& particle, const ParticleGroupConstants& constants,
+                            float elapsed, int32_t ticks)
 {
     const int32_t previousTicks = particle.remainingTicks;
     const int32_t remainingTicks = previousTicks - ticks;
-    if (definition.animationRate != 0) {
-        const float periodValue = 1024.0f * (1.0f / static_cast<float>(definition.animationRate));
-        const int32_t period = convertFloatToInt32(periodValue);
-        const uint32_t cells = (1u << static_cast<uint8_t>(definition.atlasWidthPower)) <<
-            static_cast<uint8_t>(definition.atlasHeightPower);
-        const int32_t frames = previousTicks / period - remainingTicks / period;
+    if (constants.animated) {
+        const int32_t frames = previousTicks / constants.period - remainingTicks / constants.period;
         particle.atlasFrame = static_cast<uint8_t>((static_cast<uint32_t>(particle.atlasFrame) +
-            static_cast<uint32_t>(frames)) & (cells - 1u));
+            static_cast<uint32_t>(frames)) & constants.cellMask);
     }
-    const float magnitude = static_cast<float>(particle.speed) * 0.0078125f;
+    const unsigned speedBits = particle.speed;
+    const float speedValue = kParticleFloats.highByte[speedBits >> 8] + kParticleFloats.unsignedByte[speedBits & 255u];
+    const float magnitude = speedValue * 0.0078125f;
     const float directionScale = magnitude * 0.007874015718698502f;
-    const float oldX = static_cast<float>(particle.direction[0]) * directionScale;
-    const float oldY = static_cast<float>(particle.direction[1]) * directionScale;
-    const float oldZ = static_cast<float>(particle.direction[2]) * directionScale;
-    const float deltaX = dragAcceleration(oldX, definition.drag) * elapsed;
-    const float deltaY = dragAcceleration(oldY, definition.drag) * elapsed;
-    const float deltaZ = (-definition.gravity + dragAcceleration(oldZ, definition.drag)) * elapsed;
+    const float oldX = kParticleFloats.signedByte[static_cast<uint8_t>(particle.direction[0])] * directionScale;
+    const float oldY = kParticleFloats.signedByte[static_cast<uint8_t>(particle.direction[1])] * directionScale;
+    const float oldZ = kParticleFloats.signedByte[static_cast<uint8_t>(particle.direction[2])] * directionScale;
+    const float deltaX = dragAcceleration(oldX, constants.drag) * elapsed;
+    const float deltaY = dragAcceleration(oldY, constants.drag) * elapsed;
+    const float deltaZ = (-constants.gravity + dragAcceleration(oldZ, constants.drag)) * elapsed;
     const float x = oldX + deltaX;
     const float y = oldY + deltaY;
     const float z = oldZ + deltaZ;
     particle.position[0] = particle.position[0] + x * elapsed;
     particle.position[1] = particle.position[1] + y * elapsed;
     particle.position[2] = particle.position[2] + z * elapsed;
-    if (definition.followsCar && car && definition.carMotionScale > 0.0f) {
-        const float influence = static_cast<float>(particle.carMotionScale) * 0.003921568859368563f;
-        const VehicleState& state = *car->bindings.state;
-        const float followX = elapsed * state.velocity[0];
-        const float followY = elapsed * state.velocity[1];
-        const float followZ = elapsed * state.velocity[2];
-        particle.position[0] = particle.position[0] + followX * influence;
-        particle.position[1] = particle.position[1] + followY * influence;
-        particle.position[2] = particle.position[2] + followZ * influence;
+    if (constants.follows) {
+        const float influence = kParticleFloats.unsignedByte[particle.carMotionScale] * 0.003921568859368563f;
+        particle.position[0] = particle.position[0] + constants.follow[0] * influence;
+        particle.position[1] = particle.position[1] + constants.follow[1] * influence;
+        particle.position[2] = particle.position[2] + constants.follow[2] * influence;
     }
     const float speed = std::sqrt((x * x + y * y) + z * z);
     const float reciprocal = finiteRatio(1.0f, speed);
@@ -121,6 +175,44 @@ void advanceParticle(WorldParticle& particle, const WorldParticleDefinition& def
     particle.direction[0] = wrapByte(convertFloatToInt32(normalX * 127.0f));
     particle.direction[1] = wrapByte(convertFloatToInt32(normalY * 127.0f));
     particle.direction[2] = wrapByte(convertFloatToInt32(normalZ * 127.0f));
+}
+
+// For the particle projection (since run 84). Each gives exactly the float of what it replaced,
+// for every input (checked over all 2^32 floats and all 16-bit integers on the PC, and quad by
+// quad against the old projection on the PS3: no difference in 852,900 particles). The PPU has
+// no instruction for floor or trunc (no frim, friz): the library's floorf goes through modff and
+// moves the value through memory both ways (load-hit-store stalls), and the projection took up
+// to ten a particle; an integer becomes a float, or a float an integer, through memory too.
+inline float floorExact(float value)
+{
+    constexpr float big = 8388608.0f; // 2^23: from here on every float is an integer
+    if (!(std::fabs(value) < big) || value == 0.0f) return value; // NaN, infinities, integers, signed zeros
+    const float nearest = value > 0.0f ? (value + big) - big : (value - big) + big;
+    return nearest > value ? nearest - 1.0f : nearest;
+}
+
+inline float truncExact(float value)
+{
+    return value < 0.0f ? -floorExact(-value) : floorExact(value);
+}
+
+// static_cast<float>(convertFloatToInt32(value)); + 0.0f because that round trip gives +0 for
+// -1 < value <= -0, where trunc keeps the sign.
+inline float floatOfTruncatedInt32(float value)
+{
+    return std::fabs(value) < 2147483648.0f ? truncExact(value) + 0.0f
+                                            : static_cast<float>(convertFloatToInt32(value));
+}
+
+inline float floatOfInt16(int16_t value)
+{
+    const auto bits = static_cast<uint16_t>(value);
+    return kParticleFloats.signedByte[bits >> 8] * 256.0f + kParticleFloats.unsignedByte[bits & 255u];
+}
+
+inline float floatOfUint16(uint16_t value)
+{
+    return kParticleFloats.highByte[value >> 8] + kParticleFloats.unsignedByte[value & 255u];
 }
 
 } // namespace
@@ -338,6 +430,7 @@ WorldServicesResult worldParticlesTriggerEmitter(WorldParticleSystem* system,
         if (life > 60.0f) life = 60.0f;
         if (!emitter->suppressParticles) {
             if (WorldParticle* particle = acquireParticle(*system, *group)) {
+                HP2_COUNT(hp2::kCountParticlesSpawned, 1);
                 for (size_t axis = 0; axis < 3; ++axis) {
                     particle->position[axis] = position[axis];
                     particle->direction[axis] = wrapByte(convertFloatToInt32(direction[axis] * 127.0f));
@@ -456,6 +549,15 @@ void worldParticlesKillAllActiveEffects(WorldParticleSystem* system)
         worldParticlesDisposeGroup(system, system->firstGroup);
 }
 
+namespace {
+// The live particles gathered for the host's step (NativeParticleOffload.hpp): the pool holds
+// 2,400 particles and 600 groups; more than these are stepped here.
+constexpr std::size_t kStepRecords = 4096, kStepGroups = 1024;
+alignas(128) hp2::NativeParticleStepRecord g_stepRecords[kStepRecords];
+alignas(128) hp2::NativeParticleStepGroup g_stepGroups[kStepGroups];
+WorldParticle* g_stepParticles[kStepRecords];
+} // namespace
+
 WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float elapsed)
 {
     if (!system || !system->randomState || !system->cameras)
@@ -463,6 +565,8 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
     const auto started = std::chrono::steady_clock::now();
     const int32_t ticks = convertFloatToInt32(elapsed * 1024.0f);
     worldParticlesUpdateInterestPoints(system);
+  {
+    HP2_PROFILE(hp2::kProfileParticleSpawn);
     ChopperEffectInstance* emitter = system->firstEmitter;
     while (emitter) {
         ChopperEffectInstance* next = emitter->autoNext;
@@ -503,20 +607,166 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
             !worldParticleHermiteBasis(definition->sizeRotationCurve, sizeRotation, knots))
             return system->result = WORLD_SERVICES_OWNER_FAILURE;
     }
+  }
+    std::uint64_t advanced = 0;
+    // Since run 107 a host may step the live particles (NativeParticleOffload.hpp; the PS3's
+    // SPUs): the walk below still retires the dead ones and disposes of empty groups, in
+    // order, and gathers the live ones instead of stepping them; a particle's step reads and
+    // writes that particle alone, so stepping them after the walk gives the same state.
+    const auto stepper = hp2::nativeParticleStepper.load(std::memory_order_relaxed);
+    const bool gathering = stepper && !hp2::TestActive(hp2::kTestPpuParticleStep) &&
+        system->particleCount >= hp2::nativeParticleStepperMinimum.load(std::memory_order_relaxed);
+    std::size_t gathered = 0, gatheredGroups = 0;
+    const auto stepTicks = []() -> std::uint64_t {
+#if defined(__powerpc__) || defined(__PPC__)
+        return __builtin_ppc_get_timebase();
+#else
+        return 0;
+#endif
+    };
+    const std::uint64_t walkStart = gathering ? stepTicks() : 0;
     WorldParticleGroup* group = system->firstGroup;
     while (group) {
         WorldParticleGroup* next = group->next;
         WorldParticle* particle = group->first;
+        // Worked out at the group's first live particle (the definition is read only then, as before).
+        ParticleGroupConstants constants{};
+        bool constantsReady = false;
+        bool gatherGroup = false;
         while (particle) {
             WorldParticle* following = particle->next;
+            if (following) __builtin_prefetch(following); // the next particle's line, during this one
             if (static_cast<int32_t>(particle->remainingTicks) - ticks <= 0)
                 removeParticle(*system, *group, *particle);
-            else advanceParticle(*particle, *group->definition, group->car, elapsed, ticks);
+            else {
+                if (!constantsReady) {
+                    constants = particleGroupConstants(*group->definition, group->car, elapsed);
+                    constantsReady = true;
+                    // A zero animation period divides by zero: such a group stays here.
+                    gatherGroup = gathering && gatheredGroups < kStepGroups && !(constants.animated && constants.period == 0);
+                    if (gatherGroup) {
+                        auto& target = g_stepGroups[gatheredGroups++];
+                        target.animated = constants.animated ? 1u : 0u;
+                        target.period = constants.period;
+                        target.cellMask = constants.cellMask;
+                        target.follows = constants.follows ? 1u : 0u;
+                        target.drag = constants.drag;
+                        target.gravity = constants.gravity;
+                        target.follow[0] = constants.follow[0];
+                        target.follow[1] = constants.follow[1];
+                        target.follow[2] = constants.follow[2];
+                    }
+                }
+                if (gatherGroup && gathered < kStepRecords) {
+                    auto& record = g_stepRecords[gathered];
+                    record.position[0] = particle->position[0];
+                    record.position[1] = particle->position[1];
+                    record.position[2] = particle->position[2];
+                    record.remainingTicks = particle->remainingTicks;
+                    record.speed = particle->speed;
+                    record.direction[0] = particle->direction[0];
+                    record.direction[1] = particle->direction[1];
+                    record.direction[2] = particle->direction[2];
+                    record.atlasFrame = particle->atlasFrame;
+                    record.carMotionScale = particle->carMotionScale;
+                    record.pad = 0;
+                    record.group = static_cast<std::uint16_t>(gatheredGroups - 1);
+                    g_stepParticles[gathered++] = particle;
+                } else {
+                    advanceParticleGrouped(*particle, constants, elapsed, ticks);
+                }
+                ++advanced;
+            }
             particle = following;
         }
         if (!group->first) worldParticlesDisposeGroup(system, group);
         group = next;
     }
+    if (gathered) {
+        const auto constantsOf = [](const hp2::NativeParticleStepGroup& source) {
+            ParticleGroupConstants constants{};
+            constants.animated = source.animated != 0;
+            constants.period = source.period;
+            constants.cellMask = source.cellMask;
+            constants.drag = source.drag;
+            constants.gravity = source.gravity;
+            constants.follows = source.follows != 0;
+            constants.follow[0] = source.follow[0];
+            constants.follow[1] = source.follow[1];
+            constants.follow[2] = source.follow[2];
+            return constants;
+        };
+        const bool checking = hp2::TestActive(hp2::kTestParticleStepCheck);
+        // The ranges this thread steps itself while the host's workers run (not in the check).
+        struct Help {
+            float elapsed;
+            int32_t ticks;
+            std::uint64_t count;
+        } helping{elapsed, ticks, 0};
+        const hp2::NativeParticleStepHelp help = [](void* context, std::size_t first, std::size_t count) {
+            auto& state = *static_cast<Help*>(context);
+            ParticleGroupConstants constants{};
+            std::uint32_t loaded = ~0u;
+            for (std::size_t index = first; index < first + count; ++index) {
+                auto& record = g_stepRecords[index];
+                if (index + 2 < first + count) __builtin_prefetch(g_stepParticles[index + 2], 1);
+                if (record.group != loaded) {
+                    const auto& source = g_stepGroups[record.group];
+                    loaded = record.group;
+                    constants.animated = source.animated != 0;
+                    constants.period = source.period;
+                    constants.cellMask = source.cellMask;
+                    constants.drag = source.drag;
+                    constants.gravity = source.gravity;
+                    constants.follows = source.follows != 0;
+                    constants.follow[0] = source.follow[0];
+                    constants.follow[1] = source.follow[1];
+                    constants.follow[2] = source.follow[2];
+                }
+                advanceParticleGrouped(*g_stepParticles[index], constants, state.elapsed, state.ticks);
+                record.pad = 1;
+            }
+            state.count += count;
+        };
+        const std::uint64_t runStart = stepTicks();
+        const bool stepped = stepper(g_stepRecords, gathered, g_stepGroups, gatheredGroups, elapsed, ticks,
+            checking ? nullptr : help, &helping);
+        HP2_COUNT(hp2::kCountSpuStepHelped, helping.count);
+        const std::uint64_t backStart = stepTicks();
+        (void)walkStart, (void)runStart, (void)backStart; // builds without the counters
+        HP2_COUNT(hp2::kCountSpuStepWalkTicks, runStart - walkStart);
+        HP2_COUNT(hp2::kCountSpuStepRunTicks, backStart - runStart);
+        if (stepped) HP2_COUNT(hp2::kCountSpuStepped, gathered);
+        else HP2_COUNT(hp2::kCountSpuStepFallbacks, 1);
+        for (std::size_t index = 0; index < gathered; ++index) {
+            WorldParticle& target = *g_stepParticles[index];
+            const auto& record = g_stepRecords[index];
+            if (record.pad) continue; // stepped by this thread during the host's run
+            if (index + 4 < gathered) __builtin_prefetch(g_stepParticles[index + 4], 1);
+            if (!stepped || checking) {
+                advanceParticleGrouped(target, constantsOf(g_stepGroups[record.group]), elapsed, ticks);
+                if (stepped &&
+                    (std::memcmp(target.position, record.position, sizeof(target.position)) != 0 ||
+                        target.remainingTicks != record.remainingTicks || target.speed != record.speed ||
+                        std::memcmp(target.direction, record.direction, sizeof(target.direction)) != 0 ||
+                        target.atlasFrame != record.atlasFrame))
+                    HP2_COUNT(hp2::kCountSpuStepMismatches, 1);
+                continue;
+            }
+            target.position[0] = record.position[0];
+            target.position[1] = record.position[1];
+            target.position[2] = record.position[2];
+            target.remainingTicks = record.remainingTicks;
+            target.speed = record.speed;
+            target.direction[0] = record.direction[0];
+            target.direction[1] = record.direction[1];
+            target.direction[2] = record.direction[2];
+            target.atlasFrame = record.atlasFrame;
+        }
+        HP2_COUNT(hp2::kCountSpuStepBackTicks, stepTicks() - backStart);
+    }
+    HP2_COUNT(hp2::kCountParticlesAdvanced, advanced);
+    (void)advanced;
     system->stepMilliseconds = std::chrono::duration<float, std::milli>(
         std::chrono::steady_clock::now() - started).count();
     return system->result = WORLD_SERVICES_OK;
@@ -1488,6 +1738,9 @@ void afxMatrixInverse(float output[16],const float input[16])
 // canonical. The PC renderer receives projected floating-point vertices;
 // no console screen-address or float-as-depth-word transport remains.
 #include "indep/inc/Texture.hpp"
+#include "indep/inc/NativeRenderSettings.hpp"
+#include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeParticleOffload.hpp"
 
 namespace hp2 {
 namespace {
@@ -1521,6 +1774,9 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
     // otherwise a growing nebula becomes a fixed512-pixel patch at4K.
     const bool nativeRaster=system.cameras && system.cameras->projection.nativeAspectCorrection &&
         (view.id==1 || view.id==2);
+    // Native views keep a quad whose centre is off screen while it still overlaps the screen,
+    // unless the host culls on the centre as PAL does (nativeParticleCenterCull).
+    const bool keepOffCenter=nativeRaster && !nativeParticleCenterCull.load(std::memory_order_relaxed);
     float particlePixelScale=1.0f;
     if(nativeRaster) {
         Require(std::isfinite(view.pixelScale) && view.pixelScale>0.0f &&
@@ -1543,6 +1799,8 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
         Require(texture && texture->pixels.Data(),"Particle definition points to an unretained texture");
         return descriptor;
     };
+    // Since run 84 without library floor and trunc calls or integer-float conversions through
+    // memory (floorExact and the others above): the same floats, 16% less time (fx_jobs).
     const auto projectGroup=[&](const WorldParticleGroup& group,std::vector<EcstasyParticleQuad>& quads,
         WorldParticleRenderSummary& stats) {
         const auto& definition=*group.definition;
@@ -1560,7 +1818,7 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
         for(const auto* particle=group.first;particle;particle=particle->next) {
             ++stats.particles;
             if(!particle->occupied)throw std::runtime_error("Particle list contains a retired particle");
-            const float age=1.0f-(static_cast<float>(particle->remainingTicks)*0.0009765625f)*inverseLifetime;
+            const float age=1.0f-(floatOfInt16(particle->remainingTicks)*0.0009765625f)*inverseLifetime;
             const float point[4]={particle->position[0],particle->position[1],particle->position[2],1.0f};
             float clip[4];
             eMulVector4(clip,view.matrices.worldToClip,point);
@@ -1568,7 +1826,7 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
                 ++stats.centerClipped;continue;
             }
             const bool centerOutside=std::fabs(clip[0])>clip[3] || std::fabs(clip[1])>clip[3];
-            if(centerOutside && !nativeRaster) {++stats.centerClipped;continue;}
+            if(centerOutside && !keepOffCenter) {++stats.centerClipped;continue;}
             float camera[4],size[4];
             eMulVector4(camera,view.matrices.worldToView,point);
             worldParticleHermiteEvaluate(size,definition.sizeRotationCurve,age);
@@ -1587,26 +1845,29 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
             // Pixel-centre snapping is an authored visual convention. Work
             // around the native viewport centre, without the GS2048 bias,
             // unsigned12.4 wrapping, or integer bits carried in float Z.
-            const float centerX=std::floor((clip[0]/clip[3])*scaleX);
-            const float centerY=std::floor((clip[1]/clip[3])*scaleY);
+            const float centerX=floorExact((clip[0]/clip[3])*scaleX);
+            const float centerY=floorExact((clip[1]/clip[3])*scaleY);
             quad.depth=depthRange[0]+(depthRange[1]-depthRange[0])*(z+1.0f)*0.5f;
             if(rotation==0) {
-                const float halfX=std::trunc(pixels*8.0f)*(1.0f/16.0f);
-                const float halfY=std::trunc(pixels*7.0f)*(1.0f/16.0f);
+                const float halfX=truncExact(pixels*8.0f)*(1.0f/16.0f);
+                const float halfY=truncExact(pixels*7.0f)*(1.0f/16.0f);
                 for(std::size_t i=0;i<4;++i) {
                     quad.clipXY[i][0]=(centerX+((i&1u) ? halfX:-halfX))/scaleX;
                     quad.clipXY[i][1]=(centerY+((i&2u) ? halfY:-halfY))/scaleY;
                 }
             } else {
-                float sine,cosine;motionAngleComponents(rotation,&sine,&cosine);
+                // motionAngleComponents, with the angle's float from the tables.
+                const float radians=floatOfUint16(rotation)*0.0000958738019107841f;
+                const float cosine=motionSineRadians(radians+1.5707964897155762f);
+                const float sine=motionSineRadians(radians);
                 for(std::size_t i=0;i<4;++i) {
                     const float px=(i&1u) ? pixels:-pixels,py=(i&2u) ? pixels:-pixels;
                     // PAL1293DC..12946C: rotate, apply the authored X8/Y7
                     // proportions, then retain its sixteenth-pixel grid.
                     const float rotatedX=(cosine*px)+((-sine)*py);
                     const float rotatedY=(sine*px)+(cosine*py);
-                    quad.clipXY[i][0]=(std::floor(rotatedX*8.0f+centerX*16.0f)*(1.0f/16.0f))/scaleX;
-                    quad.clipXY[i][1]=(std::floor(rotatedY*7.0f+centerY*16.0f)*(1.0f/16.0f))/scaleY;
+                    quad.clipXY[i][0]=(floorExact(rotatedX*8.0f+centerX*16.0f)*(1.0f/16.0f))/scaleX;
+                    quad.clipXY[i][1]=(floorExact(rotatedY*7.0f+centerY*16.0f)*(1.0f/16.0f))/scaleY;
                 }
             }
             // PAL tests only the center. In the PC viewport Vulkan can clip
@@ -1621,19 +1882,142 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
                 if(outside) {++stats.centerClipped;continue;}
             }
             float color[4];worldParticleHermiteEvaluate(color,definition.colorCurve,age);
+            // Each lane is convertFloatToInt32(std::clamp(lane,0,255)) shifted into place: the four
+            // summed in a double (exact: integers below 2^32), then one conversion instead of four.
+            constexpr double laneWeights[4]={1.0,256.0,65536.0,16777216.0};
+            double packed=0.0;
             for(std::size_t lane=0;lane<4;++lane) {
                 if(!std::isfinite(color[lane]))throw std::runtime_error("Particle curve produced a nonfinite color");
-                const auto component=static_cast<std::uint32_t>(convertFloatToInt32(std::clamp(color[lane],0.0f,255.0f)));
-                quad.color|=component<<(lane*8);
+                packed+=static_cast<double>(floorExact(std::clamp(color[lane],0.0f,255.0f)))*laneWeights[lane];
             }
-            const float u=static_cast<float>(particle->atlasFrame&(width-1u))*du;
-            const float v=static_cast<float>((particle->atlasFrame>>widthPower)&(height-1u))*dv;
+            quad.color|=static_cast<std::uint32_t>(static_cast<std::int64_t>(packed));
+            const auto column=particle->atlasFrame&(width-1u),row=(particle->atlasFrame>>widthPower)&(height-1u);
+            const float u=kParticleFloats.unsignedByte[column]*du;
+            const float v=kParticleFloats.unsignedByte[row]*dv;
             quad.uv={{{u,v},{u+du,v},{u,v+dv},{u+du,v+dv}}};
-            depthSum=depthSum+static_cast<float>(convertFloatToInt32(camera[2]));
+            depthSum=depthSum+floatOfTruncatedInt32(camera[2]);
             quads.push_back(quad);++stats.drawnParticles;
         }
         return quads.empty() ? 0.0f:depthSum/static_cast<float>(quads.size());
     };
+
+    // Since run 86 the PS3 projects on its SPUs (NativeParticleOffload.hpp): the same groups,
+    // constants and results, attached in the same order. A view the host gives back is
+    // projected below as before.
+    const auto projector=nativeParticleProjector.load(std::memory_order_relaxed);
+    if(projector && system.particleCount>=nativeParticleProjectorMinimum.load(std::memory_order_relaxed) &&
+        !TestActive(kTestPpuParticles)) {
+        struct Offload {
+            const WorldParticleGroup* group;
+            const EditorMarkerTexture* descriptor;
+        };
+        static thread_local std::vector<Offload> offloads;
+        static thread_local std::vector<NativeParticleJobGroup> jobs;
+        offloads.clear();
+        jobs.clear();
+        for(const auto* group=system.firstGroup;group;group=group->next) {
+            const auto* descriptor=resolveGroup(group);
+            if(!descriptor)continue;
+            // projectGroup's constants, the same expressions.
+            const auto& definition=*group->definition;
+            const auto widthPower=static_cast<std::uint8_t>(definition.atlasWidthPower);
+            const auto heightPower=static_cast<std::uint8_t>(definition.atlasHeightPower);
+            Require(definition.atlasWidthPower>=0 && definition.atlasHeightPower>=0 &&
+                widthPower<=30 && heightPower<=30,"Particle atlas dimensions exceed their authored domain");
+            const auto width=std::uint32_t(1)<<widthPower,height=std::uint32_t(1)<<heightPower;
+            NativeParticleJobGroup job{};
+            job.first=group->first;
+            job.du=1.0f/static_cast<float>(width);
+            job.dv=1.0f/static_cast<float>(height);
+            job.inverseLifetime=1.0f/definition.lifetime;
+            const float sourceMaximum=definition.maximumPixelSize==0.0f ? 512.0f:definition.maximumPixelSize;
+            job.maximum=sourceMaximum*particlePixelScale;
+            job.interestDistance=definition.interestDistance;
+            job.widthPower=widthPower;
+            job.heightPower=heightPower;
+            job.sizeCurve=definition.sizeRotationCurve;
+            job.colorCurve=definition.colorCurve;
+            jobs.push_back(job);
+            offloads.push_back({group,descriptor});
+        }
+        NativeParticleJobView jobView{};
+        std::memcpy(jobView.worldToClip,view.matrices.worldToClip,sizeof(jobView.worldToClip));
+        std::memcpy(jobView.worldToView,view.matrices.worldToView,sizeof(jobView.worldToView));
+        jobView.pixelScale=view.pixelScale;
+        jobView.projection0=projection[0];
+        jobView.projection5=projection[5];
+        jobView.projection11=projection[11];
+        jobView.projection15=projection[15];
+        jobView.depth0=depthRange[0];
+        jobView.depth1=depthRange[1];
+        jobView.keepOffCenter=keepOffCenter;
+        struct Sink {
+            WorldParticleRenderSummary& result;
+            EcstasyFrame& frame;
+            const CarCinematicScreen& view;
+            decltype(projectGroup)& project;
+            bool check;
+            std::vector<EcstasyParticleQuad> checked;
+            static void Take(void* context,std::size_t index,const NativeParticleJobResult& group) {
+                auto& sink=*static_cast<Sink*>(context);
+                const auto& offload=offloads[index];
+                const EcstasyParticleSpan* spans=group.spans;
+                std::size_t spanCount=group.spanCount;
+                std::size_t count=group.count;
+                float depth=group.depth;
+                EcstasyParticleSpan checkedSpan;
+                WorldParticleRenderSummary stats;
+                stats.particles=group.particles;
+                stats.drawnParticles=group.count;
+                stats.centerClipped=group.centerClipped;
+                stats.sizeClipped=group.sizeClipped;
+                stats.distanceClipped=group.distanceClipped;
+                if(sink.check) {
+                    // The PPU's own projection, compared bit for bit and drawn.
+                    WorldParticleRenderSummary own;
+                    const float ownDepth=sink.project(*offload.group,sink.checked,own);
+                    bool same=own.particles==stats.particles && own.drawnParticles==stats.drawnParticles &&
+                        own.centerClipped==stats.centerClipped && own.sizeClipped==stats.sizeClipped &&
+                        own.distanceClipped==stats.distanceClipped && sink.checked.size()==count &&
+                        std::memcmp(&ownDepth,&depth,sizeof(depth))==0;
+                    std::size_t at=0;
+                    for(std::size_t piece=0;same && piece<spanCount;++piece) {
+                        same=at+spans[piece].count<=sink.checked.size() && (spans[piece].count==0 ||
+                            std::memcmp(sink.checked.data()+at,spans[piece].quads,
+                                spans[piece].count*sizeof(EcstasyParticleQuad))==0);
+                        at+=spans[piece].count;
+                    }
+                    if(!same)HP2_COUNT(kCountSpuMismatches,1);
+                    checkedSpan={sink.checked.data(),sink.checked.size()};
+                    spans=&checkedSpan;spanCount=1;count=sink.checked.size();depth=ownDepth;stats=own;
+                }
+                sink.result.particles+=stats.particles;
+                sink.result.drawnParticles+=stats.drawnParticles;
+                sink.result.centerClipped+=stats.centerClipped;
+                sink.result.sizeClipped+=stats.sizeClipped;
+                sink.result.distanceClipped+=stats.distanceClipped;
+                if(!count)return;
+                HP2_PROFILE(kProfileParticleAttach);
+                sink.frame.AttachParticleGroup(spans,spanCount,*offload.descriptor,sink.view,depth);
+                ++sink.result.drawnGroups;
+            }
+        } sink{result,frame,view,projectGroup,TestActive(kTestParticleCheck),{}};
+        bool projected;
+        {
+            HP2_PROFILE(kProfileParticleJobs);
+            HP2_COUNT(kCountParticleJobs,1);
+            projected=projector(jobView,jobs.data(),jobs.size(),&Sink::Take,&sink);
+        }
+        if(projected) {
+            HP2_COUNT(kCountSpuGroups,jobs.size());
+            HP2_COUNT(kCountParticles,result.particles);
+            HP2_COUNT(kCountParticlesDrawn,result.drawnParticles);
+            HP2_COUNT(kCountParticleGroups,result.groups);
+            return result;
+        }
+        HP2_COUNT(kCountSpuFallbacks,1);
+        result={};
+    }
 
     // Projection uses only immutable simulation and camera inputs. The
     // owner resolves textures before dispatch and submits results in the
@@ -1664,13 +2048,18 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
         // Slots past this frame's groups give their storage back.
         for(std::size_t index=inputs.size();index<projected.size();++index)
             if(projected[index].quads.capacity())std::vector<EcstasyParticleQuad>().swap(projected[index].quads);
-        RunNativeSceneJobs(inputs.size(),[&](std::size_t index) {
-            auto& output=projected[index];
-            output.stats={};
-            output.depth=projectGroup(*inputs[index].group,output.quads,output.stats);
-            // A slot keeps at most a few times what this group used.
-            if(output.quads.capacity()>output.quads.size()*4+64)output.quads.shrink_to_fit();
-        },8,workers);
+        {
+            HP2_PROFILE(kProfileParticleJobs);
+            HP2_COUNT(kCountParticleJobs,1);
+            RunNativeSceneJobs(inputs.size(),[&](std::size_t index) {
+                auto& output=projected[index];
+                output.stats={};
+                output.depth=projectGroup(*inputs[index].group,output.quads,output.stats);
+                // A slot keeps at most a few times what this group used.
+                if(output.quads.capacity()>output.quads.size()*4+64)output.quads.shrink_to_fit();
+            },8,workers);
+        }
+        HP2_PROFILE(kProfileParticleAttach);
         for(std::size_t index=0;index<inputs.size();++index) {
             const auto& output=projected[index];
             result.particles+=output.stats.particles;
@@ -1689,13 +2078,19 @@ WorldParticleRenderSummary RenderWorldParticles(const WorldParticleSystem& syste
             if(!descriptor)continue;
             const auto depth=projectGroup(*group,quads,result);
             if(quads.empty())continue;
-            frame.AttachParticleGroup(quads,*descriptor,view,depth);
+            {
+                HP2_PROFILE(kProfileParticleAttach);
+                frame.AttachParticleGroup(quads,*descriptor,view,depth);
+            }
             ++result.drawnGroups;
         }
     }
     // eAttachDirectData submits each group in source list order. Its single
     // average-depth alpha key is sorted with scenery and cars by the later
     // AttachAlphaPolys flush, without reordering this packet's own quads.
+    HP2_COUNT(kCountParticles,result.particles);
+    HP2_COUNT(kCountParticlesDrawn,result.drawnParticles);
+    HP2_COUNT(kCountParticleGroups,result.groups);
     return result;
 }
 } // namespace hp2

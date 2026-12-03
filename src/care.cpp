@@ -1,5 +1,6 @@
 #include "indep/inc/CarInfo.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
+#include "indep/inc/NativeProfile.hpp"
 
 #include "bware/inc/bWare.hpp"
 #include "indep/inc/Ecstasy.hpp"
@@ -1289,12 +1290,14 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
     transform[15]=1.0f;
     float toClip[16];eMulMatrix(toClip,transform,view.matrices.worldToClip);
     if (!ecstasyClassifyBounds(render.minimum,render.maximum,toClip))return 0;
+    HP2_COUNT(hp2::kCountCars,1);
     auto* nativeFrame=car ? car->Frame():nullptr;
     hp2::Require(!car || (nativeFrame && nativeFrame->movement &&
         nativeFrame->movement->bindings.owner==car && nativeFrame->movement->bindings.state &&
         nativeFrame->movement->bindings.controls && car->driverInfo),
         "Car light-state render lacks its actual frame/movement/selection owners");
     if(!frameInputs || !frameInputs->texturesUpdated) {
+        HP2_PROFILE(hp2::kProfileCarTextures);
         updateCarRenderSceneTextures(render,car,nativeFrame ? &nativeFrame->state:nullptr,
             car ? car->driverInfo->driverClass:0,
             nativeFrame ? nativeFrame->movement->bindings.controls:nullptr,render.bindings->scenario,worldFrames);
@@ -1350,10 +1353,12 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
         *render.bindings->applicationState:0;
     std::optional<hp2::LightContextBatch> localLightContexts;
     auto& lightStorage=frameInputs ? frameInputs->lightContexts:localLightContexts;
-    if(!lightStorage)lightStorage.emplace(render.textures->Lights());
+    const auto bodyLighting=[&] {
+        HP2_PROFILE(hp2::kProfileCarLights);
+        if(!lightStorage)lightStorage.emplace(render.textures->Lights());
+        return lightStorage->Setup(transform,frame.EnvironmentMatrix(),view.view->current.eye,view,applicationState);
+    }();
     auto& lightContexts=*lightStorage;
-    const auto bodyLighting=lightContexts.Setup(transform,
-        frame.EnvironmentMatrix(),view.view->current.eye,view,applicationState);
     const std::uint32_t environmentFlags=
         hp2::environmentMappingEnabled && pixels>=18 ? 0u:1u;
     const auto draw=[&](std::size_t slot,const float* matrix,std::uint32_t flags=0u,float alpha=1.0f) {
@@ -1363,13 +1368,17 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
         if(slot<4 || (slot>=16 && slot<=19))context=&bodyLighting;
         else if(slot>=4 && slot<=13) {
             // PAL122EE8..1233EC: each wheel/brake owns its final matrix.
+            HP2_PROFILE(hp2::kProfileCarLights);
             partLighting=lightContexts.Setup(matrix,
                 view.matrices.worldToView,view.view->current.eye,view,applicationState);
             context=&*partLighting;
         }
         return frame.RenderModel(render.models[slot],matrix,view,flags|sourceFlags,alpha,worldFrames,context);
     };
-    std::size_t submitted=renderCarLightFlares(render,car,view,frame,transform,worldFrames,lightFlags);
+    std::size_t submitted=[&] {
+        HP2_PROFILE(hp2::kProfileCarFlares);
+        return renderCarLightFlares(render,car,view,frame,transform,worldFrames,lightFlags);
+    }();
     // PAL121A84..121D10: use the same appearance/character owner, original
     // pixel thresholds, passenger-seat offset and front-facing detail rule.
     if(car && car->driverVisible && car->visual && car->driverInfo && view.id!=3 && !car->visual->replaySuppressed) {
@@ -1405,6 +1414,7 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
     const auto shadowLod=distanceScale>1.0f ?
         std::min(lod,carRenderNativeDetailLod(render.models.data(),visibilityPixels)):lod;
     {
+        HP2_PROFILE(hp2::kProfileCarShadows);
         const auto* movement=car ? car->Movement():nullptr;
         const auto* terrain=movement && movement->bindings.environment ?
             movement->bindings.environment->contact.terrain:nullptr;
@@ -1435,8 +1445,11 @@ std::size_t renderCarAppearanceScene(CarAppearance& render,Car* car,
             if(wheel==0 || wheel==3)eMulMatrix(local,flipped,wheels[wheel]);
             else std::memcpy(local,wheels[wheel],sizeof(local));
             eMulMatrix(world.data(),local,drawTransform);
-            wheelLighting[wheel]=lightContexts.Setup(world.data(),view.matrices.worldToView,
-                view.view->current.eye,view,applicationState);
+            {
+                HP2_PROFILE(hp2::kProfileCarLights);
+                wheelLighting[wheel]=lightContexts.Setup(world.data(),view.matrices.worldToView,
+                    view.view->current.eye,view,applicationState);
+            }
             auto& wheelModel=render.models[4+wheelLod*2+(wheel>=2 ? 1:0)];
             const auto wheelStrips=frame.RenderModel(wheelModel,world.data(),
                 view,environmentFlags|sourceFlags,1.0f,worldFrames,&wheelLighting[wheel]);
@@ -1691,7 +1704,7 @@ void UpdateEnvironmentMapCameras(EnvironmentMap& environment,CarCinematicService
 static void renderCarsForView(World& world,const CarCinematicScreen& view,hp2::EcstasyFrame& frame,
     const GameTime& clock,std::int32_t presentationLayout,
     const hp2::CarDamageDisplayBindings* damageDisplay,CarViewMoverRegistry* views,
-    std::array<CarRenderFrameInputs,WORLD_MAX_CARS>* frameInputs)
+    std::array<CarRenderFrameInputs,WORLD_MAX_CARS>* frameInputs,bool emitGeometry=true)
 {
     // PAL124060..1242A4: intrusive World list, hidden camera car, original
     // view-mask cells, physical wheel matrices and subsequent DamageAbove.
@@ -1717,27 +1730,36 @@ static void renderCarsForView(World& world,const CarCinematicScreen& view,hp2::E
         if(!((motion.wheelEffectsFlags>>view.id)&1u))visible=false;
         if(!visible)continue;
         --budget;
-        float wheels[4][16],brakes[4][16];car->GetRenderingWheelAndBrakeMatrices(wheels,brakes,view.id);
         const bool overridePose=((motion.wheelExclusionMask>>view.id)&1u)!=0;
         const auto* presentation=overridePose && views ? carViewMoverPresentation(views,car):nullptr;
         hp2::Require(!overridePose || (presentation && presentation->motion==&motion),
             "NIS rendering override has no canonical replay presentation owner");
-        // PAL1241B0 supplies Car+50 (COM-adjusted model origin), not Car+60.
-        const auto* position=overridePose ? presentation->centerPosition:mover->bindings.state->centerPosition;
-        const auto* orientation=overridePose ? presentation->orientation:mover->bindings.state->orientation;
         hp2::Require(car->appearance,"Car rendering has no canonical appearance owner");
-        CarRenderFrameInputs* inputs=nullptr;
-        if(frameInputs && car->tableIndex<frameInputs->size() && world.carTable[car->tableIndex]==car)
-            inputs=&(*frameInputs)[car->tableIndex];
-        renderCarAppearanceScene(*car->appearance,car,view,frame,position,orientation,wheels,brakes,
-            clock.worldTimeFrames,presentationLayout,-1,0,0,inputs);
+        // A superseded capture is never drawn. The appearance pass only changes
+        // presentation state that the next drawn capture rebuilds from the live
+        // car (lamp/damage textures, part cullers, model animation frames), so
+        // skip it there. DamageAbove below keeps its per-view order.
+        if(emitGeometry) {
+            float wheels[4][16],brakes[4][16];car->GetRenderingWheelAndBrakeMatrices(wheels,brakes,view.id);
+            // PAL1241B0 supplies Car+50 (COM-adjusted model origin), not Car+60.
+            const auto* position=overridePose ? presentation->centerPosition:mover->bindings.state->centerPosition;
+            const auto* orientation=overridePose ? presentation->orientation:mover->bindings.state->orientation;
+            CarRenderFrameInputs* inputs=nullptr;
+            if(frameInputs && car->tableIndex<frameInputs->size() && world.carTable[car->tableIndex]==car)
+                inputs=&(*frameInputs)[car->tableIndex];
+            renderCarAppearanceScene(*car->appearance,car,view,frame,position,orientation,wheels,brakes,
+                clock.worldTimeFrames,presentationLayout,-1,0,0,inputs);
+        }
         if(damageDisplay) {
             bool suppress=false;
             for(int32_t i=0;i<damageDisplay->players.count;++i)if(const auto* player=damageDisplay->players.players[i])
                 if(player->movement.seat+1==view.id) {
                     const auto state=player->movement.steeringFeedbackBusy;suppress=state==6 || state==7;break;
                 }
-            if(!suppress)car->DamageAbove(view.view->current.eye,view.view->current.forward,*damageDisplay);
+            if(!suppress) {
+                HP2_PROFILE(hp2::kProfileCarDamage);
+                car->DamageAbove(view.view->current.eye,view.view->current.forward,*damageDisplay);
+            }
         }
     }
 }
@@ -1751,7 +1773,7 @@ void RenderCars(World& world,const CarCinematicScreen& view,hp2::EcstasyFrame& f
 
 void RenderCarsForViews(World& world,CarCinematicServices& cameras,hp2::EcstasyFrame& frame,
     const GameTime& clock,const hp2::CarDamageDisplayBindings& display,
-    CarViewMoverRegistry* views)
+    CarViewMoverRegistry* views,bool emitGeometry)
 {
     std::array<CarRenderFrameInputs,WORLD_MAX_CARS> frameInputs;
     for(std::size_t i=1;i<4;++i) {
@@ -1760,7 +1782,8 @@ void RenderCarsForViews(World& world,CarCinematicServices& cameras,hp2::EcstasyF
         ecstasyViewSetCurrent(&cameras,&view);
         const hp2::CarDamageDisplayBindings viewDisplay{display.resources,display.parameters,
             display.sessionState,display.players,display.pursuit,view,frame};
-        renderCarsForView(world,view,frame,clock,cameras.presentationLayout,&viewDisplay,views,&frameInputs);
+        renderCarsForView(world,view,frame,clock,cameras.presentationLayout,&viewDisplay,views,&frameInputs,
+            emitGeometry);
     }
 }
 

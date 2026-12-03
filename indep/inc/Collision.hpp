@@ -208,6 +208,25 @@ void collisionPairQueueContact(CollisionSystem* system, CollisionPair* pair);
 void collisionSystemFindPairs(CollisionSystem* system, CollisionParticipant* participant);
 CollisionSystemResult collisionSystemStep(CollisionSystem* system, float elapsed);
 
+/* Diagnostics: what the collision steps handled, summed since the last take. */
+typedef struct CollisionStepCounters {
+    uint64_t steps;
+    uint64_t shapes;        /* shapes in the space */
+    uint64_t activeShapes;
+    uint64_t dirtyShapes;   /* active and dirty: pairs searched */
+    uint64_t captured;      /* participants captured by worldServicesAdvanceParticipants */
+    uint64_t capturedObjects; /* of which breakable objects or munitions (not cars) */
+    uint64_t simulatingObjects; /* of those, objects still simulating (awake) */
+    uint64_t splitCaptures; /* car captures cut short by a notification and resumed */
+    uint64_t carModes[8];   /* cars captured per movement mode (CarMovement::mode 0..6, 7 other) */
+    uint64_t pairsBefore;   /* pairs before obsolete ones are destroyed */
+    uint64_t pairs;         /* pairs queued for contacts */
+    uint64_t iterations;    /* contact responses */
+    uint64_t impacts;       /* live impacts */
+} CollisionStepCounters;
+extern CollisionStepCounters collisionStepCounters;
+void collisionTakeStepCounters(CollisionStepCounters* out);
+
 /* Native intrusive-list/lifetime support shared by the original World,
  * Contact and CollisionBody units; these helpers add no ELF body count. */
 void collisionSystemDetachContact(CollisionQueuedContact* contact);

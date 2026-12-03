@@ -12,6 +12,7 @@
 #include "bware/inc/bWare.hpp"
 #include "src/render/rsx/rsx_device.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
+#include "src/host/ps3/ps3_spu_particles.hpp"
 
 #include <audio/audio.h>
 #include <io/pad.h>
@@ -38,9 +39,11 @@ extern "C" const void* _Unwind_Find_FDE(void* pc, dwarf_eh_bases* bases);
 #include <malloc.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -67,6 +70,16 @@ constexpr const char* kLogFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2.log";
 constexpr const char* kErrorFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_error.txt";
 constexpr const char* kShotTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_shot.trigger";
 constexpr const char* kShotFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_shot.bmp";
+// Test switch: while this file exists, the AI drives the player's car from the next green light.
+constexpr const char* kAutopilotFile = "/dev_hdd0/game/NFHP30001/USRDIR/autopilot.txt";
+// Test switch: a number in this file seeds the quick race's track and car picks
+// (hp2::testRaceSeed), so two tests race the same event.
+constexpr const char* kRaceSeedFile = "/dev_hdd0/game/NFHP30001/USRDIR/race_seed.txt";
+// Test input: while this file exists, game port 0 also holds the buttons and stick positions
+// it names, e.g. "r2 circle lx=0" (full throttle and handbrake at full left lock: doughnuts
+// and tyre smoke). Rewritten to "start" it pauses at any frame rate, where a short webMAN
+// press can fall between two polls. Read every 5 polls.
+constexpr const char* kTestHoldFile = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold.txt";
 constexpr int kDisplayWidth = 1280;
 constexpr int kDisplayHeight = 720;
 
@@ -80,6 +93,7 @@ std::atomic<int> g_writeStage{0};
 // Heap growth state (ps3_sbrk.c).
 extern "C" volatile std::uint64_t hp2HeapMappedBytes, hp2HeapFailures, hp2HeapFailedIncrement;
 extern "C" volatile std::uint64_t hp2LargeBytes, hp2LargeBlocks, hp2LargeFailures; // ps3_large_alloc.c
+extern "C" std::uint64_t hp2AllocationCalls;                                       // ps3_large_alloc.c
 extern "C" std::size_t hp2HeapDescribe(char* out, std::size_t size); // bring-up heap trace
 #include "indep/inc/NativeProfile.hpp"
 #include <sys/systime.h>
@@ -87,7 +101,7 @@ extern "C" std::size_t hp2HeapDescribe(char* out, std::size_t size); // bring-up
 extern std::atomic<int> hp2ReadsBegun, hp2ReadsEnded;
 namespace hp2 {
 // Last ApplicationRuntime::Tick stage reached (indep/src/main.cpp).
-extern std::atomic<int> hp2MainStage, hp2StageDetail;
+extern std::atomic<int> hp2MainStage, hp2StageDetail, hp2RenderDetail;
 }
 namespace {
 
@@ -203,8 +217,8 @@ void Watchdog(void*)
             const int stage = hp2::hp2MainStage.load(std::memory_order_relaxed);
             ++stageSamples[stage];
             ++totalSamples;
-            if (stage == 50) {
-                const int detail = hp2::hp2StageDetail.load(std::memory_order_relaxed);
+            if (stage == 50) { // the render thread's own marker: the game thread is waiting for it
+                const int detail = hp2::hp2RenderDetail.load(std::memory_order_relaxed);
                 ++renderSamples[detail >= 100000 ? detail / 100000 * 100000 : detail];
                 ++totalRender;
             } else if (stage == 408) {
@@ -265,8 +279,9 @@ void Watchdog(void*)
         if (fd >= 0 && (tick % 20) == 0) {
             char line[320];
             const int n = std::snprintf(line, sizeof(line),
-                "t=%us frames=%llu tick_stage=%d detail=%d heap_mapped_kb=%llu heap_failures=%llu heap_failed_bytes=%llu poll=%d wait=%d input=%d submit=%d write_stage=%d reads=%d/%d last=%s\n", tick / 10,
+                "t=%us frames=%llu tick_stage=%d detail=%d render_detail=%d heap_mapped_kb=%llu heap_failures=%llu heap_failed_bytes=%llu poll=%d wait=%d input=%d submit=%d write_stage=%d reads=%d/%d last=%s\n", tick / 10,
                 static_cast<unsigned long long>(now), hp2::hp2MainStage.load(), hp2::hp2StageDetail.load(),
+                hp2::hp2RenderDetail.load(),
                 static_cast<unsigned long long>(hp2HeapMappedBytes / 1024), static_cast<unsigned long long>(hp2HeapFailures),
                 static_cast<unsigned long long>(hp2HeapFailedIncrement), g_tracePoll.load(), g_traceWait.load(), g_traceInput.load(),
                 g_traceSubmit.load(), g_writeStage.load(), hp2ReadsBegun.load(), hp2ReadsEnded.load(), g_lastEvent);
@@ -405,6 +420,8 @@ public:
         sound_ = nullptr;
     }
     std::uint64_t Underruns() const noexcept { return underruns_.load(); }
+    // Timebase ticks this thread has spent mixing (the device lock held), for audio.mix.
+    std::uint64_t MixTicks() const noexcept { return mixTicks_.load(std::memory_order_relaxed); }
 
 private:
     static constexpr unsigned kAhead = 8;
@@ -431,7 +448,9 @@ private:
                 distance = 1;
             }
             for (; distance <= kAhead; ++distance) {
+                const std::uint64_t begin = __builtin_ppc_get_timebase();
                 sound_->MixSoftwareDevice(data + next * 2 * AUDIO_BLOCK_SAMPLES, AUDIO_BLOCK_SAMPLES);
+                mixTicks_.fetch_add(__builtin_ppc_get_timebase() - begin, std::memory_order_relaxed);
                 next = (next + 1) % blocks;
             }
         }
@@ -444,6 +463,7 @@ private:
     sys_ppu_thread_t thread_{};
     std::atomic<bool> running_{false};
     std::atomic<std::uint64_t> underruns_{0};
+    std::atomic<std::uint64_t> mixTicks_{0};
     bool initialized_{}, opened_{}, queued_{}, started_{}, threaded_{};
 };
 
@@ -486,21 +506,74 @@ public:
     {
         TraceCall("ReadInput", g_traceInput);
         if (port < 0 || port >= 2) return 0;
-        if (port == 0) PollPads();
+        if (port == 0) {
+            PollPads();
+            if (inputPolls_++ % 5 == 0) ReadTestHold();
+        }
         const int slot = port == 0 ? primary_ : secondary_;
-        if (slot < 0) return 0;
-        const padData& pad = last_[slot];
+        const bool testInput = port == 0 && testHoldActive_;
+        if (slot < 0 && !testInput) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
-        MapButtons(pad, state);
-        state.sticks = {static_cast<std::uint8_t>(pad.ANA_R_H), static_cast<std::uint8_t>(pad.ANA_R_V),
-                        static_cast<std::uint8_t>(pad.ANA_L_H), static_cast<std::uint8_t>(pad.ANA_L_V)};
+        if (slot >= 0) {
+            const padData& pad = last_[slot];
+            MapButtons(pad, state);
+            state.sticks = {static_cast<std::uint8_t>(pad.ANA_R_H), static_cast<std::uint8_t>(pad.ANA_R_V),
+                            static_cast<std::uint8_t>(pad.ANA_L_H), static_cast<std::uint8_t>(pad.ANA_L_V)};
+        }
+        if (testInput) {
+            for (unsigned button = 0; button < 16; ++button)
+                if (testHold_ & (1u << button))
+                    hp2::platform::SetButton(state, static_cast<hp2::platform::Ps2Button>(button), true);
+            for (std::size_t stick = 0; stick < 4; ++stick)
+                if (testSticks_[stick] >= 0) state.sticks[stick] = static_cast<std::uint8_t>(testSticks_[stick]);
+        }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
         destination.nativeMenuInput = menuInput_ ? 1 : 0;
         return 1;
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
+
+    // kTestHoldFile: button names in Ps2Button order and rx=/ry=/lx=/ly= stick values (0..255).
+    void ReadTestHold()
+    {
+        char text[160]{};
+        bool present = false;
+        if (std::FILE* file = std::fopen(kTestHoldFile, "r")) {
+            present = true;
+            text[std::fread(text, 1, sizeof(text) - 1, file)] = 0;
+            std::fclose(file);
+        }
+        if (present == testHoldActive_ && std::strcmp(text, testHoldText_) == 0) return;
+        std::memcpy(testHoldText_, text, sizeof(text));
+        testHoldActive_ = present;
+        testHold_ = 0;
+        testSticks_ = {{-1, -1, -1, -1}};
+        static const char* const kButtons[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2",
+            "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+        static const char* const kSticks[4] = {"rx=", "ry=", "lx=", "ly="};
+        char* rest = text;
+        while (*rest) {
+            const std::size_t skip = std::strspn(rest, " ,\t\r\n");
+            rest += skip;
+            const std::size_t length = std::strcspn(rest, " ,\t\r\n");
+            if (!length) break;
+            const std::string token(rest, length);
+            rest += length;
+            for (unsigned button = 0; button < 16; ++button)
+                if (token == kButtons[button]) testHold_ |= static_cast<std::uint16_t>(1u << button);
+            for (std::size_t stick = 0; stick < 4; ++stick)
+                if (token.compare(0, 3, kSticks[stick]) == 0)
+                    testSticks_[stick] = std::clamp(std::atoi(token.c_str() + 3), 0, 255);
+        }
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "active=%d buttons=%04x sticks=%d,%d,%d,%d text=\"%.120s\"",
+            present ? 1 : 0, testHold_, testSticks_[0], testSticks_[1], testSticks_[2], testSticks_[3], text);
+        for (char* c = detail; *c; ++c)
+            if (*c == '\n' || *c == '\r') *c = ' ';
+        LogEvent("test.hold", detail);
+    }
 
     // Game port 0 is the pad the player is using, not physical slot 0: the menus only
     // accept some choices (Quick Race, the event tree) from port 0, and slot 0 can be
@@ -576,7 +649,8 @@ public:
 
     long lastHeapAfter_{}, gameGrowth_{}, renderGrowth_{};
     // Milliseconds per frame in each profiled section since the last report.
-    std::uint64_t profileLast_[hp2::kProfileSectionCount]{};
+    std::uint64_t profileLast_[hp2::kProfileBuckets][hp2::kProfileSectionCount]{};
+    std::uint64_t abFramesLast_[2]{}, abTicksLast_[2]{};
     unsigned long long profileFrames_{};
     void LogProfile()
     {
@@ -584,20 +658,79 @@ public:
         const auto frames = static_cast<double>(frames_ - profileFrames_);
         profileFrames_ = frames_;
         if (frames <= 0) return;
-        char line[1000];
-        int used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
-        double total = 0;
-        for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
-            const std::uint64_t now = hp2::hp2ProfileTicks[i].load(std::memory_order_relaxed);
-            const double ms = static_cast<double>(now - profileLast_[i]) / ticksPerMs / frames;
-            profileLast_[i] = now;
-            total += ms;
-            if (ms >= 0.05 && used > 0 && used < static_cast<int>(sizeof(line)))
-                used += std::snprintf(line + used, sizeof(line) - used, " %s=%.1f", hp2::kProfileSectionNames[i], ms);
+        // A/B (rsx_debug X, blocks of frames): each variant's sections per counted frame of that
+        // variant, and those frames' mean time; profile.ms is variant 0, profile.ms_b variant 1.
+        // profile.ms_s: the superseded captures (catching up), per frame of the window. The
+        // frames that count for neither variant (bucket 3) are not shown.
+        std::uint64_t abFrames[2], abTicks[2];
+        for (int v = 0; v < 2; ++v) {
+            const std::uint64_t counted = hp2::hp2AbFrames[v].load(std::memory_order_relaxed);
+            const std::uint64_t ticks = hp2::hp2AbFrameTicks[v].load(std::memory_order_relaxed);
+            abFrames[v] = counted - abFramesLast_[v];
+            abTicks[v] = ticks - abTicksLast_[v];
+            abFramesLast_[v] = counted;
+            abTicksLast_[v] = ticks;
         }
+        const bool split = abFrames[0] && abFrames[1];
+        char line[2000];
+        for (int v = 0; v < hp2::kProfileBuckets; ++v) {
+            const bool variant = v < 2;
+            const double perFrames = variant && split ? static_cast<double>(abFrames[v]) : frames;
+            int used = variant && split ? std::snprintf(line, sizeof(line), "frames=%.0f frame_ms=%.2f", perFrames,
+                                              static_cast<double>(abTicks[v]) / ticksPerMs / perFrames)
+                                        : std::snprintf(line, sizeof(line), "frames=%.0f", frames);
+            double total = 0;
+            for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
+                const std::uint64_t now = hp2::hp2ProfileTicks[v][i].load(std::memory_order_relaxed);
+                const double ms = static_cast<double>(now - profileLast_[v][i]) / ticksPerMs / perFrames;
+                profileLast_[v][i] = now;
+                total += ms;
+                if (ms >= 0.05 && used > 0 && used < static_cast<int>(sizeof(line)))
+                    used += std::snprintf(line + used, sizeof(line) - used, split || !variant ? " %s=%.2f" : " %s=%.1f",
+                        hp2::kProfileSectionNames[i], ms);
+            }
+            if (used > 0 && used < static_cast<int>(sizeof(line)))
+                std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
+            if (v == 0 || (v == 1 && split)) LogEvent(v ? "profile.ms_b" : "profile.ms", line);
+            if (v == 2 && total > 0) LogEvent("profile.ms_s", line);
+        }
+        int used = 0;
+        // profile.counts: the counters' mean per frame / the largest one frame saw, and the
+        // longest frame (game-thread time from one frame's end to the next).
+        used = std::snprintf(line, sizeof(line), "frames=%.0f max_frame_ms=%.1f", frames,
+            static_cast<double>(countFrameMax_) / ticksPerMs);
+        countFrameMax_ = 0;
+        for (int i = 0; i < hp2::kCountCount; ++i) {
+            const std::uint64_t now = hp2::hp2ProfileCounts[i].load(std::memory_order_relaxed);
+            const double mean = static_cast<double>(now - countLast_[i]) / frames;
+            countLast_[i] = now;
+            if (used > 0 && used < static_cast<int>(sizeof(line)))
+                used += std::snprintf(line + used, sizeof(line) - used, " %s=%.0f/%llu", hp2::kProfileCountNames[i], mean,
+                    static_cast<unsigned long long>(countMax_[i]));
+            countMax_[i] = 0;
+        }
+        // Heap allocations a frame, every thread (each takes newlib's heap lock).
+        const std::uint64_t allocations = __atomic_load_n(&hp2AllocationCalls, __ATOMIC_RELAXED);
         if (used > 0 && used < static_cast<int>(sizeof(line)))
-            std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
-        LogEvent("profile.ms", line);
+            std::snprintf(line + used, sizeof(line) - used, " allocations=%.0f",
+                static_cast<double>(allocations - allocationsLast_) / frames);
+        allocationsLast_ = allocations;
+        LogEvent("profile.counts", line);
+    }
+    // Once per frame: each counter's largest one-frame increase and the longest frame.
+    std::uint64_t countLast_[hp2::kCountCount]{}, countFrame_[hp2::kCountCount]{}, countMax_[hp2::kCountCount]{};
+    std::uint64_t allocationsLast_{};
+    std::uint64_t countFrameStart_{}, countFrameMax_{};
+    void SampleCounts()
+    {
+        for (int i = 0; i < hp2::kCountCount; ++i) {
+            const std::uint64_t now = hp2::hp2ProfileCounts[i].load(std::memory_order_relaxed);
+            countMax_[i] = std::max(countMax_[i], now - countFrame_[i]);
+            countFrame_[i] = now;
+        }
+        const std::uint64_t now = __builtin_ppc_get_timebase();
+        if (countFrameStart_) countFrameMax_ = std::max(countFrameMax_, now - countFrameStart_);
+        countFrameStart_ = now;
     }
     // The shared draw list follows the frame's draw order; Seal need not move the commands.
     // (rsx_debug.txt M: Seal moves them instead, for A/B tests.)
@@ -608,6 +741,20 @@ public:
         if (device_) {
             // Remote check: a trigger file in USRDIR asks for a screenshot of the next frame.
             struct stat trigger{};
+            if ((frames_ % 30) == 0) {
+                struct stat autopilot{};
+                hp2::testAutopilot.store(::stat(kAutopilotFile, &autopilot) == 0, std::memory_order_relaxed);
+                struct stat seedFile{};
+                std::uint32_t seed = 0;
+                if (::stat(kRaceSeedFile, &seedFile) == 0)
+                    if (std::FILE* file = std::fopen(kRaceSeedFile, "r")) {
+                        char text[24]{};
+                        if (std::fgets(text, sizeof(text), file))
+                            seed = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
+                        std::fclose(file);
+                    }
+                hp2::testRaceSeed.store(seed, std::memory_order_relaxed);
+            }
             if ((frames_ % 30) == 0 && ::stat(kShotTrigger, &trigger) == 0) {
                 // The trigger's text is the one-frame debug flags ("-" or empty: none).
                 char flags[32]{};
@@ -659,9 +806,22 @@ public:
             if (nextFrame_ < now - std::chrono::milliseconds(100)) nextFrame_ = now;
             while (hp2::NativeFrameTiming::Clock::now() < nextFrame_) WaitUntil(nextFrame_);
         }
+        SampleCounts();
         ++frames_;
         g_frames = frames_;
         if ((frames_ % 600) == 0) LogMemory("frame");
+    }
+    // The HUD's frame rate (Show FPS) counts the presentations accepted since the last read.
+    // Every frame handed to the RSX device is drawn and flipped (three colour buffers, none
+    // dropped), so each submitted frame is one presentation; without this the HUD showed "--".
+    bool ReadRenderStatistics(hp2::EcstasyVulkanFrameStatistics& result) const noexcept override
+    {
+        if (!device_) return false;
+        result = {};
+        result.submittedFrame = frames_;
+        result.presentationTarget = true;
+        result.presentAccepted = frames_ != 0;
+        return true;
     }
 
     WorldAudioResult OpenAudio(bSound& sound) override
@@ -689,15 +849,32 @@ public:
         const auto result = sound.PumpSoftwareDevice();
         const auto now = hp2::NativeFrameTiming::Clock::now();
         if (now - lastAudioStats_ >= std::chrono::seconds(10)) {
+            // mix_ms_per_s: the output thread's mixing time per second of wall time.
+            static const double ticksPerMs = static_cast<double>(sysGetTimebaseFrequency()) / 1000.0;
+            const double seconds = std::chrono::duration<double>(now - lastAudioStats_).count();
+            const std::uint64_t mixTicks = audio_.MixTicks();
+            const double mixMsPerSecond = static_cast<double>(mixTicks - lastMixTicks_) / ticksPerMs / seconds;
+            lastMixTicks_ = mixTicks;
             lastAudioStats_ = now;
             std::uint32_t voices = 0;
             float peak = 0.0f;
             std::uint64_t outputFrames = 0;
             if (sound.TakeSoftwareMixStatistics(voices, peak, outputFrames)) {
-                char detail[128]{};
-                std::snprintf(detail, sizeof(detail), "max_voices=%u peak=%.3f output_s=%.1f underruns=%llu",
+                // The mixer's spans (run 73): the fast path's share; with rsx_debug A, the check's
+                // largest sample difference and position drift (NativeProfile.hpp).
+                const std::uint64_t fast = hp2::mixerFastSpans.exchange(0, std::memory_order_relaxed);
+                const std::uint64_t general = hp2::mixerGeneralSpans.exchange(0, std::memory_order_relaxed);
+                const std::uint64_t checked = hp2::mixerCheckedSpans.exchange(0, std::memory_order_relaxed);
+                const auto asFloat = [](std::uint32_t bits) { float value; std::memcpy(&value, &bits, sizeof(value)); return value; };
+                const float worst = asFloat(hp2::mixerCheckWorstBits.exchange(0, std::memory_order_relaxed));
+                const float drift = asFloat(hp2::mixerCheckDriftBits.exchange(0, std::memory_order_relaxed));
+                char detail[300]{};
+                std::snprintf(detail, sizeof(detail), "max_voices=%u peak=%.3f output_s=%.1f underruns=%llu mix_ms_per_s=%.1f "
+                    "fast=%.3f checked=%llu check_worst=%.3g check_drift=%.3g",
                     static_cast<unsigned>(voices), static_cast<double>(peak), static_cast<double>(outputFrames) / 48000.0,
-                    static_cast<unsigned long long>(audio_.Underruns()));
+                    static_cast<unsigned long long>(audio_.Underruns()), mixMsPerSecond,
+                    fast + general ? static_cast<double>(fast) / static_cast<double>(fast + general) : 0.0,
+                    static_cast<unsigned long long>(checked), static_cast<double>(worst), static_cast<double>(drift));
                 LogEvent("audio.mix", detail);
                 LogEvent("audio.voices", sound.DescribeSoftwareVoices().substr(0, 1500).c_str());
             }
@@ -741,12 +918,20 @@ private:
     Ps3AudioOut audio_;
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     hp2::NativeFrameTiming::Clock::time_point lastAudioStats_{};
+    std::uint64_t lastMixTicks_{};
     hp2::NativeFrameTiming::Clock::time_point nextFrame_{};
     static constexpr int kPadSlots = 7; // ioPadInit(7)
     padData last_[kPadSlots]{};
     unsigned held_[kPadSlots]{}; // digital buttons at the last poll, for new presses
     int primary_{-1}, secondary_{-1};
     bool primaryUsed_{};
+    // Test input (kTestHoldFile, ReadTestHold): held buttons as Ps2Button bits and stick
+    // values (-1: the pad's own), applied to game port 0 while the file exists.
+    std::uint64_t inputPolls_{};
+    bool testHoldActive_{};
+    std::uint16_t testHold_{};
+    std::array<int, 4> testSticks_{{-1, -1, -1, -1}};
+    char testHoldText_[160]{};
     bool menuInput_{};
     bool split_{};
     std::uint64_t frames_{};
@@ -841,6 +1026,8 @@ void GameThread(void*)
         // per frame so the reflection costs one small extra view instead of six.
         hp2::nativeEnvironmentFacesSupported = true;
         hp2::nativeEnvironmentFaceBudget = 1;
+        // Particle projection on the SPUs (run 86); without them the PPU projects as before.
+        Ps3SpuParticlesStart(&LogEvent);
     host.AttachRenderer(hp2::render::rsx::RsxDevice::Create(SessionSink));
         hp2::ApplicationRuntime application(*files, host, std::filesystem::path(kSaveDirectory));
         LogEvent("startup.phase", "initialize_application");
@@ -851,6 +1038,7 @@ void GameThread(void*)
         while (application.Tick()) {}
         LogEvent("startup.phase", "shutdown");
         application.Shutdown();
+        Ps3SpuParticlesStop();
         LogEvent("session.end", g_quitRequested ? "xmb_quit" : "normal");
     } catch (const std::exception& error) {
         LogEvent("session.fatal", error.what());

@@ -1,0 +1,2 @@
+#define HP2_ALPHA_TEST 1
+#include "hp2_mod_f.cgh"

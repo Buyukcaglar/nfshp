@@ -750,6 +750,10 @@ struct EcstasyParticleQuad {
     float depth{};
     std::uint32_t color{};
 };
+struct EcstasyParticleSpan {
+    const EcstasyParticleQuad* quads{};
+    std::size_t count{};
+};
 // The same numeric depth interval is used by world draws and particles.
 // Captured projection values preserve the original foreground layer headroom.
 std::array<float,2> ecstasyNativeDepthRange(const float clipToScreen[16],std::int32_t format);
@@ -837,6 +841,9 @@ struct EcstasyDrawCommand {
     // Native Vulkan implementation of the retail PAL Select Car env-map
     // source-alpha additive equation; only the frontend body map sets this.
     bool showcaseEnvironmentBlend{};
+    // Captured after the frame's 3D image was complete (EcstasyFrame::MarkOverlayStart): the
+    // HUD. A backend may filter the image before it draws these (PS3: FXAA).
+    bool overlay{};
     std::array<float,16> localToWorld{};
     std::array<float,16> localToClip{};
     std::array<float,16> clipToScreen{};
@@ -971,6 +978,11 @@ public:
     // later calibration changes cannot change a frame already queued.
     void CaptureDisplayOffsets(const GameTime& clock);
     void SetPresentationAdvance(bool advance) noexcept {advancesPresentation_=advance;}
+    // The 3D image is complete: the commands captured from here on are overlays (the race
+    // display's HUD). Seal flags them (EcstasyDrawCommand::overlay); HasOverlay stays true
+    // until the frame is reused.
+    void MarkOverlayStart() noexcept {overlayStart_=commands_.size();}
+    bool HasOverlay() const noexcept {return overlayStart_!=static_cast<std::size_t>(-1);}
     bool AdvancesPresentation() const noexcept {return advancesPresentation_;}
     const std::array<double,2>& DisplayTranslation() const noexcept {return displayTranslation_;}
     const std::array<std::uint32_t,2>& SourceDisplayExtent() const noexcept {return sourceDisplayExtent_;}
@@ -1016,6 +1028,11 @@ public:
     // The native packet owns copies of all projected vertices until completion.
     void AttachParticleGroup(const std::vector<EcstasyParticleQuad>& quads,
         const EditorMarkerTexture& texture,const CarCinematicScreen& view,float averageDepth);
+    void AttachParticleGroup(const EcstasyParticleQuad* quads,std::size_t count,
+        const EditorMarkerTexture& texture,const CarCinematicScreen& view,float averageDepth);
+    // The group's quads in consecutive pieces (the PS3's SPU projection, run 87).
+    void AttachParticleGroup(const EcstasyParticleSpan* spans,std::size_t spanCount,
+        const EditorMarkerTexture& texture,const CarCinematicScreen& view,float averageDepth);
     void AddPolygon(const frontend::FlailerPoly& polygon,const EditorMarkerTexture& texture,
         const CarCinematicScreen& view,std::int32_t layer,float alphaScale,
         EcstasyUiPlacement placement=EcstasyUiPlacement::OriginalCanvas);
@@ -1054,7 +1071,22 @@ public:
     // The graphics owner calls this after synchronous CPU capture. Source
     // borrowers retire here; GPU allocations retain their own fence lifetime.
     // This does not claim GPU completion or presentation.
-    void Complete();
+    // With `retired`, the commands, posed strips and world polygons go to it instead of being
+    // destroyed here, and its emptied vectors come back for the next frame: the PS3 renderer
+    // destroys them on its own thread after the game thread has gone on (run 83), when
+    // nothing reads them any more.
+    struct RetiredStorage {
+        std::vector<EcstasyDrawCommand> commands;
+        std::vector<std::unique_ptr<EditorMarkerSolidGeometry::Strip>> animatedStrips;
+        std::vector<std::unique_ptr<frontend::FlailerPoly>> worldPolygons;
+        RetiredStorage();
+        ~RetiredStorage();
+        RetiredStorage(const RetiredStorage&)=delete;
+        RetiredStorage& operator=(const RetiredStorage&)=delete;
+        // Destroys them; the vectors keep their capacity.
+        void Release() noexcept;
+    };
+    void Complete(RetiredStorage* retired=nullptr);
     void CancelBeforeSubmit();
     // Reuse only completed native packet capacity. Every retained borrower
     // has already been released by Complete/CancelBeforeSubmit; no submitted
@@ -1136,6 +1168,7 @@ private:
     std::uint32_t renderFrameCounter_{};
     bool environmentUpdated_{};
     bool advancesPresentation_{true};
+    std::size_t overlayStart_{static_cast<std::size_t>(-1)};
     ResourceRegistry* textureAnimationResources_{};
     std::int32_t textureAnimationWorldFrames_{},textureAnimationRealFrames_{};
 };
@@ -1207,8 +1240,10 @@ struct EcstasySceneBindings {
     bool deferPresentationUpdates{};
     bool retainPausedScenery{};
     // ApplicationRuntime has already committed a logical step that will be
-    // superseded before submission. Keep state changes but skip scenery packets.
-    bool emitSceneryGeometry{true};
+    // superseded before submission. Keep its state changes but skip the work
+    // that only draws: scenery packets, particle projection and race-car
+    // geometry (DamageAbove still runs for every car the views would draw).
+    bool emitGeometry{true};
 };
 void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame);
 // Independent native UI overlay. It has no authored screen/debug object and
@@ -1624,6 +1659,9 @@ struct NativeSceneFloatingPointState {
 // (defined in indep/src/main.cpp). Compiles to nothing on other platforms.
 #if defined(__PPU__)
 extern std::atomic<int> hp2MainStage,hp2StageDetail;
+// The render thread's own marker (HP2_RENDER_DETAIL): the game thread writes the stage
+// detail too, and would overwrite the render thread's while that waits without marking.
+extern std::atomic<int> hp2RenderDetail;
 // A/B of ecstasyClassifyBounds (rsx_debug.txt): 0 VMX, 1 scalar (V), 2 both, counting the
 // checks and the disagreements (v).
 extern std::atomic<int> ecstasyBoundsMode;
@@ -1636,9 +1674,11 @@ inline void hp2NoteStack(const void* frame) noexcept {
 }
 #define HP2_STAGE(n) (::hp2::hp2MainStage.store((n),std::memory_order_relaxed),::hp2::hp2NoteStack(__builtin_frame_address(0)))
 #define HP2_STAGE_DETAIL(n) ::hp2::hp2StageDetail.store((n),std::memory_order_relaxed)
+#define HP2_RENDER_DETAIL(n) ::hp2::hp2RenderDetail.store((n),std::memory_order_relaxed)
 #else
 #define HP2_STAGE(n) ((void)0)
 #define HP2_STAGE_DETAIL(n) ((void)0)
+#define HP2_RENDER_DETAIL(n) ((void)0)
 #endif
 
 class NativeSceneWorkerPool final {

@@ -1,0 +1,62 @@
+// RSX fragment program: edge smoothing (FXAA, the one-pass "simple" variant of Timothy
+// Lottes' algorithm, luma from the colour) of the finished 3D image, before the HUD is
+// drawn over it. The same filter as the PC renderer's filterFxaa (ecstasye.cpp). One screen
+// triangle (w = 1, q = 1) samples the scene image with bilinear filtering:
+//   vTexcoord.xy  this pixel's centre in the scene image (0..1)
+//   vColor.xy     one pixel in those units: (1 / width, 1 / height), from the vertex colour
+//
+// 1. Luma of the pixel and its four diagonal neighbours. Where their spread is below
+//    max(1/32, an eighth of the brightest), the pixel is kept as it is (texture detail and
+//    gradients stay sharp).
+// 2. The edge direction is across the corners' luma gradient, scaled so that its shorter
+//    component is one pixel, and clamped to 8 pixels.
+// 3. Two samples along it at -1/6 and +1/6 of that length (A), and two more at -1/2 and
+//    +1/2 blended with A (B). B is used unless its luma leaves the neighbourhood's range,
+//    which means the wider samples crossed another edge: then A.
+//
+// Same rules as hp2_f.fcg: no branches or comparisons (cgcomp mishandles the half-precision
+// H registers they create); each selection is a lerp by a saturated difference. Check with
+// `cgc -profile fp40 hp2_fxaa_f.fcg`: no "SHORT TEMP" registers. The sampler has the main
+// program's name, so it uses the same texture unit (RsxDevice::Impl::LoadExtraFragment).
+
+float luma(float3 c)
+{
+    return dot(c, float3(0.299, 0.587, 0.114));
+}
+
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    // Inputs are read once with an ADD (see hp2_f.fcg: MUL/DIV reads lose the perspective
+    // correction). vExtra.z is a constant 0.
+    const float4 texcoord = vTexcoord + vExtra.zzzz;
+    const float4 colour = vColorIn + vExtra.zzzz;
+    const float2 pos = texcoord.xy;
+    const float2 pixel = colour.xy;
+
+    const float4 centre = tex2D(uTexture, pos);
+    const float lumaNW = luma(tex2D(uTexture, pos + float2(-pixel.x, -pixel.y)).rgb);
+    const float lumaNE = luma(tex2D(uTexture, pos + float2(pixel.x, -pixel.y)).rgb);
+    const float lumaSW = luma(tex2D(uTexture, pos + float2(-pixel.x, pixel.y)).rgb);
+    const float lumaSE = luma(tex2D(uTexture, pos + float2(pixel.x, pixel.y)).rgb);
+    const float lumaM = luma(centre.rgb);
+    const float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    const float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+
+    float2 dir = float2((lumaSW + lumaSE) - (lumaNW + lumaNE), (lumaNW + lumaSW) - (lumaNE + lumaSE));
+    const float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * (1.0 / 8.0)), 1.0 / 128.0);
+    const float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, -8.0, 8.0) * pixel;
+
+    const float3 rgbA = 0.5 * (tex2D(uTexture, pos - dir * (1.0 / 6.0)).rgb +
+        tex2D(uTexture, pos + dir * (1.0 / 6.0)).rgb);
+    const float3 rgbB = rgbA * 0.5 + 0.25 * (tex2D(uTexture, pos - dir * 0.5).rgb +
+        tex2D(uTexture, pos + dir * 0.5).rgb);
+    const float lumaB = luma(rgbB);
+    // 1 when lumaB is outside [lumaMin, lumaMax] by more than a rounding step, else 0.
+    const float outside = saturate((lumaMin - lumaB) * 4096.0) + saturate((lumaB - lumaMax) * 4096.0);
+    const float3 filtered = lerp(rgbB, rgbA, saturate(outside));
+    // 1 when the spread is below the threshold: the pixel as it is.
+    const float flat = saturate((max(1.0 / 32.0, lumaMax * 0.125) - (lumaMax - lumaMin)) * 4096.0);
+    return float4(lerp(filtered, centre.rgb, flat), centre.a);
+}

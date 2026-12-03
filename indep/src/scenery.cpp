@@ -1,6 +1,8 @@
 #include "indep/inc/Scenery.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeAppend.hpp"
 #include "bware/inc/bChunk.hpp"
 #include "bware/inc/bWare.hpp"
 #include "indep/inc/eMath.hpp"
@@ -790,6 +792,10 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // Watchdog stage details (PS3 profiling): 4100 sections, 4101 tree walk and LOD,
     // 4102 extended-range dedupe, 4103 light contexts, 4104 strip capture.
     HP2_STAGE_DETAIL(4100);
+    // The scenery section split (run 75), screen views only: the environment-map views keep
+    // theirs whole (envmap). The last one stays current until the caller's scope ends.
+    const bool profileSplit=viewId<4;
+    if(profileSplit)HP2_PROFILE_SWITCH(kProfileSceneryWalk);
     const auto* selectedZone=CollectSections(view,sectionScratch_,sectionCapacity,&nativeRenderStatistics_.sourceSections);
     const auto sourceSections=nativeRenderStatistics_.sourceSections;
     nativeRenderStatistics_.extendedSections=sectionScratch_.size()-sourceSections;
@@ -1031,6 +1037,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     // StuffScenery publishes in the exact leaf traversal order. Fully inside
     // entries set eModel flag4; intersecting entries use strip-level culling.
     HP2_STAGE_DETAIL(4103);
+    if(profileSplit)HP2_PROFILE_SWITCH(kProfileSceneryPrepare);
     std::optional<SceneLightContext> worldContext;
     const auto cpus=NativeSceneEffectiveHardwareConcurrency();
     const bool prepareInParallel=draws.size()>=128 && cpus>1;
@@ -1096,6 +1103,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     };
 
     HP2_STAGE_DETAIL(4104);
+    if(profileSplit)HP2_PROFILE_SWITCH(kProfileSceneryCapture);
     for(std::size_t first=0;first<draws.size();) {
         if(!prepareInParallel || !stripVisibilityScratch_[first].solid ||
             stripVisibilityScratch_[first].solid!=draws[first].model->solid) {
@@ -1173,6 +1181,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 auto& worker=*scratch[index];
                 for(auto& command:worker.commands_) {
                     if(command.alphaGroup)command.alphaGroup+=frame.nextAlphaGroup_;
+                    PrepareAppend(frame.commands_,1);
                     frame.commands_.push_back(std::move(command));
                 }
                 frame.nextAlphaGroup_+=worker.nextAlphaGroup_;

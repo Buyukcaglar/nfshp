@@ -1,4 +1,5 @@
 #include "indep/inc/PhysicsCar.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/CopDriver.hpp"
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/TrafficDriver.hpp"
@@ -1746,7 +1747,10 @@ static int32_t tickDifference(int32_t now, int32_t start)
 float carMovementCapture(CarMovement* movement, float elapsed)
 {
     if (movement->result != CAR_MOVEMENT_OK) return 0.0f;
-    carMovementUpdateRacePerformance(movement);
+    {
+        HP2_PROFILE(hp2::kProfileCarPerformance);
+        carMovementUpdateRacePerformance(movement);
+    }
     if (movement->result != CAR_MOVEMENT_OK) return 0.0f;
     float advanced;
     if (movement->mode == 1 && movement->physics) advanced = physicsCarMove(movement->physics, elapsed);
@@ -1768,6 +1772,7 @@ float carMovementCapture(CarMovement* movement, float elapsed)
     else if (movement->mode == 4 && movement->mellow) advanced = mellowMoverMove(movement->mellow, elapsed);
     else if (movement->mode == 0 && movement->inactive) advanced = nullMoverMove(movement->inactive, elapsed);
     else { movement->result = CAR_MOVEMENT_INVALID_BINDING; return 0.0f; }
+    HP2_PROFILE(hp2::kProfileCarAfterMove); // to the end of the capture
     VehicleState* state = movement->bindings.state;
     CarMotionState* ownerMotion = movement->bindings.ownerMotion;
     carMovementSetPublishedGear(movement, state->gear);

@@ -21,8 +21,10 @@
 #define NFSHP2_RENDER_DRAW_LIST_HPP
 
 #include "indep/inc/Ecstasy.hpp"
+#include "src/render/common/draw_digest.h"
 
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +70,12 @@ struct DrawBatch {
     bool showcaseEnvironmentBlend{};    // Select Car body env map: premultiplied ONE+ONE
     bool clampTopLeft{};
     bool lines{};
+    // Particle quads only (state: never merged with other kinds). Every vertex has w = 1 and
+    // q = 1, which lets a backend draw them with a simpler fragment program (RSX).
+    bool particle{};
+    // From an overlay command (EcstasyDrawCommand::overlay: the HUD after the 3D image).
+    // State: never merged across that boundary, where the RSX backend filters the image (FXAA).
+    bool overlay{};
     std::uint8_t sourceKind{};          // EcstasyDrawKind of the first command (diagnostics only, not state)
     // Depth-palette pass (fog, textureFunction 5): every pixel of the viewport takes the
     // palette colour indexed by its depth; uvq of the pass triangle addresses the target's
@@ -148,6 +156,10 @@ struct DrawListOptions {
     // Fill in DrawBatch::lodScale, lodK and textureQScale (backends that sample the authored
     // mip levels with the PS2 level-of-detail rule).
     bool textureLod{};
+    // A/B (PS3 rsx_debug O): the previous build paths. The two threads' shares are split by
+    // an estimate that reads every command's strip, strips are not prefetched, and every
+    // command computes its raster state again.
+    bool legacyBuild{};
 };
 
 struct DrawListStatistics {
@@ -205,6 +217,8 @@ public:
     const std::vector<EcstasyGpuLighting>& ResidentLightings() const noexcept { return lightings_; }
     // Residents() indices of the strips whose residency was not current when built.
     const std::vector<std::uint32_t>& MissingResidents() const noexcept { return missing_; }
+    // The distinct DrawBatch::depthPalette values, in batch order (fog passes).
+    const std::vector<const std::array<std::uint32_t, 256>*>& DepthPalettes() const noexcept { return palettes_; }
     const DrawListStatistics& Statistics() const noexcept { return statistics_; }
 
 private:
@@ -216,6 +230,7 @@ private:
         std::vector<ResidentTransform> transforms;
         std::vector<EcstasyGpuLighting> lightings;
         std::vector<std::uint32_t> missing;
+        std::vector<const std::array<std::uint32_t, 256>*> palettes;
         DrawListStatistics statistics;
     };
     struct Job {
@@ -226,6 +241,11 @@ private:
     };
     void BuildRange(const EcstasyFrame& frame, const DrawListOptions& options, std::size_t begin, std::size_t end,
         Output& out);
+    // Builds both parts and merges them. digests: use the host's command digests when it offers
+    // them; fixedSplit: the position the second part starts at (else by share_, which is then
+    // rebalanced). Returns the split, or ~0 when the frame was built in one part.
+    std::size_t BuildParts(const EcstasyFrame& frame, const DrawListOptions& options, bool digests,
+        std::size_t fixedSplit);
     void Merge(bool withSecond);
     struct HeadView {
         const std::vector<DrawVertex>& vertices;
@@ -245,6 +265,7 @@ private:
     std::vector<ResidentTransform> transforms_;
     std::vector<EcstasyGpuLighting> lightings_;
     std::vector<std::uint32_t> missing_;
+    std::vector<const std::array<std::uint32_t, 256>*> palettes_;
     DrawListStatistics statistics_;
     Output first_, second_;
     bool parallel_{};
@@ -256,10 +277,17 @@ private:
     Job job_;
     std::exception_ptr workerFailure_;
     bool stop_{};
-    // Share of the estimated work the calling thread builds. It follows the measured
-    // times of both halves, since the estimate does not match each thread's speed
-    // (the PPU's two hardware threads share one core).
+    // Share of the commands (legacyBuild: of the estimated work) the calling thread builds.
+    // It follows the measured times of both halves, since neither measure matches each
+    // thread's speed (the PPU's two hardware threads share one core).
     double share_{0.5};
+    // The host's digests of the frame being built (draw_digest.h): valid for both threads'
+    // BuildRange while digestActive_; digestFailed_: a chunk did not arrive, the rest is
+    // built from the commands.
+    DrawDigestView digest_;
+    bool digestActive_{};
+    bool digestUsed_{};
+    std::atomic<bool> digestFailed_{false};
     double workerSeconds_{};
 };
 

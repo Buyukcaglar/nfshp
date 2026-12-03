@@ -289,6 +289,10 @@ typedef struct WorldAudioRequestQueue {
      * host to steady_clock preserves elapsed time through this translation. */
     uint64_t nativeClockOrigin;
     uint64_t nativeClockOffset;
+    /* Set when a movie voice is left retiring (state 2) for want of a command
+     * slot; cleared once every such voice has its STOP. Until then each
+     * acknowledgement looks for them (the only producer: worldAudioRetireVoice). */
+    int32_t movieStopsPending;
 } WorldAudioRequestQueue;
 
 /* These native registry helpers retain pointer identity across original

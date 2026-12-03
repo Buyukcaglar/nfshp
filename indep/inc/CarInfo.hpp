@@ -500,8 +500,10 @@ std::size_t carRenderScene(Car& car,const CarCinematicScreen& view,hp2::EcstasyF
 void RenderCars(World& world,const CarCinematicScreen& view,hp2::EcstasyFrame& frame,
     const GameTime& clock,std::int32_t presentationLayout,
     const hp2::CarDamageDisplayBindings* damageDisplay,CarViewMoverRegistry* views);
+// emitGeometry false: a superseded capture. Only DamageAbove runs for each car.
 void RenderCarsForViews(World& world,CarCinematicServices& cameras,hp2::EcstasyFrame& frame,
-    const GameTime& clock,const hp2::CarDamageDisplayBindings& display,CarViewMoverRegistry* views);
+    const GameTime& clock,const hp2::CarDamageDisplayBindings& display,CarViewMoverRegistry* views,
+    bool emitGeometry=true);
 // PAL1242A8/123570: the attached camera's authored DASHGEOM pass, after
 // rear-view composition and before fog. Geometry retains its loaded owner.
 std::size_t RenderDashboards(const CarCinematicScreen& view,hp2::EcstasyFrame& frame,

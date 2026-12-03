@@ -1312,19 +1312,27 @@ static WorldAudioResult finishAudioRequest(WorldAudioRequestQueue* queue,
     // same voice and source until an actual acknowledgement frees a command
     // slot. Publish its real STOP here, after older commands; never forge an
     // acknowledgement, playing completion, or extra sample owner.
-    for (size_t index=0;index<queue->instanceCapacity;++index) {
-        auto* current=worldAudioInstanceAt(queue,index);
-        if (!current) return queue->result=WORLD_AUDIO_INVALID_BINDING;
-        auto& instance=*current;
-        if (!instance.occupied || instance.retiring!=2)continue;
-        if (reserveRequests(queue,1)!=WORLD_AUDIO_OK)break;
-        auto* stop=appendRequest(queue,instance.bank,instance.cue,&instance,WORLD_AUDIO_STOP);
-        stop->releaseDeviceVoice=1;
-        instance.playing=0;
-        instance.primed=0;
-        instance.hasHandle=0;
-        instance.retiring=1;
-        if (queue->library)queue->library->Voices().ReleaseSample(worldAudioVoiceReference(&instance));
+    // Only while such a voice may exist (movieStopsPending): the search visits
+    // every slot of the pool (255 or more) and ran for every acknowledged
+    // request, 30-60 a frame in a race, nearly always for nothing. On the PS3
+    // those visits were 1.7 ms a frame, most of the audio pump (run 80).
+    if (queue->movieStopsPending) {
+        bool blocked=false;
+        for (size_t index=0;index<queue->instanceCapacity;++index) {
+            auto* current=worldAudioInstanceAt(queue,index);
+            if (!current) return queue->result=WORLD_AUDIO_INVALID_BINDING;
+            auto& instance=*current;
+            if (!instance.occupied || instance.retiring!=2)continue;
+            if (reserveRequests(queue,1)!=WORLD_AUDIO_OK) {blocked=true;break;}
+            auto* stop=appendRequest(queue,instance.bank,instance.cue,&instance,WORLD_AUDIO_STOP);
+            stop->releaseDeviceVoice=1;
+            instance.playing=0;
+            instance.primed=0;
+            instance.hasHandle=0;
+            instance.retiring=1;
+            if (queue->library)queue->library->Voices().ReleaseSample(worldAudioVoiceReference(&instance));
+        }
+        if (!blocked)queue->movieStopsPending=0;
     }
     return queue->result = failed ? WORLD_AUDIO_BACKEND_FAILURE:WORLD_AUDIO_OK;
 }
@@ -1677,6 +1685,7 @@ WorldAudioResult worldAudioRetireVoice(WorldAudioRequestQueue* queue, WorldAudio
             voice.instance->completionSample=nullptr;
             voice.instance->completionKind=WORLD_AUDIO_COMPLETION_NONE;
             voice.instance->retiring=2;
+            queue->movieStopsPending=1;
             return queue->result=WORLD_AUDIO_OK;
         }
     }

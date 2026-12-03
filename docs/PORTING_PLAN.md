@@ -396,6 +396,652 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     command's strip pointer) 13 %, texture lookups (2000xx) 10 %, resident transforms (1111)
     10 %, the previous frame's commands (3000xx) 8 %. `collide` grows from 4.8 to 9.8 ms a
     frame during the run while the player's car stands still (run 54: 4.3 to 6.5 ms).
+    (Those render-thread shares are unreliable: see run 57's marker fix below.)
+  - **Faster draw-list build (2 Dec, run 56).** The builder splits the commands between its
+    two threads by count (the per-command cost estimate followed every strip pointer),
+    prefetches the next command's strip and texture, keeps each range's raster set-up while
+    the target stays the same, converts bytes to floats through tables, and collects the fog
+    palettes while it builds; the RSX side looks each texture up once a frame and checks the
+    fragment ucode every 300 frames. `rsx_debug` `O` keeps the previous paths; the headless
+    check (`HP2_BUILD_CHECK=1`) found no difference between the two in 1,155 frames. Run 56
+    (scenario 44, `-`/`O`): `build_ms` 6.5 → 4.5, `upload_ms` 2.1 → 1.8, the game thread's
+    `SubmitFrame` share 36 → 32 %, frames 53.4 → 52.0 ms.
+  - **Encoder (2 Dec, run 57).** Each pass draws from its own list of batch indices (every
+    pass scanned all ~2,700 batches), the next batches are prefetched, the debug-flag test
+    is a size check when no flags are set, and the command buffer is flushed every 64
+    draws so the RSX starts on the frame while the rest is encoded (the geometry, residents
+    and textures are all written before the first command). `rsx_debug` `E` keeps the
+    previous encoder. Run 57 (scenario 13, `-`/`E`): the render thread waits 2.1 ms less
+    for the RSX (`gpu_wait_ms` 45.1 → 43.0) and encodes 1.5 ms faster; the frames stay at
+    66.7 ms in both, and the time saved goes to waiting for the flip.
+  - **Frames are whole vertical blanks (runs 56-57).** Flips are `GCM_FLIP_VSYNC` with two
+    colour buffers: the RSX waits for each flip (`gcmSetWaitFlip`) and `Flip` waits on the
+    PPU for the previous one. A frame therefore takes a whole number of 16.7 ms periods:
+    50 ms on scenario 44, 66.7 ms on scenario 13 (both A/B phases of run 57), 66.7-83.3 ms
+    on scenario 64. A saving shows in the frame time only when it brings the frame under the
+    next multiple; measure the parts. On scenario 13 the game thread needs about 58 ms (51 ms
+    of its own work, 6.5 ms waiting for the draw-list build and upload) and the RSX about 50 ms
+    (45 ms in the first ~2,000 of ~2,700 draws, 39 ms of it the screen's solid draws), so
+    both have to drop under 50 ms for 20 fps.
+  - **Three colour buffers, no wait for the blank (runs 62-63).** `Flip` now has the RSX
+    wait for the previous flip just before it queues this one (`gcmSetWaitFlip`, then
+    `gcmSetFlip`) and nothing waits after it: with three colour buffers the next frame
+    draws into the one that is neither shown nor waiting, so at most one flip waits and a
+    frame is shown at the first blank after it is finished instead of holding up the frame
+    after it. Frame times are no longer whole blanks. `rsx_debug` `D` brings back the
+    previous discipline for A/B tests (a change of discipline first lets every queued flip
+    complete). `rsx.stats` counts the flips carried out (`shown=`, from the GCM flip
+    handler) and the vertical blanks (`vblanks=`) of each period. Run 63 (scenario 64, race
+    paused, so every frame draws the same scene, the RSX 18.1 ms a frame either way): 19.4
+    ms a frame (258 frames shown in 300 blanks) against 33.4 ms with `D`, exactly two
+    blanks a frame; the render thread waited 6.5 ms a frame for the RSX against 12.4 ms,
+    and spent 13.3 ms in `SubmitFrame` against 28.3 ms. Run 62 (scenario 13, autopilot):
+    the render thread's samples in the flip (1006) fell from 7 % to under 1 %.
+    This stands in for overlapping the game thread with the draw-list build. The build
+    borrows the game's objects (views, polygons, models, strips, textures, targets) until
+    the frame retires, so the game thread cannot start the next tick during the build
+    without copying them first, and the build already keeps both PPU hardware threads busy.
+    The build before retirement is about 5 ms a frame; the blank the old discipline added
+    to every frame was up to 16.7 ms.
+  - **Render-thread marker (run 57).** The render thread had shared the watchdog's stage
+    detail with the game thread, whose own details (`AttachSolidPolys`, flailer layers)
+    overwrote it whenever the render thread waited without marking: run 56 showed a "7" for
+    25 % of the wait. It now has its own (`HP2_RENDER_DETAIL`). With it, run 57's
+    `SubmitFrame` wait is the previous frame's flip (1006) 35 %, its commands (3000xx) 18 %,
+    per-command state (1100) 12 %, resident transforms (1111) 8 %, texture lookups (2000xx)
+    5 %, the frame's release (1010) 5 %, the RSX wait (1011) 3 %.
+  - **Why `collide` grows (runs 57-58).** Not the knocked objects (up to 11, asleep, 0.1 ms
+    a frame) and not contacts. Run 58 (scenario 13, player on the start line) counted the
+    cars per movement mode: the player's physics car costs a flat 1.4 ms a frame (about
+    0.35 ms a step), while traffic cars (mode 2) turn into mellow movers (4) when they avoid,
+    yield to or hit another car: traffic movers 6 → 0, mellow movers 3 → 9, and the other
+    cars' movers grow from 2.0 to 3.6 ms a frame (roughly 30 µs a step for a traffic mover,
+    80 µs for a mellow one).
+    Only the traffic scheduler turns them back, when it teleports a car the players cannot
+    see (`trafficSchedulerTryTeleportCar`), which it cannot do around a car that never
+    leaves the start line. The growth comes from the test set-up, not from a port fault;
+    the per-car cost on the PPU is real.
+  - **Where the RSX's time goes (runs 59-60, scenario 34).** The RSX takes 28.8 ms a frame,
+    22.6 ms of it in the screen's solid draws. Without textures (`u`), with white textures
+    (`w`), without fog (`f`) or without blending (`b`) it stays at 28-29 ms; with no draws at
+    all (`x`) it takes 6.3 ms. With every draw's scissor cut to 8x8 pixels (`k`: the vertex
+    work and the state changes stay) it takes 7.1 ms, and with a fragment program that only
+    multiplies the texture by the colour (`q`, `hp2_lean_f.fcg`, 8 instructions) 12.3 ms.
+    The vertex program, the state changes and the texture reads are cheap. About 16 ms a
+    frame is the arithmetic of `hp2_f.fcg` (71 instructions, 7 registers), which computes
+    every texture function, both alpha tests, the Select Car premultiply and both bring-up
+    views for every pixel and keeps one of them by lerps. With `q` the frames drop from about
+    40 ms to 23.8 ms.
+  - **Fragment program per draw (run 61).** Draws with texture function 0 (modulate),
+    textured, without the premultiply or a bring-up view use `hp2_mod0/1/2_f.fcg` (by alpha
+    test; one source, `hp2_mod_f.cgh`): 16, 19 and 23 instructions, 3 registers, the same
+    level of detail and the same result, since for these modes every selection in
+    `hp2_f.fcg` keeps its first operand. The others keep `hp2_f.fcg`. The encoder loads a
+    program only when it changes; `rsx_debug` `G` draws everything with `hp2_f.fcg`.
+    `rsx.stats` counts the draws per program (`fragment_draws=mod0/mod1/mod2/general`) and
+    the commonest modes left to `hp2_f.fcg` (`general_modes=`, texture function * 1000 +
+    alpha test * 100 + untextured * 10 + premultiply/view). On scenario 64 every draw
+    qualifies: about 1,200 with no alpha test, 1,300-2,800 with alpha test 2, one or two with
+    alpha test 1 and none left to `hp2_f.fcg`. Run 61 (scenario 64, autopilot; phases `-`,
+    `G`, `-`, `G`, `-`): the timed part of a frame (the first 2,000 stamps) took the RSX
+    12.6-16.3 ms against 25.0-31.8 ms with `G`, the screen's solid draws 8.2-11.1 ms against
+    19.5-22.6 ms; the render thread waited 0.4-12.9 ms a frame for the RSX against 15-35 ms,
+    and frames took 46-59 ms against 65-93 ms (different stretches of the track in each
+    phase). Screenshots in both modes look alike (alpha-tested foliage, sky, signs, HUD).
+  - **Whole-frame GPU time (run 62).** The last timing slot is kept for the frame's end, so
+    `rsx.gputime` `total_ms` covers the whole frame even when it has more stamps than the
+    2,000 slots; what follows the last stamp that fitted is charged to `rest`. Scenario 13
+    while driving: 20-34 ms a frame (run 57, car on the start line, old programs: about
+    50 ms).
+  - **Z-cull (run 63).** The RSX skips shading hidden pixels only through Z-cull, which had
+    never been set up. Region 0 now covers the screen's depth buffer (`gcmBindZcull`, less
+    than, allocated on 4 KB and whole 64-row blocks) and the screen's pass (pass 0) uses it:
+    from a depth clear at the pass start, since the offscreen passes drawn before it may
+    leave other Z-cull data, and switched off for the rest of the pass at the first draw that
+    writes depth without testing it (`rsx.stats` `zcull=frames/breaks`; no such draw in run
+    63). Run 63 had it behind `rsx_debug` `Z` with the race paused on scenario 64: frames
+    with and without it are pixel-identical; the RSX took 16.2 ms a frame against 18.1 ms
+    (the saving is in the draws after the first 2,000 stamps, `rest` 7.1 against 9.0 ms;
+    the first 2,000 took 9.2 ms either way); the render thread waited 1.0 ms a frame for it
+    against 6.5 ms; frames took 18.1 against 19.4 ms. It is now on by default; `rsx_debug`
+    `z` switches it off. Run 64 (scenario 11, autopilot, on by default): Z-cull stayed on through every
+    frame of the screen pass in the `-` phases (no break), and screenshots taken with it on
+    after 40 s and after six minutes of racing show every surface. While driving, the RSX
+    time follows the scenery more than Z-cull (16.6, 19.1 and 32.4 ms a frame in the
+    stretches with it, 20.5 and 36.4 ms in those between without it), and the game thread
+    set the pace there (frames 54-99 ms, the render thread hardly waiting for the RSX).
+  - **Autopilot for measurements.** With the player's car on the start line a test sees a
+    still camera and traffic that turns into mellow movers (runs 57-58). The test switch
+    `hp2::testAutopilot` (`NativeProfile.hpp`) gives the player's car to the AI at the
+    green light, the same `carDriverChange` takeover the game makes at the finish line
+    (`raceFrameFinishParticipant`); a car whose AI driver cannot be built keeps its human
+    driver. The hosts set it: `HP2_AUTOPILOT` (PC), `USRDIR/autopilot.txt` (PS3, checked
+    every 30 frames; `console.py cleanup` removes it). `gameplay.status` logs car 0's
+    driver kind (`driver=`: 1 human, 2 AI, 3 traffic). Runs 61-62: the AI took over at the
+    green light and drove the whole test (about one and a half laps of scenario 64 in six
+    minutes, 30-68 on the speedometer, the race still running at the end). A moving camera
+    makes A/B phases see different stretches of track: the load can double from one
+    stretch to the next (smoke `fx_draw` up to 19 ms a frame, collisions, cars), so for a
+    change of a few milliseconds the car on the start line, or a paused race, gives the
+    steadier comparison. The tests' menu path (Start, Start, Cross, Cross from the title,
+    then Cross until the race runs) always lands in a Cops On race, on a track the game
+    picks at random (13, 14, 16, 24, 33, 34 and 64 so far); the AI finishes scenario 13's two
+    laps in about 5.5 minutes. Start pauses the race and resumes it, so A/B phases and
+    screenshots can see one still scene. The AI can also stall the player's car for good
+    (run 63 on scenario 64: stopped at one spot for the last six minutes, wheels turning,
+    the RSX at 58 ms a frame; headless scenario 16 too), and such a race never ends. Run 64
+    (scenario 11) stalled at lap 2 of 2, in first place, under a bridge in the dust of its
+    own wheels, still creeping at 0.1-0.4 m/s with a police car alongside. The RSX then
+    took 135-200 ms a frame, nearly all of it after the 2,000 timed stamps, where the
+    blended particles are drawn (in the mirror, one to three particle draws cost 1.6-3.3
+    ms), and at 4-7 frames a second the game missed the Start press meant to pause it.
+    Next for long tests: a stall recovery for the autopilot (the AI's own one does not free
+    the player's car), and `race.py` checking that a press took effect. Blended particles
+    filling the screen are also the next RSX cost to look at.
+  - **Open: post-race highlights of a Cops On race stopped the game (run 62).** At the
+    finish of scenario 13 the first highlight's snapshot restore failed: `session.fatal
+    Replay participant restore failed: CopManager snapshot cannot reconstruct its original
+    pursuit pool cursor=1013 section=RaceCoordinator/World/tCopManager`, and the game quit
+    to the XMB. `BeginRaceHighlights` restores that snapshot at once, inside the message
+    that sets the race state to post-race (7); the CopManager section deletes every pursuit
+    and rebuilds the saved ones with no target (their own sections restore the targets).
+    In state 7 a rebuilt pursuit starts in phase 0 (phase 3, which calls the supervisor,
+    only in the AI demo, state 8), so the rebuild can fail only through the pool or the
+    owners: an id out of range or still in use, no free slot (a delete whose release or
+    barricade disposal fails returns before it frees the slot), a missing binding, or the
+    barricade allocation. The error now names the pursuit id and the result
+    (`pursuitManagerAllocateGroup`). Five headless x64 races (virtual clock, autopilot;
+    scenarios 33 three times, 24 and 34) restored their highlights again and again without
+    an error, so either the PS3 differs or scenario 13 does; the tests' menu path has not
+    drawn scenario 13 on x64 yet.
+  - **Owner's test after run 64.** Pad and save-popup fixes confirmed; one single race was
+    playable but well under 30 frames a second, 3D models had jagged edges, tyre smoke took
+    the frame rate below single digits, and the HUD's FPS read `--`.
+  - **FPS HUD (run 65).** The HUD shows the presented-frame rate from the host's render
+    statistics; the PS3 host never reported presented frames, so it showed `--`. It now
+    reports each queued flip (`ReadRenderStatistics`: submitted frame, presentation target,
+    flip accepted). Run 65's screenshots show "FPS: 51" paused (`render.timing_window
+    hud_fps=50.6`), run 66's "FPS: 43" racing and "FPS: 60" paused.
+  - **GPU timing by runs (run 65).** A timed frame (every 150th; `rsx_debug` `g`: every
+    15th, for effects that last a few seconds) now stamps once per run of draws of one
+    category (pass, draw kind, blended or not) instead of once per draw, so no frame runs
+    out of the 2,000 slots: a paused frame takes about 600 stamps, a race frame 670-900.
+    `rsx.gpucost` lists `category=ms/draws`; `rsx.gputime` adds `particle_quads`,
+    `particle_kpixels` (the area the particle quads cover on screen, clipped to the
+    scissor) and `particle_offcentre=quads/kpixels` (quads whose centre is off screen).
+    Paused races draw no particles, so smoke is measured while racing. `race.py` holds pad
+    buttons through `USRDIR/test_hold.txt` (`^r2_circle`; `console.py cleanup` removes it),
+    pauses (`!!pause`), restarts the race from the pause menu (`!!restart`), and sets flags
+    and waits until the game applied them (`=FLAGS`).
+  - **Particle fragment programs (runs 65-66).** The draw list builds every particle quad
+    in clip space with w = 1 and q = 1, so its level of detail is the draw's K and its
+    inputs need no perspective correction. `hp2_part0/1/2_f.fcg` (one source,
+    `hp2_part_f.cgh`) draw particle batches in 6/9/9 instructions and one register instead
+    of the 16/19/19 of `hp2_mod*_f.fcg`, which now also test alpha 2 as `a < 49/128`
+    (exactly `floor(a*128) <= 48`, four instructions fewer). `rsx.stats` counts
+    `particle_draws`; `rsx_debug` `p` draws particles with the `hp2_mod*` programs. Run 66
+    (race-start smoke, tiled targets): 0.37-0.48 ns per covered pixel against 0.84 with `p`;
+    with the 71-instruction `hp2_f.fcg` 4.2 ns.
+  - **Particle centre cull (run 65).** PAL drops a particle whose centre is off screen; the
+    native views kept such a quad while any of it overlapped the screen, which can put
+    huge quads of nearby dust across the whole screen. The PS3 now culls on the centre as
+    PAL does (`nativeParticleCenterCull`); `rsx_debug` `c` keeps them (the PC behaviour).
+    Run 65 with `c`, stalled in its own dust: one frame drew 807 quads over 70 million
+    pixels (76 screens) in 126 ms. Run 66's race-start smoke had no off-centre quads.
+  - **Tiled render targets (run 66).** The colour and depth buffers were linear; they are
+    now tile regions (PSL1GHT's `rsxtest_tile` recipe: `gcmSetTileInfo`/`gcmBindTile`,
+    pitch from `gcmGetTiledPitchSize`, 64 KB boundaries and sizes, 32-row heights; colour
+    in bank 0, depth in bank 2, both uncompressed because the fog program reads the depth
+    bytes as a texture). The RSX's blocks of pixels then fall in fewer DRAM pages; every
+    reader (display, fog, screenshots) still sees a linear buffer. On scenario 31 at the
+    start line, run 65 (linear) against run 66 (tiled): GPU time per frame 18.2 against
+    12.2 ms racing and 19.3 against 12.4 ms paused (the paused race now shows every vertical
+    blank, 60 frames a second); the screen's solid draws 10.6 against 7.5 ms, the fog pass
+    2.1 against 1.1 ms, specular 1.3 against 0.7 ms, and blended particles 1.2-1.8 against
+    0.37-0.48 ns per covered pixel. Screenshots show no corruption. `rsx_debug` `N` unbinds
+    the tiles, also while the game runs (the GPU idle first; the frame shown then may be
+    scrambled once). (Run 66 used `T` for this, which already meant decal texturing: its
+    `T` phases drew every draw with `hp2_f.fcg` and measure nothing about tiles.)
+  - **Audio mixing cost (run 66).** `profile.ms` `audio_pump` is the game thread's audio
+    pump (stream decode and request queue), `audio.mix` `mix_ms_per_s` the output thread's
+    mixing time per second of output: 87-293 ms racing, 9-29% of one PPU thread, about
+    400 ns per voice and output frame. Its hot loop converted between integers and floats
+    for every sample and position (on the PPU each conversion goes through memory: a
+    load-hit-store stall) and divided once per frame. Now: 16-bit samples become floats
+    through two 256-entry tables (exact), the source position's integer part is tracked
+    by comparisons, the gain ramp multiplies by the exact 1/16, each buffer's layout is
+    read once, and the per-frame fetch is inlined so its values stay in registers (checked
+    in the PPU assembly). A harness that compiles the old and the new mixer side by side
+    (x64, with and without fused multiply-add) found them bit-identical over 3,000 random
+    voices and 11 million frames, including every 16-bit value, loops, odd block sizes,
+    silent and held voices and pitch steps up to 1024.
+  - **A whole race, AI driving (run 67).** Scenario 33, 14 drivers, `--autopilot` from the
+    green light: 300-frame windows ran at 50-55 frames a second in quiet stretches and 9
+    in the busiest (dust and tyre smoke among several cars), where the game thread took
+    92-110 ms a frame (`render.timing_window cpu_update_only_ms` 34-41, `cpu_capture_ms`
+    53-70) and the RSX 14-30 ms. The busiest window's `profile.ms` (milliseconds per frame,
+    every thread): particle projection (`fx_draw`) 26.6, cars 16.1, render commands 12.6,
+    `audio_pump` 9.0, the render thread's rest of the frame (`submit`) 8.3, particle
+    simulation (`fx_sim`) 7.3, capture 6.3, scenery 5.3, draw list 5.2, surface effects
+    3.5. So the frame rate the owner saw is the CPU's, not the fill rate's. Mixer
+    (rewritten): `mix_ms_per_s` 114-206 with 16-33 voices. Paused: 60 frames a second;
+    GPU 10.8 ms tiled against 12.8 ms with `N`.
+  - **Catch-up captures (run 68).** In the tyre-smoke collapse the game ran up to five
+    logical steps a presented frame (`profile.counts` `steps` and `captures`, new), and each
+    step was followed by a whole scene capture that the main loop then cancelled
+    (`InvalidatePreparedScene`) because another step was due: particle projection, every
+    car's model and the scenery, up to four times a frame for nothing. Run 68 (scenario 11):
+    in its slowest 5-second windows (32-53 frames, 6-11 a second) `cpu_capture_ms` was
+    57-87 a frame against `cpu_update_only_ms` 28-46. A capture that will be superseded
+    now keeps only what changes state: the scenery was already skipped
+    (`emitSceneryGeometry`, renamed `emitGeometry`), and now particle projection and the
+    cars' appearance pass are too; `DamageAbove` still runs for every car the views would
+    draw, in the same order. Paused, run 68 was GPU-bound: 32 ms a frame (solid draws 18.3,
+    blended particles 5.5 over 13.7 million pixels); racing, 13.9 ms on average.
+  - **Run 69.** Scenario 41 (the quick race picks a random track, so runs 68 and 69 are
+    not the same race): the slowest 300-frame window ran at 16 frames a second (2,831
+    particles, four steps a frame). `rsx_debug` `j` (the scene jobs on the calling thread)
+    made no clear difference.
+  - **Test switches.** The quick race draws its track and car from the shared random state,
+    which is seeded from the clock at start-up, so every test raced something else.
+    `HP2_RACE_SEED` (PC) or `USRDIR/race_seed.txt` (PS3; `race.py --seed=N`) reseeds it
+    when the quick race starts; seed 20261202 picks scenario 11 with car 37 on both.
+    `HP2_TEST_NO_GEOMETRY` (headless) makes
+    every capture in a race session take the superseded path: with seed 20261202 a normal
+    run and such a run wrote the same 1,881 state lines (the whole race), so the skip
+    changes no game state. `rsx_debug` `y` gives superseded captures their full work back
+    (the behaviour before run 69), for A/B runs.
+  - **FXAA (PS3).** The 3D image had no anti-aliasing (the owner: jagged edges). The PC
+    renderer's FXAA (`filterFxaa`) is now an RSX fragment program, `hp2_fxaa_f.fcg`,
+    written without branches or comparisons (cgcomp's limits): the luma of the pixel and
+    its four diagonal neighbours; pixels whose spread is below max(1/32, an eighth of the
+    brightest) stay as they are, the others take two or four samples along the edge. The
+    display marks where its 3D image ends and the HUD begins
+    (`EcstasyFrame::MarkOverlayStart`, after `DisplayBlendPrevious`; `Seal` flags the
+    later commands `overlay`, which the draw list keeps as batch state). On such frames the
+    screen pass draws into a scene image laid out like a display buffer (its own tile
+    region); at the first overlay batch, or at the end of the pass, one screen triangle
+    filters it into the display buffer, and the mirror, HUD and menus draw on that, sharp.
+    `rsx_debug` `e` turns it off; `rsx.stats fxaa=` counts the filtered frames and
+    `rsx.gpucost` has its own `fxaa` line. Run 70: every frame filtered, 2.7-2.8 ms of GPU
+    time at 1280x720; racing, the GPU took 16.0 ms a frame on average (27.6 at most) while
+    the CPU took 31.5, so the filter costs no frame rate there. Paused screenshots with and
+    without `e` show the stair steps on 3D edges smoothed and the menu text unchanged.
+  - **A/B on one race (run 70).** Seed 20261202, AI driving, 140 s from the green light,
+    then Restart Race and 140 s with `y`. Without `y`: 31.7 frames a second, the slowest
+    5-second window 19.6, none below 15, and 60.2 logical steps a second (real time). With
+    `y`: 12.5 frames a second, the slowest window 6.8, 23 of 28 windows below 15, and 49.2
+    steps a second (the game in slow motion). The FPS counter showed 17 at the end of the
+    first race. Without `y` the game thread's sections took 25.8 ms a frame and the render
+    thread's 14.3 (`profile.ms`, race means); the game thread also waits in `SubmitFrame`
+    while the render thread builds the draw list and uploads (`rsx.stats` `build_ms` 4.5
+    and `upload_ms` 1.6 a frame).
+  - **Audio output buffer (run 71), no gain, reverted.** `audio.mix` in run 70:
+    `mix_ms_per_s` 92-215 racing, and 10 with no voice at all (paused), about 53 us for a
+    256-frame block that only clears and clamps. The idea was that the port's own buffer
+    made each access slow. Run 71 mixed in cached memory and copied each finished block to
+    the port with 16-byte stores, with `rsx_debug` `m` for the old mix, on seed 20261202.
+    The copy cost 0.45 ms a second, but the mix did not get cheaper: 80-172 ms a second
+    racing (4.0-7.5 per voice) against 103-169 (3.7-7.5 per voice) with `m` in the same run
+    and 93-215 (4.9-8.0) in run 70. The cost is in the voices' own work, about 6 ms a
+    second per voice (on the order of 400 cycles per voice and output frame, on a shared
+    core), so the change and `m` are gone again. The mixer already avoids conversions
+    through memory (sample lookup tables, the cursor in registers); what remains is a
+    serial chain of dependent floating-point steps per frame on an in-order core.
+    - Run 71's race differed from run 70's from the start (the AI cars' first difference
+      at world loop 600, on the grid): a seeded PS3 race is the same event, not the same
+      race. Comparisons therefore stay inside one run, or use costs per unit of work: the
+      render thread's batch loop cost 3.3 us a drawn batch in both runs (2,790 batches a
+      frame, 9.1 ms a frame).
+  - **Batch loop, flag checks and the audio lock (run 72).** Changes: the audio device lock
+    is a firmware lightweight mutex (`sys_lwmutex`; a `std::mutex` is an lv2 kernel mutex
+    here, a system call to lock and another to unlock); the 168-byte record of each drawn
+    batch (the stall report's) is kept only with `rsx_debug` `L` or `n`; the texture LOD's
+    log2 of the view's Q scale is computed once per scale instead of once per batch. New
+    measurements: `rsx.bench` at start-up and `rsx.loop` (the batch loop's time per drawn
+    batch, every 5 seconds; with `h`, five phases of each batch). `rsx.bench`: a vertex
+    constant 82 ns (`rsxSetVertexProgramParameter`), a texture bind 176, a draw 86, a
+    `std::log` 226, an int-to-float conversion 25, a dependent L2 miss 145, command-buffer
+    stores 528 ns a KB, a kernel mutex lock and unlock 1,865 ns against 215 for the
+    lightweight one.
+    - Seed 20261202, one race, flag sets alternating: no flags file 2.2-2.4 us a drawn
+      batch (15 windows, three separate phases); `m` 3.0-3.1, `h` 3.1-3.2, `n` 3.2-3.4,
+      `hn` 3.3-3.6. `m` does nothing on the render thread: the difference was `Debug()`,
+      which searched the flag string, about 15 times a batch, whenever `rsx_debug.txt`
+      existed. Every flagged measurement of the batch loop so far carried about 0.7 us a
+      batch that the game does not have (run 71's 3.3 us above included); the game itself
+      costs 2.2-2.4. Run 73 makes `Debug()` a bit mask. Between flagged sets: the batch
+      records cost about 0.23 us a batch (`n` against `m`; with `h`, the draw phase grew by
+      0.25), the phase timing about 0.1.
+    - `h` phases, search included (ns a batch): checks 300, state 510, texture 1,010,
+      resident 610, draw 330; about five batches a frame took over 20 us (0.8 ms a frame).
+      The resident phase has no flag checks: its 0.6 us is vertex constants, about seven a
+      batch on average at 82 ns or more each.
+    - Without flags the race ran at 36.4 ms a frame (27.4 frames a second). Profiled work
+      was 38 ms a frame across the threads (batch loop 7.0, game thread waiting in
+      `SubmitFrame` 6.1, `RenderModel` 5.3, draw list 3.6, capture and scenery 2.9,
+      collisions about 2), and the mixer thread used 115-175 ms a second (20-33 voices):
+      the PPU's two hardware threads are close to full, so time saved on any thread counts.
+    - The audio lock's gain did not show against the scene's own variation (the pump took
+      0.77-1.11 ms a logical step across the sets); by `rsx.bench` it saves about 1.65 us
+      an acquisition, at 50-130 acquisitions a frame.
+  - **Mixer fast path and vertex constants in the command buffer (run 73).** Changes: the
+    software mixer (`bsound/include/NativeMixKernel.hpp`) mixes a voice's 16-frame span in
+    32.32 fixed point, with samples and fractions made floats through tables and four
+    independent frames a step, wherever no frame of the span reaches the buffer's end or its
+    loop end; the general path keeps everything else (`rsx_debug` `o`: the general path
+    only, `A`: every fast span mixed both ways and compared). Vertex program constants are
+    written straight into the command buffer (the six words of
+    `rsxSetVertexProgramParameter` for a float4; `i`: PSL1GHT's calls), after a start-up
+    check that compares both for every constant (`rsx.inline_constants`). `Debug()` is a bit
+    mask, so flagged A/B sets cost what the game costs.
+    - `rsx.bench`: a constant 98 ns through PSL1GHT, 19 ns inline; the check found the same
+      words for all 27 constants.
+    - Mixer, seed 20261202 (scenario 11), 10-second windows while racing: 45.6 ms of mixing
+      a second with the fast path (11 windows, 21 voices on average) against 135.4 with `o`
+      (5 windows, 26 voices); 99.8% of spans took the fast path. `A`: the largest difference
+      of one output sample's contribution 8.3e-6 (a 16-bit sample's step is 3.1e-5), the
+      largest position drift 3.0e-8 of a source frame, over 874,000 checked spans.
+    - Batch loop: 2,005 ns a drawn batch without flags (23 windows) against 2,328 with `i`
+      (20): inline constants save about 320 ns a batch (14%). `h` phases (ns a batch): checks
+      242, state 372, texture 618, resident 423, draw 215; the texture phase (bind 175 ns,
+      program loads, the general modes' tally) is next.
+    - Without flags: 28.0 ms a frame on average (35.8 frames a second), from 16.9 ms (light
+      windows, 1,300-1,900 batches) to 45 ms (4,000-4,800 batches). In the heavy windows the
+      render thread used 13 ms a frame (build 4.5, upload 2.2, batch loop and flip 6.5) and
+      hardly waited for the RSX: the game thread is the limit there, with its own capture
+      (`RenderModel` 7.7 ms, scenery 4.4, capture 3.1) and the extra logical steps a slow
+      frame brings (3 a frame against 1-2).
+    - The race ended before the flag plan did, then the game hit the
+      known post-race restore failure (`Replay DriveTarget count exceeds its actual source
+      capacity`, run 62); the driver had stopped earlier on an FTP timeout while setting
+      flags (it now retries).
+  - **Texture binds, program loads and vertex arrays in the command buffer (run 74).**
+    Changes: the batch loop writes texture binds (the 15 words of PSL1GHT's four texture
+    calls), fragment program loads and vertex array switches itself, after a start-up check
+    against PSL1GHT's words (`rsx.inline_commands`; `i` now covers these too); the batch
+    mode's small integers become floats through a table; the general-mode tally runs on one
+    frame in 16. New measurements: `rsx.loop` counts commands per drawn batch; `RenderModel`
+    is split into strip visibility (`model_vis`) and capture (`model_cap`); the game
+    thread's frame hand-off has its own section (`present`; `submit` is now the render
+    thread's own work).
+    - `rsx.bench`: a texture bind 218 ns through PSL1GHT, 72 inline. The check found
+      PSL1GHT's words for all 96 texture cases, 20 program loads and 15 vertex arrays.
+    - Seed 20261202, one race: 1,841 ns a drawn batch without flags (19 windows) against
+      2,210 with `i` (11): about 370 ns a batch for everything inline. A drawn batch sends
+      2.85 vertex constants, 0.42 texture binds, 0.11 program loads and almost no vertex
+      array switches. `h` phases (ns a batch): checks 248, state 388, texture 465, resident
+      427, draw 209 (with `i`: 262, 370, 608, 673, 212).
+    - Profile without flags, ms a frame: the game thread waits 6.9 in `present` (mostly the
+      draw list build and upload, which it cannot overlap), draw list 4.4, strip capture
+      3.8 (2,000-2,700 strips a frame, about 1.5 us a strip), strip visibility 1.9, the rest
+      of `RenderModel` 0.8, scenery 3.6, capture 2.0; the render thread's batch loop 7.9 and
+      its own set-up and flip 0.3.
+  - **New lines without reads, prefetches, and what the game thread waits for (runs 75-76).**
+    Changes: the vectors that the capture and the draw list build append to (draw commands,
+    batches, resident strips, vertices, indices) have each cache line they are about to fill
+    allocated zeroed (`dcbz`, `NativeAppend.hpp`: lines past the end and inside the capacity,
+    at most 4 KB ahead) instead of read from memory first (A/B: `Z`). Prefetches: the strip
+    after next in the model capture (all of its 256 bytes), the strip four ahead in the strip
+    visibility test, the batch four ahead in the renderer's texture pass. New measurements:
+    scenery on the screen views is split into its walk (`scn_walk`), strip visibility and
+    light contexts (`scn_prep`) and capture (`scn_cap`); the renderer's release of the frame
+    before retirement has its own section (`release`).
+    - Separate windows of the two flag sets are not comparable: the scenes differ (run 75's
+      `Z` windows drew 14% fewer batches), and neighbouring windows of one set differ by
+      +-15%. Per drawn batch, the capture was 10-15% cheaper with `dcbz` in neighbouring
+      windows of both runs, the draw list build unchanged.
+    - Run 76, ms a frame (seed 20261202): the release 0.74 (1.0 in the heaviest scenes), which
+      the game thread waits for; the texture pass 0.35 (0.6-0.8 before its prefetch); scenery
+      walk 0.7-2.2, prepare 0.2-1.0, capture 0.1-3.0. The heaviest window (58 ms frames, 454
+      models and 3,762 strips a frame, 2,400 particles simulated): the game thread waits 7.6
+      in `present`, captures for about 18 (strips 4.8, scenery 6.1, the rest of the capture
+      2.5, strip visibility 2.0) and simulates for about 11.
+  - **A/B inside one window, and what the mirror and the environment map cost (runs 77-78).**
+    rsx_debug `X` alternates the frames between variant 0 and variant 1 (`AdvanceAbFrame`, after
+    each hand-off); the test switches given with it (`Z` `Y` `U` `Q` `K`) act in variant-1 frames
+    only (`TestActive`). Each section is filed under its frame's variant (the renderer holds the
+    variant of the frame it works on, also after the hand-off): `profile.ms` is variant 0,
+    `profile.ms_b` variant 1, each with its frames' mean time (`frame_ms`, game thread, from one
+    hand-off to the next). Both variants see the same scenes, so differences of 1% show.
+    - Run 77, B-A in ms a frame (31-33 ms frames, standard error after +-): without line
+      zeroing (`Z`) the frame +0.05+-0.10 (the capture +0.33, `present` -0.32: the build is
+      slower with it); without the new prefetches (`Y`) +0.28+-0.15 (the texture pass +0.32,
+      strip capture +0.28). The prefetches stay.
+    - Run 78: without the release pre-pass (`U`) the frame -0.19+-0.06 (an artefact of the
+      per-frame alternation: run 79's blocks give +0.14+-0.06, so the pre-pass stays);
+      without the mirror's view (`Q`) -2.29+-0.19 (22 ms frames; strip visibility -0.65, the
+      build -0.57, strip capture -0.37); without the environment map's six views (`K`)
+      -1.20+-0.20 (42 ms frames; its views 0.62, strip visibility -0.76). Visual choices, not
+      made here.
+    - A frame also waits for the work of the two before it (the renderer's batch loop of the one
+      before when it is still running, and through that loop's wait for the GPU, the GPU's work of
+      the one before that). Alternating every frame files those effects under the other variant
+      (one frame back) or the same (two back): `U` moves work between the renderer's release and
+      the next frame's game thread, so its run-78 number is partly that. From run 79 the variants
+      alternate in blocks of 8 frames, and a block's first two frames count for neither.
+    - GPU time (`rsx.gputime`, one frame in 150): 13-17 ms in most scenes, 27-48 ms with heavy
+      smoke (particles 16 ms for 33 million blended pixels, near the RSX's fill rate). The
+      renderer waited for the GPU (`gpu_wait_ms`) in 3 of about 40 five-second windows: the
+      frame rate is the CPU's in all other scenes. The heaviest scenes (500 models, 4,100 strips,
+      3 logical steps a frame) take 42-56 ms.
+    - The seeded race ends after about 330 s; with the autopilot the game then stops with the
+      post-race replay restore error (run 62). Test phases end before that.
+  - **Blocks of frames, catch-up captures, and why heavy scenes cost more than their work (run 79).**
+    `X` now alternates blocks of 8 frames, and each block's first two frames count for neither
+    variant (profile bucket 3). Superseded captures (catching up, no geometry) are filed in a
+    bucket of their own and logged as `profile.ms_s`, per frame of the window.
+    - Line zeroing in the draw list build (`B`): the build 0.11 ms faster without it, the frame
+      unchanged (+0.07+-0.22): removed from the build (and the `B` switch with it), kept in the
+      capture.
+    - The release pre-pass (`U`): without it the frame is 0.14+-0.06 ms slower; run 78's
+      opposite sign was the per-frame alternation's (its work moves into the next frame). Kept.
+    - The mirror's view (`Q`): -9.2+-2.3 ms a frame; in the late, heavy windows 42-67 ms frames
+      became 32-47 ms (24-33%), with the renderer not waiting for the GPU (CPU-bound).
+    - Superseded captures: 2-7.5 ms a frame in heavy windows (about 2 ms each; the rest of the
+      capture with the HUD 0.6, the scenery walk 0.5, scene extras 0.2, environment views 0.2).
+      The walk stays (near-LOD history, current zone, animated models per logical step).
+    - Why: logic runs at 60 Hz, so a frame of T ms carries T/16.7 logical steps, each with its
+      simulation (about 4 ms in heavy scenes) and, after the first, a superseded capture (about
+      2 ms). T = F + (T/16.7) x C solves to T = F / (1 - C/16.7): with C about 6 ms each ms of
+      per-frame work F costs about 1.6 ms of frame time, and each ms of per-step work C about
+      3-4 ms. Per-step costs are worth the most.
+  - **The audio pump's pool search (run 80).** Every acknowledged audio request (30-60 a frame
+    in a race) searched the whole sample pool (255 slots or more) for movie voices left retiring
+    for want of a command slot (`retiring` 2), nearly always finding none: on the PS3 most of the
+    audio pump, as each slot visit missed the cache. The search now runs only while such a voice
+    may exist (`movieStopsPending`, set where `worldAudioRetireVoice` leaves one, cleared when a
+    search gives every one its STOP).
+    - A/B (`J`, the search on every acknowledgement): the audio pump 1.88 against 0.14 ms a
+      frame, the frame 2.21+-0.51 ms slower (32.6 ms frames, 6.8%). Kept; `J` removed.
+    - The batch loop at low SMT priority (`I`, `or 1,1,1` until the flip): no change
+      (-0.01+-0.24 ms). Removed.
+    - The environment map's six views (`K`) by blocks: 2.52+-0.29 ms a frame (30.9 ms frames,
+      8.2%; strip visibility 0.53, and the logical steps' sections from fewer steps). A visual
+      choice, not made here.
+    - The same seed does not give the same scenes at the same race time from run to run (the
+      heavy stretches move), so only the variants within one run compare.
+  - **Inline scalar operations and the particle step's group constants (run 81).**
+    - `bScalarAdd`/`Multiply`/`Divide`/`SquareRoot`/`FiniteRatio` (`bMath.hpp`) are inline:
+      out of line, each of their 1,300 call sites (car physics, movers, rigid bodies, engines)
+      was a call, and the PPU kept spilling its float registers around them. The game libraries
+      build with `-ffp-contract=off` and without fast-math, so each stays one rounded float
+      operation. Not switchable, so measured per unit across runs (`perunit.py`, medians over
+      the racing windows): a mover's step (`col_movers` over the mover steps) 78 and 71 us in
+      runs 79-80, 55 us in run 81; driver think 228-230 to 200 us a logical step, `drive` 100
+      to 90, `prestep` 130-145 to 120.
+    - The particle step works out its group's constants once per group (animation period and
+      cell mask, drag, gravity, the followed car's motion) and takes the byte and 16-bit
+      fields' floats from tables (the PPU makes a float of an integer by storing and loading
+      it back: a load-hit-store stall each). The same operations in the same order: `F`
+      (both ways on every particle, compared field by field, floats bit for bit) found no
+      difference in about 3 million particle steps. A/B (`J`, the old step): `fx_sim` 1.05
+      against 0.86 ms a frame (-18%, +-0.04); the frame within its noise (+0.24+-0.31).
+    - An A/A check (`X` alone, 13 windows): frame -0.04+-0.08 ms, every section within 1-2%:
+      the block method has no bias of its own.
+    - The old step and its switches (`J`, `F`) are gone (run 83).
+  - **Link-time optimization (run 82).** `HP2_PS3_LTO` builds the game libraries and the
+    executable with `-flto` (the `--wrap` implementations and `sbrk` stay ordinary objects;
+    `-mminimal-toc` and `-ffp-contract=off` also at the link, since code is generated there).
+    The game boots, races and draws as before. Per unit against run 81 (medians over the racing
+    windows): mover step 54.8 to 53.9 us, particle step 618 to 624 ns, think 200 to 200 us a
+    step, strip capture 1.18 to 1.17 us, strip visibility 0.83 to 0.86 us, draw list 1,358 to
+    1,334 ns a command, release 285 to 287 ns a command, batch loop 1,839 to 1,815 ns a batch:
+    all within 1-2%. The hot loops' helpers were already in their own source files, or inline
+    since run 81. Off by default.
+    - The watchdog's render samples while the game thread waits for retirement (late race):
+      the draw list's per-command state 25-35%, resident transforms and residency 13-21%, the
+      frame's release 9-15%, texture lookups 4-8%.
+    - Heaviest quarter of the racing windows (frame 38-41 ms): the game thread waits 8.4 ms a
+      frame in `present`, which is the frame's draw list build (4.9-5.5), release (1.2-1.3),
+      textures and upload; the batch loop (`commands`, 9.7-11.5) runs beside the next update.
+  - **The frame's release after the flip (run 83).** The render thread destroyed the frame's
+    draw commands (their light contexts' shared references), posed strips and world polygons
+    before it retired the frame, so the game thread waited for that in `present`.
+    `EcstasyFrame::Complete` now hands them to an `EcstasyFrame::RetiredStorage` that the RSX
+    device keeps, and the render thread destroys them after the flip, beside the next update
+    (`release_late`). `CaptureStrip` also moves its specular and reflection strips into its
+    output instead of copying them.
+    - A/B (`B`, the release before retirement as before): `present` 5.43 against 6.07 ms a
+      frame (-0.64+-0.07), the frame 25.79 against 26.13 ms (-0.34+-0.12). The release itself
+      takes 1.02 ms after the flip against 0.71 before retirement, as it now shares the PPU
+      with the game thread.
+    - Memory: one more frame's commands and posed strips are alive until the flip. The lowest
+      free user memory in the race: 19.1 MB, against 23.3 and 28.8 MB in runs 81-82 (runs vary
+      by about 5 MB on their own); large blocks 123.2 against 119.1-119.9 MB at their peak, no
+      allocation failures.
+    - LTO stays off by default (run 82).
+  - **The particle projection without library floor/trunc or integer-float moves (run 84).**
+    The PPU has no floor or trunc instruction (no `frim`/`friz`): newlib's `floorf` goes
+    through `modff` and moves the value through memory both ways, and the projection
+    (`RenderWorldParticles`) took up to ten floors or truncations a drawn particle, besides
+    about ten integer-float conversions (age, atlas cell, colour lanes, rotation, depth key).
+    Now `floorExact`/`truncExact` (adding and subtracting 2^23 in float arithmetic, then a step
+    down), the byte tables of the particle step, and the four colour lanes summed in a double
+    with one conversion. Each helper gives exactly the float it replaces for every input (all
+    2^32 floats and all 16-bit integers checked on the PC).
+    - `F` (both projections on every group, quads and depth keys compared bit for bit): no
+      difference in 852,900 drawn particles (3,000 frames).
+    - A/B (`J`, the old projection): `fx_jobs` 0.73 against 0.86 ms a frame (-16%, +-0.04),
+      `fx_draw` 0.27 against 0.30, the frame -0.17+-0.10 ms. The old projection and `J`/`F`
+      are gone.
+  - **Tried and reverted: the strips' facing test without integer-float moves (run 85).**
+    `stripFacingVisible` (the cone test of angular models' strips) makes eight moves between
+    the float and integer registers, three of them in `vectorArcSineAngle`. A version with one
+    (table floats for the strip's integers, the arcsine and its 16-bit wraps in float
+    arithmetic) was exact: equal over all 2^32 dot products and 2^16 cone angles on the PC, and
+    `F` found no different result on the PS3. A/B (`I`): `model_vis` 1.80 against 1.79 ms, no
+    difference (+-0.01), as few race strips take the cone test. Reverted.
+  - **Particle projection on the SPUs (run 86), the first SPU work.** One SPU thread group of
+    six threads for the session (`src/host/ps3/ps3_spu_particles.cpp`, program
+    `src/host/ps3/spu/particle_spu.c`, built by spu-gcc and embedded like the shaders). The
+    threads sleep on a 128-byte control line (lock-line reservation lost event: no system call
+    to wake them), take groups from its counter, follow each group's particle list by DMA (the
+    next particle fetched while one is projected), and write the quads to a region of their own
+    (3,072 quads each, 1.3 MB in all). The engine hands over the view's and the groups'
+    constants (`indep/inc/NativeParticleOffload.hpp`) and attaches the results in group order;
+    a group with an error or a non-finite value gives the whole view back to the PPU.
+    - Exact: every float operation runs in double precision and is rounded to single (round to
+      nearest), which for + - * / is the IEEE single result; float constants are written as
+      bits (spu-gcc rounds decimal float constants towards zero). Check (`F`: both ways, every
+      group compared bit for bit): no difference in 13 windows of 1,500-2,750 particles and
+      260-600 groups a frame. No view was given back.
+    - A/B (`J`, the PPU's projection, by blocks, 19 windows): particle time 1.05 against 1.26
+      ms a frame, the frame -0.21+-0.13 ms. With many small groups the SPUs win up to 1.2 ms
+      a frame (2.82 to 1.66); with a few large groups (the last windows: six groups, 700
+      particles) they lose 0.1 ms, as each group's list is walked by one SPU, particle after
+      particle (double-precision operations stall the SPU for 6 cycles each).
+    - The larger SPU candidates are the draw list build (4.3 ms a frame here) and strip
+      visibility and capture.
+  - **Particle chunks across the SPUs (run 87).** The PPU copies the view's particles, group
+    after group in list order, into one flat array (20 bytes each) and cuts each group into
+    chunks of up to 32; the SPUs take chunks from the control line's counter (no list walk by
+    DMA any more), and write each chunk's quads and depth terms at the chunk's own slots. The
+    PPU sums each group's depth terms in list order (projectGroup's sum) and attaches the
+    group's quads in pieces (`EcstasyParticleSpan`), without a copy of its own. The output
+    buffers are 0.45 MB (run 86: 1.3 MB).
+    - Check (`F`): no difference in 10 windows of up to 3,270 particles and 831 groups a frame;
+      no view given back.
+    - A/B (`J`, 24 windows): the particle stage (`fx_jobs` + `fx_attach` + `fx_draw`) 0.65
+      against 1.13 ms a frame, the frame 24.95 against 25.68 ms (-0.73+-0.13, 2.9%; more than
+      the stage's own time: the PPU's second hardware thread no longer projects).
+  - **Draw-command digests from the SPUs (run 88).** The draw list builder spent its time
+    reading each command's objects (the 408-byte command, its 256-byte strip, the texture and
+    its authored record). The SPUs now gather that beside the builder's two threads
+    (`src/render/common/draw_digest.h`, `src/host/ps3/spu/digest_spu.c`, the second job of the
+    one SPU program): for every 32 commands in draw order they fetch the commands, strips and
+    new textures with list transfers, and write one 144-byte record a command plus the chunk's
+    distinct local-to-clip matrices. They copy and compare bits only; the builder builds a
+    resident strip's batch from the record with the code of the general path (`buildFromDigest`
+    in `draw_list.cpp`), and every other command, and any strip the general path would refuse
+    or light on the CPU, from the command as before. The game's object layout reaches the SPUs
+    as offsets filled in by the host (`FillDigestLayout`); PPU pointers are 8 bytes holding
+    32-bit addresses. The matrices are shared by the builder's own rule, so the transforms
+    come out the same as without digests.
+    - Check (`l`, the list built both ways and compared field by field, 13 windows): no
+      difference; 85% of the commands are built from digests; the builder waits for the SPUs
+      once a thread (its first chunk).
+    - A/B (`I`, 24 windows): `drawlist` 3.45 against 4.32 ms, the frame 25.48 against 26.70 ms
+      (-1.22+-0.17, 4.8%).
+  - **Digest follow-ups (runs 89-92).** The builder prefetches the records the SPUs wrote
+    (four commands ahead) and the batch and resident slots it fills next, and the raster and
+    depth-range lookups compare their keys in place (stored-then-loaded keys stalled the
+    PPU). `drawlist` 2.81 against 3.73 ms, the frame -1.14+-0.23 ms (run 91, `I`). Timed by
+    part (check mode only, `dg_*`/`dgk_*` counts): the wait for the SPUs is about 0.04 ms;
+    the commands that are not solid strips (particle groups, world strips, polygons) took
+    about half of the stage's thread time.
+  - **Packed commands (runs 93-101).** The SPUs also gather every polygon, particle group and
+    world strip command (digest state 2): a block in the job's extras holds a copy of the
+    command, bytes 0x4e..0x79 of its texture's authored record with the texture's two flags,
+    and the polygon, quads or vertices it draws, with the copy's pointer redirected to them
+    (the two vector kinds: to a begin/end/capacity triple in the block). The builder's general
+    path then reads one prefetched run of memory. Blocks over 4096 payload bytes, or past
+    40960 bytes a chunk or 768 KB a frame, are left to the builder. The check also compares
+    every block with its command (`dgp_*`), and on a difference names where the two lists
+    first differ (`digest_where`, `digest_fields`, `dgm_*`). Runs 93-99 found the vector
+    headers arriving empty when their transfer list was issued beside the strips' list on the
+    same tag; they are now fetched after it, by the list path the rest uses.
+  - **Vertices in registers (runs 102-104).** Timing the general path's parts (`dgg_*`) showed
+    two thirds of it in writing vertices: each one was built in memory, tested there and
+    copied, and every load of a value just stored stalls the PPU. Builds with digests now
+    work each particle quad, world strip, world polygon and UI polygon vertex out in
+    registers (the same operations in the same order; no contraction: `-ffp-contract=off`),
+    test it there and write it once, in place; the builds without digests keep the old code,
+    so the check compares the two.
+    - Check (`l`): no difference in any window, including one whole race (run 103).
+      A particle group costs about half of what it did (about 150 against 320 ticks).
+    - A/B (`I`, run 104, 24 windows): `drawlist` 2.97 against 4.08 ms (-1.11+-0.07), the
+      frame 28.11 against 29.86 ms (-1.75+-0.26).
+    - Runs 100 and 102 ended in a scene where the GPU was the limit (`gpu_wait_ms` 43, the
+      frame 59 ms, with and without digests alike); runs 101, 103 and 104 did not reach it.
+      Not explained yet (the two lists are identical in every checked frame, so the builder
+      is not the cause; a handbrake burnout, run 105, made no smoke and no such state): runs
+      now take a screenshot at their end to catch the scene.
+  - **Strip visibility and capture on the SPUs: not done.** `model_vis` (1.5-2.6 ms) is
+    200-550 calls a frame of about 5 microseconds each, every one needed at once by the
+    capture that follows it, and waking the SPUs for a job costs about 40 (the builder's
+    wait for its first chunk); only one job for all models would pay, which means splitting
+    the engine's render calls into a collecting and a capturing pass around state they read
+    as they go. `model_cap` writes 408-byte commands holding a counted light context on the
+    PPU. Both already use what gave gains there (VMX bounds, prefetch, `dcbz`, scene jobs).
+  - Particle step on the SPUs (runs 106-109): run 106 showed no GPU-limited state but a CPU-bound
+    heavy stretch (frames 36-54 ms, 2-3 logic steps a frame, up to 9,600 particle steps a frame,
+    `fx_sim` up to 1.4 ms). `worldParticlesAdvance` now only walks the lists (retiring dead
+    particles and empty groups in order) and gathers the live particles and their groups'
+    constants into flat records (`NativeParticleOffload.hpp`, `nativeParticleStepper`); the SPU
+    program's job 2 (`particle_spu.c`, `StepRecord`) does `advanceParticleGrouped` operation for
+    operation in double precision rounded to single, with a correctly rounded `Sqrt` (estimate,
+    then the neighbouring float whose rounding interval holds the root); it gives the step back
+    on any denormal or non-finite value. The game thread takes chunks from the same counter
+    while the SPUs run (it steps those particles directly), then copies the SPUs' records back.
+    A step when the renderer holds the SPUs for a draw list, or with fewer than 256 particles,
+    stays on the PPU. Switches: `S` = the old PPU step, `s` = both, compared bit for bit (the
+    PPU's kept). Results: check over runs 107 and 109, 0 mismatches, 0 give-backs. A particle
+    costs about 140 ns of walk + 170 ns of run + 50 ns of copy back against 620 ns before
+    (run 108 without the helping game thread: 235 ns of run). Run 109 A/B (`XS`): `fx_sim` 0.45
+    vs 0.69 ms (-0.24 +- 0.06), frame 36.65 vs 37.01 ms (-0.36 +- 0.15). What is left is mostly
+    the linked-list walk; the SPU's arithmetic is slow because it is done in doubles (two lanes
+    of a vector at a time would about halve it; not done).
   - Tools: `tools/ps3/console.py` (upload/select/press/shot/log/cleanup); `shot OUT FLAGS`
     renders one audited frame with rsx_debug-style flags (`u` untextured, `d` no depth test,
     `w` white textures, `f` no fog).

@@ -2087,8 +2087,10 @@ void pursuitManagerDoSnapshot(PursuitManager* manager,ReplaySnapshot* snapshot)
             int8_t id=-1;
             replaySnapshotMoveData(snapshot,&id,1,1,1);
             PursuitCollisionGroup* group=nullptr;
-            hp2::Require(pursuitManagerAllocateGroup(manager,id,nullptr,&group)==WORLD_SERVICES_OK,
-                "CopManager snapshot cannot reconstruct its original pursuit pool");
+            const auto allocated=pursuitManagerAllocateGroup(manager,id,nullptr,&group);
+            if(allocated!=WORLD_SERVICES_OK)
+                hp2::Require(false,"CopManager snapshot cannot reconstruct its original pursuit pool: id="+
+                    std::to_string(id)+" result="+std::to_string(static_cast<int>(allocated)));
         }
     } else {
         for(size_t index=0;index<manager->groupCount;++index){

@@ -1,0 +1,28 @@
+// RSX fragment program for the common draw: texture function 0 (modulate), textured, no
+// Select Car premultiply, no bring-up view. HP2_ALPHA_TEST picks the alpha test (0 none,
+// 1 discard a <= 0, 2 discard floor(a*128) <= 48, which is a < 49/128: floor(x) >= 49
+// exactly when x >= 49, and a*128 is exact, so hp2_f.fcg's floor and clamp are not needed
+// here, four instructions fewer; rsx_debug G compares). The device draws a batch with it
+// instead of hp2_f.fcg when the batch's mode allows; the result is the same, since for
+// these modes every selection in hp2_f.fcg keeps its first operand. hp2_f.fcg explains the
+// rules kept here: the GS level of detail, inputs read once with an ADD, no branches or
+// comparisons (no H registers: `cgc -profile fp40` must list "0 H-regs").
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    const float4 zero = vExtra.zzzz;
+    const float4 extra = vExtra + zero;
+    const float4 colourIn = vColorIn + zero;
+    const float4 modeIn = vModeIn + zero;
+    const float4 texcoord = vTexcoord + zero;
+    const float lod = colourIn.w * log2(abs(texcoord.w)) + modeIn.w * log2(abs(texcoord.z)) + extra.w;
+    float4 s = tex2Dlod(uTexture, float4(texcoord.xy / texcoord.z, 0.0, lod));
+    s.a = s.a * (255.0 / 128.0);
+    const float4 r = s * float4(colourIn.rgb, extra.x);
+#if HP2_ALPHA_TEST == 1
+    clip(r.a - 1.0 / 65536.0);
+#elif HP2_ALPHA_TEST == 2
+    clip(r.a - 49.0 / 128.0);
+#endif
+    return r;
+}
