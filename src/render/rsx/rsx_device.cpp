@@ -6,6 +6,7 @@
 #include "indep/inc/Texture.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativePerfTrace.hpp"
 #include "indep/inc/NativeAppend.hpp"
 
 #include "hp2_f_program.h"
@@ -89,8 +90,23 @@ void GraphicsHandler(const u32 value) { g_rsxFault = value ? value : 0xffffffffu
 // the vertical blanks of each period, since the render thread's frame time no longer waits
 // for the blank (Flip).
 std::atomic<u32> g_flipsDone{0};
-void FlipHandler(const u32) { g_flipsDone.fetch_add(1, std::memory_order_relaxed); }
+void FlipHandler(const u32)
+{
+    const u32 ordinal = g_flipsDone.fetch_add(1, std::memory_order_relaxed) + 1u;
+    // The callback ordinal is not a frame ID. Keep the callback free of GCM queries,
+    // allocation and I/O; the display lane has this callback as its only writer.
+    if (hp2::perf::Enabled())
+        hp2::perf::Record(hp2::perf::Lane::Display, hp2::perf::Event::FlipShown, 0, ordinal);
+}
 constexpr unsigned kBufferCount = 3; // shown, waiting for its flip, being drawn (Flip)
+
+std::uint32_t PerfFloatBits(double value) noexcept
+{
+    const float converted = static_cast<float>(value);
+    std::uint32_t bits;
+    std::memcpy(&bits, &converted, sizeof(bits));
+    return bits;
+}
 
 unsigned AlignUp(unsigned value, unsigned alignment) { return (value + alignment - 1) & ~(alignment - 1); }
 
@@ -527,6 +543,14 @@ struct RsxDevice::Impl {
     unsigned periodFrames{};
     std::chrono::steady_clock::time_point periodStart{};
     std::chrono::steady_clock::time_point lastFrame{};
+    // Opt-in trace state belongs to the current render invocation. Counters below
+    // describe this frame, independently of the five-second aggregate reset.
+    bool traceOn{}, traceRetired{};
+    std::uint64_t traceFrame{}, traceTimingFrame{}, traceLastFlush{}, traceMaxFlushGap{};
+    std::uint32_t traceUploadedBytes{}, traceEvictedBytes{}, traceResidentBytes{};
+    std::uint32_t traceFlushes{}, traceEmptySupply{}, traceFlipOrdinal{};
+    void TraceSupply();
+    void TraceConfig() const;
 
     void Initialize();
     void Shutdown();
@@ -633,7 +657,7 @@ struct RsxDevice::Impl {
     void WriteScreenshot();
     void DrawTestPattern(unsigned byteOffset); // bring-up: known colours through every shader path
     Texture testTexture;
-    void Render(EcstasyFrame& frame);
+    void Render(EcstasyFrame& frame, std::uint64_t traceTicket);
 
     // Render thread. The game thread hands each frame over (Submit) and waits only until
     // Render has retired it (frame.Complete(), once geometry and textures are in RSX
@@ -646,6 +670,7 @@ struct RsxDevice::Impl {
     std::mutex renderMutex;
     std::condition_variable renderWake, renderDone;
     EcstasyFrame* pendingFrame{};
+    std::uint64_t pendingTraceTicket{};
     bool renderBusy{}, frameRetired{}, renderStop{};
     std::exception_ptr renderFailure;
     static void RenderThreadEntry(void* self);
@@ -1385,15 +1410,26 @@ void RsxDevice::Impl::Flip()
             while (gcmGetFlipStatus() != 0) usleep(200);
         gcmResetFlipStatus();
         gcmSetFlip(context, static_cast<u8>(currentBuffer));
+        TraceSupply();
         rsxFlushBuffer(context);
         gcmSetWaitFlip(context);
     } else {
         if (!first) gcmSetWaitFlip(context);
         gcmResetFlipStatus();
         gcmSetFlip(context, static_cast<u8>(currentBuffer));
+        TraceSupply();
         rsxFlushBuffer(context);
     }
     flipWaitsAfter = waitAfter;
+    ++traceFlipOrdinal;
+    if (traceOn) {
+        // This identifies a queue request, not proof that its image was displayed.
+        const u64 blank = gcmGetVBlankCount();
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::FlipQueued, traceFrame,
+            traceFlipOrdinal, currentBuffer, static_cast<u32>(blank));
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::FlipQueueVblank, traceFrame,
+            static_cast<u32>(blank), static_cast<u32>(blank >> 32));
+    }
     currentBuffer = (currentBuffer + 1) % kBufferCount;
     firstFlip = false;
 }
@@ -1437,6 +1473,7 @@ void RsxDevice::Impl::Evict(unsigned needed)
     unsigned freed = 0;
     for (const auto& victim : order) {
         auto it = textures.find(victim.second);
+        if (traceOn) traceEvictedBytes += it->second.bytes;
         rsxFree(it->second.memory);
         textureBytes -= it->second.bytes;
         freed += it->second.bytes;
@@ -1504,10 +1541,38 @@ void RsxDevice::Impl::SetTiles(bool on)
 void RsxDevice::Impl::EnsureGpuIdle()
 {
     if (gpuIdle) return;
+    if (traceOn)
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuWaitBegin,
+            traceFrame, traceRetired ? 1u : 0u, labelValue);
     const auto waitStart = std::chrono::steady_clock::now();
     WaitForLabel(labelValue);
     waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
     gpuIdle = true;
+    if (traceOn)
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuWaitEnd,
+            traceFrame, traceRetired ? 1u : 0u, labelValue);
+}
+
+void RsxDevice::Impl::TraceSupply()
+{
+    if (!traceOn) return;
+    const auto now = hp2::perf::Now();
+    if (traceLastFlush) traceMaxFlushGap = std::max(traceMaxFlushGap, now - traceLastFlush);
+    traceLastFlush = now;
+    ++traceFlushes;
+    gcmControlRegister volatile* control = gcmGetControlRegister();
+    // A point observation before an existing flush, not an elapsed GPU-idle time.
+    // These reads neither advance put nor add commands or synchronization.
+    if (control->get == control->put) ++traceEmptySupply;
+}
+
+void RsxDevice::Impl::TraceConfig() const
+{
+    if (!traceOn) return;
+    hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderConfig, traceFrame,
+        static_cast<u32>(debugMask[0]), static_cast<u32>(debugMask[0] >> 32), threaded ? 1u : 0u);
+    hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderConfigHigh, traceFrame,
+        static_cast<u32>(debugMask[1]), static_cast<u32>(debugMask[1] >> 32), static_cast<u32>(shotStage));
 }
 
 void RsxDevice::Impl::ReadGpuTiming()
@@ -1520,8 +1585,10 @@ void RsxDevice::Impl::ReadGpuTiming()
     std::array<double, 15> passMs{};
     const u64 first = gcmGetTimeStamp(0);
     u64 previous = first;
+    bool traceInvalidTiming = first == 0;
     for (unsigned k = 1; k < timingCount; ++k) {
         const u64 now = gcmGetTimeStamp(k);
+        traceInvalidTiming = traceInvalidTiming || now == 0 || now < previous;
         const double ms = now >= previous ? static_cast<double>(now - previous) / 1e6 : 0.0; // nanoseconds
         previous = now;
         const u16 category = timingCategory[k];
@@ -1531,6 +1598,23 @@ void RsxDevice::Impl::ReadGpuTiming()
         if (category / 128 < passMs.size()) passMs[category / 128] += ms;
     }
     const double total = static_cast<double>(previous - first) / 1e6;
+    if (traceOn) {
+        // Reuse only reports already requested by the renderer. Their original
+        // submission ticket survives the next Render that consumes them.
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuSample,
+            traceTimingFrame, PerfFloatBits(total), timingCount,
+            (timingTruncated ? 1u : 0u) | (traceInvalidTiming ? 2u : 0u));
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderParticleCoverage,
+            traceTimingFrame, timingParticleQuads, PerfFloatBits(timingParticlePixels / 1000.0),
+            timingParticleOffCentre);
+        for (const auto& entry : costs) {
+            const unsigned category = entry.first, sub = category % 128;
+            const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa;
+            hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuCategory,
+                traceTimingFrame, category, PerfFloatBits(entry.second.ms),
+                run && category < timingDraws.size() ? timingDraws[category] : entry.second.stamps);
+        }
+    }
     char line[600];
     int n = std::snprintf(line, sizeof(line),
         "frame=%llu total_ms=%.2f stamps=%u%s particle_quads=%u particle_kpixels=%.0f particle_offcentre=%u/%.0f",
@@ -1663,6 +1747,7 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
         }
     }
     std::memcpy(entry.memory, textureStaging.data(), bytes);
+    if (traceOn) traceUploadedBytes += bytes;
     u32 offset = 0;
     rsxAddressToOffset(entry.memory, &offset);
     entry.gcm = white.gcm;
@@ -1818,6 +1903,7 @@ void RsxDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, co
         for (std::uint32_t k = 0; k < count; ++k) stagedIndices[k] = residentVertices + local[k];
         std::memcpy(residentMemory + residentVertices * kResidentStride, stagedVertices.data(), unique * kResidentStride);
         std::memcpy(residentMemory + kResidentVertexBytes + residentIndices * 4u, stagedIndices.data(), count * 4u);
+        if (traceOn) traceResidentBytes += unique * kResidentStride + count * 4u;
         residency.revision = r.revision;
         residency.generation = residentGeneration;
         residency.indexOffset = kResidentVertexBytes + residentIndices * 4u;
@@ -1951,11 +2037,41 @@ void RsxDevice::Impl::WriteScreenshot()
     log("rsx.screenshot", screenshotPath.c_str());
 }
 
-void RsxDevice::Impl::Render(EcstasyFrame& frame)
+void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     ++frameNumber;
+    traceOn = hp2::perf::Enabled();
+    traceFrame = traceTicket;
+    traceRetired = false;
+    traceUploadedBytes = traceEvictedBytes = traceResidentBytes = 0;
+    traceFlushes = traceEmptySupply = 0;
+    traceLastFlush = traceMaxFlushGap = 0;
+    const auto traceUploadsBefore = uploadsThisPeriod, traceEvictionsBefore = evictionsThisPeriod;
+    const auto traceResidentsBefore = residentUploads, traceResetsBefore = residentResets;
+    const auto traceDrawnBefore = loopDrawn, traceTrianglesBefore = residentTriangles;
+    const auto traceWrapsBefore = commandWraps;
+    // Declared first so its destructor runs after late frame release and local
+    // staging destruction. Failure marks the incomplete render, rather than
+    // inventing a successful retirement/flip.
+    struct TraceEnd {
+        Impl& self;
+        int exceptions;
+        ~TraceEnd()
+        {
+            if (self.traceOn)
+                hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderEnd,
+                    self.traceFrame, std::uncaught_exceptions() > exceptions ? 1u : 0u);
+        }
+    } traceEnd{*this, traceOn ? std::uncaught_exceptions() : 0};
+    if (traceOn) {
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderBegin, traceFrame,
+            static_cast<u32>(frame.Commands().size()), width, height);
+        gcmControlRegister volatile* control = gcmGetControlRegister();
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuPointers,
+            traceFrame, control->get, control->put, 0);
+    }
 
     HP2_RENDER_DETAIL(1001);
     // A/B tests: rsx_debug.txt is read again every 300 frames (S still only at start-up).
@@ -1993,6 +2109,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
             log("rsx.debug_flags", detail);
         }
     }
+    TraceConfig();
     DrawListOptions options;
     options.width = width;
     options.height = height;
@@ -2028,6 +2145,10 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     builder.Build(frame, options);
     HP2_RENDER_DETAIL(1002);
     const auto built = Clock::now();
+    if (traceOn)
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderBuilt, traceFrame,
+            static_cast<u32>(builder.Batches().size()), static_cast<u32>(builder.VertexCount()),
+            static_cast<u32>(builder.IndexCount()));
 
     // The geometry buffer, residents and texture memory are single-buffered: see EnsureGpuIdle.
     gpuIdle = false;
@@ -2052,12 +2173,14 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         screenshotPath.clear();
         SetDebugFlags(savedFlags);
         shotStage = 0;
+        TraceConfig();
     }
     const bool logColours = shotStage == 1 && !firstFlip; // bring-up: per-kind audit of the shown frame
     if (logColours) {
         savedFlags = debugFlags;
         SetDebugFlags(shotFlags);
         shotStage = 2;
+        TraceConfig();
         log("rsx.shot_flags", debugFlags.c_str());
     }
     struct KindTally {
@@ -2127,6 +2250,10 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         for (std::size_t p = 0; p < stagedPalettes.size(); ++p)
             std::memcpy(geometry + paletteStart + p * 1024u, stagedPalettes[p].data(), 1024u);
         if (fxaaFrame) WriteFxaaTriangle(fxaaVertexByte, fxaaIndexByte);
+        if (traceOn)
+            hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderCopyDone, traceFrame,
+                static_cast<u32>(vertexBytes), static_cast<u32>(indexCount * sizeof(std::uint32_t)),
+                copyEarly ? 1u : 0u);
     };
     if (fits && copyEarly) {
         EnsureGpuIdle();
@@ -2168,25 +2295,46 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     // call, after the flip, not while the game thread waits for retirement (run 83; rsx_debug
     // B: here, as before). They are this device's by then: the frame may be gone.
     const bool lateRelease = !hp2::TestActive(hp2::kTestEarlyRelease);
+    if (traceOn)
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderReleaseBegin, traceFrame, 0);
     frame.Complete(lateRelease ? &retiredFrame : nullptr);
+    if (traceOn)
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderReleaseEnd, traceFrame, 0);
     struct LateRelease {
         EcstasyFrame::RetiredStorage* storage;
+        std::uint64_t traceTicket;
+        bool trace;
         ~LateRelease()
         {
             if (!storage) return;
             HP2_PROFILE_SWITCH(hp2::kProfileReleaseLate);
             HP2_RENDER_DETAIL(1013); // the frame's release after the flip
+            if (trace)
+                hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderReleaseBegin, traceTicket, 1);
             storage->Release();
+            if (trace)
+                hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderReleaseEnd, traceTicket, 1);
         }
-    } releaseAtEnd{lateRelease ? &retiredFrame : nullptr};
+    } releaseAtEnd{lateRelease ? &retiredFrame : nullptr, traceFrame, traceOn};
     HP2_PROFILE_SWITCH(hp2::kProfileCommands);
     const auto uploaded = Clock::now(); // retirement: upload_ms is what the game thread waits for
+    traceRetired = true;
+    if (traceOn) {
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderRetired, traceFrame,
+            uploadsThisPeriod - traceUploadsBefore, residentUploads - traceResidentsBefore,
+            residentResets - traceResetsBefore);
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderResourceBytes, traceFrame,
+            traceUploadedBytes, evictionsThisPeriod - traceEvictionsBefore, textureBytes);
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderEvictionBytes, traceFrame,
+            traceEvictedBytes, traceResidentBytes);
+    }
     SignalRetired(); // the game thread may continue; nothing below reads the frame
     HP2_RENDER_DETAIL(1011); // waiting for the RSX to finish the previous frame
     EnsureGpuIdle();
     if (timingPending) ReadGpuTiming(); // the previous frame is finished on the GPU
     // g: every 15th frame, for effects that last a few seconds (race-start smoke).
     timingFrame = frameNumber % (Debug('g') ? 15u : kTimingInterval) == 0;
+    if (timingFrame) traceTimingFrame = traceFrame;
     timingCount = 0;
     timingTruncated = false;
     runOpen = false;
@@ -2200,6 +2348,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     HP2_PROFILE_SWITCH(hp2::kProfileUpload);
     if (fits && !copyEarly) copyGeometry(); // before any command: a full command buffer is flushed
     HP2_PROFILE_SWITCH(hp2::kProfileCommands);
+    if (traceOn) traceLastFlush = hp2::perf::Now(); // start of command supply, before its first flush
 
     // The screen pass's colour: FXAA's scene image while the filter is pending, else the
     // display buffer.
@@ -2406,6 +2555,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
         unsigned drawsSinceFlush = 0;
         const auto afterDraw = [&] {
             if (!legacyEncode && ++drawsSinceFlush == kDrawsPerFlush) {
+                TraceSupply();
                 rsxFlushBuffer(context);
                 drawsSinceFlush = 0;
             }
@@ -2935,6 +3085,17 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame)
     Flip();
     HP2_RENDER_DETAIL(1007);
     const auto end = Clock::now();
+    if (traceOn) {
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderEncodeEnd, traceFrame,
+            static_cast<u32>(loopDrawn - traceDrawnBefore), traceFlushes, commandWraps - traceWrapsBefore);
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderSupply, traceFrame,
+            static_cast<u32>(std::min<std::uint64_t>(traceMaxFlushGap, 0xffffffffu)), traceFlushes, traceEmptySupply);
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGeometry, traceFrame,
+            builder.Statistics().triangles, static_cast<u32>(residentTriangles - traceTrianglesBefore));
+        gcmControlRegister volatile* control = gcmGetControlRegister();
+        hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuPointers,
+            traceFrame, control->get, control->put, 1);
+    }
 
     const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
     buildMs += ms(built - start);
@@ -3053,13 +3214,14 @@ void RsxDevice::Impl::RenderLoop()
         renderWake.wait(lock, [&] { return pendingFrame || renderStop; });
         if (!pendingFrame) return;
         auto* frame = pendingFrame;
+        const auto traceTicket = pendingTraceTicket;
         pendingFrame = nullptr;
         lock.unlock();
         std::exception_ptr failure;
         try {
             hp2::HoldAbVariant(); // the game thread waits in the hand-off: this frame's A/B variant
             HP2_PROFILE(hp2::kProfileSubmit);
-            Render(*frame);
+            Render(*frame, traceTicket);
         } catch (...) {
             failure = std::current_exception();
         }
@@ -3093,27 +3255,37 @@ void RsxDevice::Impl::WaitIdle()
 
 void RsxDevice::Impl::Submit(EcstasyFrame& frame)
 {
+    const auto traceTicket = hp2::perf::GameFrame();
     if (!threaded) {
-        Render(frame);
+        Render(frame, traceTicket);
         return;
     }
+    if (hp2::perf::Enabled())
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::WaitPriorRenderBegin, traceTicket);
     WaitIdle(); // the builder, command buffer and RSX memory belong to one frame at a time
+    if (hp2::perf::Enabled())
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::WaitPriorRenderEnd, traceTicket);
     if (!renderThreadStarted) {
         char name[] = "hp2_render";
         if (sysThreadCreate(&renderThread, RenderThreadEntry, this, 1001, 4 * 1024 * 1024, THREAD_JOINABLE, name) != 0) {
             log("rsx.render_thread", "cannot create the render thread; rendering on the game thread");
             threaded = false;
-            Render(frame);
+            Render(frame, traceTicket);
             return;
         }
         renderThreadStarted = true;
     }
     std::unique_lock<std::mutex> lock(renderMutex);
     pendingFrame = &frame;
+    pendingTraceTicket = traceTicket;
     renderBusy = true;
     frameRetired = false;
     renderWake.notify_one();
+    if (hp2::perf::Enabled())
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::WaitRetirementBegin, traceTicket);
     renderDone.wait(lock, [&] { return frameRetired; });
+    if (hp2::perf::Enabled())
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::WaitRetirementEnd, traceTicket);
     if (!renderBusy && renderFailure) { // failed before retiring the frame
         auto failure = renderFailure;
         renderFailure = nullptr;

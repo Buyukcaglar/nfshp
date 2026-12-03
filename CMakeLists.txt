@@ -474,7 +474,21 @@ if(PS3)
         VERBATIM)
     add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c
         src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/host/ps3/ps3_spu_particles.cpp
+        src/host/ps3/ps3_perf_trace.cpp
         src/render/rsx/rsx_device.cpp ${HP2_RSX_SHADER_HEADERS} ${HP2_RSX_SHADER_DIR}/particle_spu_program.h)
+    # Capture provenance is informational; a dirty tree is not a reproducible
+    # source identity. Record the built ELF hash alongside any hardware capture.
+    execute_process(COMMAND git rev-parse --short=12 HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE HP2_PERF_REV OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    execute_process(COMMAND git diff --quiet --no-ext-diff HEAD -- WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        RESULT_VARIABLE HP2_PERF_DIRTY ERROR_QUIET)
+    if(NOT HP2_PERF_REV)
+        set(HP2_PERF_REV unknown)
+    elseif(NOT HP2_PERF_DIRTY EQUAL 0)
+        string(APPEND HP2_PERF_REV "-dirty")
+    endif()
+    set_source_files_properties(src/host/ps3/ps3_perf_trace.cpp PROPERTIES
+        COMPILE_DEFINITIONS "HP2_PERF_SOURCE_REV=\"${HP2_PERF_REV}\"")
     target_include_directories(NFSHP2PS3 PRIVATE ${HP2_RSX_SHADER_DIR})
     # newlib lacks C99 %zu/%td/%jd; src/host/ps3/ps3_printf.c rewrites them for every caller.
     target_link_options(NFSHP2PS3 PRIVATE

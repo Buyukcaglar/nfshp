@@ -52,6 +52,7 @@
 #include <cstdio>
 #include <thread>
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativePerfTrace.hpp"
 
 // Native terminal lifetime API in the proven weatherman.cpp definition path.
 // WeatherMan.hpp retains its inherited scope; no new header identity is claimed.
@@ -342,6 +343,7 @@ struct ApplicationRuntime::Storage {
     }
     std::array<int32_t,7> journalState{{INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN,INT32_MIN}};
     uint32_t journalSummaryTicks{};
+    std::uint32_t perfRaceEpoch{}; // trace identity only; never part of simulation/replay state
     void RecordLifecycle(WorldSimulation* simulation,GameSession* session)
     {
         const auto* first=parameters.drivers && parameters.driverCount>0?parameters.drivers:nullptr;
@@ -763,9 +765,10 @@ struct ApplicationRuntime::Storage {
         if(frame && frame->State()==EcstasyFrame::Phase::Ready)frame->CancelBeforeSubmit();
         preparedSceneValid=false;host.InvalidatePreparedFrame();
     }
-    void ServiceFrameResources()
+    void ServiceFrameResources(std::uint64_t perfFrame)
     {
         HP2_PROFILE(hp2::kProfileResources);
+        if(perfFrame && perf::Enabled())perf::Record(perf::Lane::Game,perf::Event::ResourcesBegin,perfFrame);
         pendingFrameResources=false;
         HP2_STAGE(475);
         texturePackRegistry.ServiceReads();
@@ -773,6 +776,7 @@ struct ApplicationRuntime::Storage {
         resources->Loader().ServiceResourceLoading();
         HP2_STAGE(477);
         replayAvailableBytes=host.AvailableMemory();
+        if(perfFrame && perf::Enabled())perf::Record(perf::Lane::Game,perf::Event::ResourcesEnd,perfFrame);
     }
     void RememberPreparedScene()
     {
@@ -1075,6 +1079,22 @@ bool ApplicationRuntime::Tick()
 {
     using namespace frontend;auto& s=*storage_;Require(s.initialized,"Application frame precedes initialization");
     HP2_PROFILE(hp2::kProfileTick);
+    const bool perfTrace=perf::Enabled();
+    const std::uint64_t perfFrame=perfTrace?perf::GameFrame():0;
+    // Keep the ticket through retirement: the host advances GameFrame at submission.
+    // Outcomes: 0 unwound/incomplete, 1 exit, 2 idle wait, 3 deferred debt,
+    // 4 deferred presentation, 5 prepared-frame reuse, 6 normal submission.
+    struct PerfTickEnd {
+        bool enabled;
+        std::uint64_t frame;
+        std::uint32_t updates{},captures{},outcome{};
+        ~PerfTickEnd() noexcept {
+            if(enabled)perf::Record(perf::Lane::Game,perf::Event::TickEnd,frame,updates,captures,outcome);
+        }
+    } perfTick{perfTrace,perfFrame};
+    if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::TickBegin,perfFrame,
+        static_cast<std::uint32_t>(s.clock.worldLoopCounter),static_cast<std::uint32_t>(s.clock.realTimer),
+        static_cast<std::uint32_t>(s.clock.worldTimer));
     const auto tickStarted=s.host.FrameTime();
     if(s.host.RuntimePublishesVideoBlanks()) {
         const auto nanoseconds=std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1087,13 +1107,17 @@ bool ApplicationRuntime::Tick()
         s.frameTiming.Reset(tickStarted);s.simulationClock.Reset(tickStarted);
         applicationFrameTiming={};s.frameTimingStarted=true;
         s.presentationTimingEpoch=s.host.PresentationTimingEpoch();s.renderTimingWindowStart=tickStarted;
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SimulationClockReset,perfFrame,0,s.perfRaceEpoch);
     }
-    if(!s.host.PollEvents() || s.demo.ExitRequested() || applicationDebugExitRequested)return false;
+    if(!s.host.PollEvents() || s.demo.ExitRequested() || applicationDebugExitRequested) {
+        perfTick.outcome=1;return false;
+    }
     if(s.presentationTimingEpoch!=s.host.PresentationTimingEpoch()) {
         s.presentationTimingEpoch=s.host.PresentationTimingEpoch();
         const auto resumed=s.host.FrameTime();
         s.InvalidatePreparedScene();
         s.frameTiming.Reset(resumed);s.simulationClock.Reset(resumed);applicationFrameTiming={};
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SimulationClockReset,perfFrame,1,s.perfRaceEpoch);
     }
     auto observed=s.host.FrameTime();
     // A host that cannot run logical steps at real-time speed would otherwise
@@ -1102,9 +1126,10 @@ bool ApplicationRuntime::Tick()
     const bool updateDue=s.simulationClock.UpdateDue(observed);
     if(updateDue && s.frame->State()==EcstasyFrame::Phase::Ready)s.InvalidatePreparedScene();
     const bool captureReady=s.frame->State()==EcstasyFrame::Phase::Ready;
-    if(!captureReady && s.pendingFrameResources)s.ServiceFrameResources();
+    if(!captureReady && s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
     if(!updateDue && !s.host.PresentationDue(observed)) {
         s.host.WaitUntil(std::min(s.simulationClock.Deadline(),s.host.PresentationDeadline()));
+        perfTick.outcome=2;
         return true;
     }
     bool reusedPreparation=false;
@@ -1124,6 +1149,9 @@ bool ApplicationRuntime::Tick()
         HP2_STAGE(460);
         advancedPresentation=s.simulationClock.UpdateDue(observed);
         if(advancedPresentation) {
+            if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SimulationStepBegin,perfFrame,
+                static_cast<std::uint32_t>(s.clock.worldLoopCounter),static_cast<std::uint32_t>(s.clock.realTimer),
+                static_cast<std::uint32_t>(s.clock.worldTimer));
             s.InvalidatePreparedScene();
             HP2_STAGE(461);
             // The previous logical frame stayed unchanged while additional
@@ -1148,7 +1176,11 @@ bool ApplicationRuntime::Tick()
             const auto* previousSimulation=s.Simulation();
             const bool previouslyInGame=s.flow.inGameFlag!=0;
             HP2_STAGE(464);
+            if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceBegin,perfFrame,
+                static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,1);
             s.ServiceFlow();
+            if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceEnd,perfFrame,
+                static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,1);
             HP2_STAGE(465);
             s.host.SetRacePresentation(s.flow.inGameFlag!=0);
             s.RefreshNativeDisplayGeometry();
@@ -1159,7 +1191,11 @@ bool ApplicationRuntime::Tick()
                 Require(raceCoordinatorSendMessage(session,3,0)!=0,"RaceCoordinator frame message failed");
             }
             HP2_STAGE(466);
+            if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceBegin,perfFrame,
+                static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,2);
             s.ServiceFlow();
+            if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceEnd,perfFrame,
+                static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,2);
             HP2_STAGE(467);
             auto* simulation=s.Simulation();auto* session=s.Session();
             if(simulation!=previousSimulation || previouslyInGame!=(s.flow.inGameFlag!=0)) {
@@ -1168,6 +1204,12 @@ bool ApplicationRuntime::Tick()
                 // a newly created race or skip the first visible countdown.
                 observed=s.host.FrameTime();s.simulationClock.Reset(observed);
                 s.replayStepSeconds=1.0f/60.0f;
+                if(perfTrace) {
+                    ++s.perfRaceEpoch;
+                    perf::Record(perf::Lane::Game,perf::Event::SceneLifecycle,perfFrame,s.perfRaceEpoch,
+                        static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u);
+                    perf::Record(perf::Lane::Game,perf::Event::SimulationClockReset,perfFrame,2,s.perfRaceEpoch);
+                }
             }
             s.RecordLifecycle(simulation,session);
             HP2_STAGE(468);
@@ -1369,6 +1411,26 @@ bool ApplicationRuntime::Tick()
             HP2_STAGE(25);
             s.simulationClock.CompleteStep(s.scheduledStepQuanta);
             ++updates;HP2_COUNT(hp2::kCountSteps,1);
+            perfTick.updates=updates;
+            if(perfTrace) {
+                const std::uint32_t context=(s.flow.inGameFlag?1u:0u) |
+                    ((simulation && worldIsPaused(&simulation->world->timing))?2u:0u) |
+                    (restoringFrame?4u:0u) | ((replay && replay->recording)?8u:0u) |
+                    ((replay && replay->replayPausedThisFrame)?16u:0u) | (sourceJoylog?32u:0u) |
+                    (s.clock.nativeTimingEnabled?64u:0u) | (s.demoReplay.active?128u:0u);
+                perf::Record(perf::Lane::Game,perf::Event::SceneContext,perfFrame,
+                    static_cast<std::uint32_t>(s.parameters.selectedScenario),
+                    static_cast<std::uint32_t>(session?session->state:-1),context);
+                std::uint32_t realElapsed{},worldElapsed{};
+                std::memcpy(&realElapsed,&s.clock.realTimeElapsed,sizeof(realElapsed));
+                std::memcpy(&worldElapsed,&s.clock.worldTimeElapsed,sizeof(worldElapsed));
+                perf::Record(perf::Lane::Game,perf::Event::SimulationStepSchedule,perfFrame,
+                    s.scheduledStepQuanta,realElapsed,worldElapsed);
+                // Clock advancement is deliberately deferred to the following logical step.
+                perf::Record(perf::Lane::Game,perf::Event::SimulationStepEnd,perfFrame,
+                    static_cast<std::uint32_t>(s.clock.worldLoopCounter),static_cast<std::uint32_t>(s.clock.realTimer),
+                    static_cast<std::uint32_t>(s.clock.worldTimer));
+            }
         }
         // The same observed deadline controls both catch-up and submission.
         // A superseded step still runs ordered display-side state changes.
@@ -1395,26 +1457,46 @@ bool ApplicationRuntime::Tick()
         // PS3 profile (run 79): a superseded capture and its seal in a bucket of their own.
         HP2_PROFILE_SWITCH(hp2::kProfileTick);
         hp2::ProfileSupersededCapture(!scene.emitGeometry);
+        const std::uint32_t perfCaptureFlags=(scene.emitGeometry?1u:0u)|(catchingUp?2u:0u);
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::CaptureBegin,perfFrame,updates,captures+1,perfCaptureFlags);
         const auto captureStarted=std::chrono::steady_clock::now();
         HP2_STAGE(40);
+        if(perfTrace && scene.emitGeometry) {
+            const auto* observedSimulation=s.Simulation();
+            const auto* observedWorld=observedSimulation?observedSimulation->world:nullptr;
+            perf::Record(perf::Lane::Game,perf::Event::SceneWorkload,perfFrame,
+                observedWorld?static_cast<std::uint32_t>(observedWorld->totalCars):0,
+                hp2::testRaceSeed.load(std::memory_order_relaxed),
+                hp2::testAutopilot.load(std::memory_order_relaxed)?1u:0u);
+            // A location cue only: world table slot zero is not necessarily the player.
+            if(observedWorld && observedWorld->totalCars>0 && observedWorld->carTable[0]) {
+                std::uint32_t xyz[3]{};
+                std::memcpy(xyz,observedWorld->carTable[0]->position,sizeof(xyz));
+                perf::Record(perf::Lane::Game,perf::Event::ScenePosition,perfFrame,xyz[0],xyz[1],xyz[2]);
+            }
+        }
         EcstasyDisplayFrame(scene,*s.frame);
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::CaptureEnd,perfFrame,updates,captures+1,perfCaptureFlags);
         const auto sealStarted=std::chrono::steady_clock::now();
         HP2_STAGE(41);HP2_PROFILE_SWITCH(hp2::kProfileSeal);
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SealBegin,perfFrame,updates,captures+1,perfCaptureFlags);
         s.frame->KeepDrawOrderIndirect(s.host.ConsumesDrawOrder());
         s.frame->Seal();
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SealEnd,perfFrame,updates,captures+1,perfCaptureFlags);
         HP2_STAGE(438);HP2_PROFILE_SWITCH(hp2::kProfileTick);
         hp2::ProfileSupersededCapture(false);
         const auto sealCompleted=std::chrono::steady_clock::now();
         captureMilliseconds+=std::chrono::duration<double,std::milli>(sealStarted-captureStarted).count();
         sealMilliseconds+=std::chrono::duration<double,std::milli>(sealCompleted-sealStarted).count();
         ++captures;HP2_COUNT(hp2::kCountCaptures,1);
+        perfTick.captures=captures;
         // Bound work per host call while carrying outstanding logical steps
         // forward. This capture cannot take the submission path below.
         if(catchingUp && updates<8u) {
             HP2_STAGE(470);
             s.InvalidatePreparedScene();
             HP2_STAGE(471);
-            s.ServiceFrameResources();
+            s.ServiceFrameResources(perfFrame);
             HP2_STAGE(472);
             continue;
         }
@@ -1434,10 +1516,11 @@ bool ApplicationRuntime::Tick()
         s.pendingFrameResources=s.pendingFrameResources || advancedPresentation;
         if(simulationBehind) {
             s.InvalidatePreparedScene();
-            if(s.pendingFrameResources)s.ServiceFrameResources();
+            if(s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
         } else {
             s.host.WaitUntil(std::min(s.simulationClock.Deadline(),s.host.PresentationDeadline()));
         }
+        perfTick.outcome=simulationBehind?3u:4u;
         return !s.demo.ExitRequested();
     }
     if(!reusedPreparation) {
@@ -1509,7 +1592,7 @@ bool ApplicationRuntime::Tick()
     }
 
     Require(s.frame->State()==EcstasyFrame::Phase::Complete,"Physical presenter did not retire the CPU frame capture");
-    if(advancedPresentation || s.pendingFrameResources)s.ServiceFrameResources();
+    if(advancedPresentation || s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
     if(s.preparedSceneValid && !s.PreparedSceneUnchanged())s.InvalidatePreparedScene();
     // No PAL/NTSC wait: presentation follows the physical backend/VSync.
     // Observe its complete wall interval, including resource and device waits.
@@ -1519,9 +1602,11 @@ bool ApplicationRuntime::Tick()
         s.presentationTimingEpoch=s.host.PresentationTimingEpoch();
         s.InvalidatePreparedScene();
         s.frameTiming.Reset(completed);s.simulationClock.Reset(completed);applicationFrameTiming={};
+        if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SimulationClockReset,perfFrame,3,s.perfRaceEpoch);
     } else if(s.frameTiming.Observe(completed,hasRenderTiming?&renderTiming:nullptr,updateMs)) {
         applicationFrameTiming=s.frameTiming.Read();
     }
+    perfTick.outcome=reusedPreparation?5u:6u;
     return !s.demo.ExitRequested();
 }
 

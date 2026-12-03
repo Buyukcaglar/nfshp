@@ -17,6 +17,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int)
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/Flags.hpp"
 #include "bware/inc/bFile.hpp"
+#include "indep/inc/NativePerfTrace.hpp"
 #include "bsound/include/NativeWineAudio.hpp"
 
 #include <atomic>
@@ -290,6 +291,13 @@ void NativeSimulationClock::CompleteStep(std::uint32_t elapsedQuanta)
 bool NativeSimulationClock::LimitLag(Clock::time_point now,Clock::duration maximumLag) noexcept
 {
     if(!initialized_ || maximumLag<=Clock::duration::zero() || now-deadline_<=maximumLag)return false;
+    if(perf::Enabled()) {
+        const auto discarded=static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            now-deadline_-maximumLag).count());
+        const auto kept=static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(maximumLag).count());
+        perf::Record(perf::Lane::Game,perf::Event::SimulationLagDiscard,perf::GameFrame(),
+            static_cast<std::uint32_t>(discarded),static_cast<std::uint32_t>(discarded>>32),kept);
+    }
     deadline_=now-maximumLag;remainder_=0;return true;
 }
 

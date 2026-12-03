@@ -13,6 +13,7 @@
 #include "src/render/rsx/rsx_device.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "src/host/ps3/ps3_spu_particles.hpp"
+#include "src/host/ps3/ps3_perf_trace.hpp"
 
 #include <audio/audio.h>
 #include <io/pad.h>
@@ -54,6 +55,7 @@ extern "C" const void* _Unwind_Find_FDE(void* pc, dwarf_eh_bases* bases);
 #include <map>
 #include <string>
 #include <thread>
+#include <limits>
 
 // Main thread: normal priority, 2 MB stack (the engine's frontend recursion is deep).
 SYS_PROCESS_PARAM(1001, 2u * 1024u * 1024u)
@@ -75,6 +77,7 @@ constexpr const char* kAutopilotFile = "/dev_hdd0/game/NFHP30001/USRDIR/autopilo
 // Test switch: a number in this file seeds the quick race's track and car picks
 // (hp2::testRaceSeed), so two tests race the same event.
 constexpr const char* kRaceSeedFile = "/dev_hdd0/game/NFHP30001/USRDIR/race_seed.txt";
+constexpr const char* kPerfTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/perf_trace.trigger";
 // Test input: while this file exists, game port 0 also holds the buttons and stick positions
 // it names, e.g. "r2 circle lx=0" (full throttle and handbrake at full left lock: doughnuts
 // and tyre smoke). Rewritten to "start" it pauses at any frame rate, where a short webMAN
@@ -190,6 +193,41 @@ void LogMemory(const char* when)
         when, static_cast<unsigned>(heap.uordblks / 1024), static_cast<unsigned>(heap.arena / 1024),
         systemOk ? static_cast<int>(info.total / 1024) : -1, systemOk ? static_cast<int>(info.available / 1024) : -1);
     LogEvent("memory", detail);
+}
+
+// A separate control file avoids overloading renderer test switches. Polling is
+// outside the renderer and shares its existing 30-submission control cadence.
+// Recording itself performs no file I/O. Stop and dump are deliberately separate.
+void PollPerfTrace()
+{
+    struct stat state{};
+    if (::stat(kPerfTrigger, &state) != 0) return;
+    char command[24]{};
+    if (auto* file = std::fopen(kPerfTrigger, "r")) {
+        if (!std::fgets(command, sizeof(command), file)) command[0] = 0;
+        std::fclose(file);
+    } else return;
+    command[std::strcspn(command, "\r\n \t")] = 0;
+    ::unlink(kPerfTrigger);
+    if (std::strcmp(command, "start") == 0) {
+        LogEvent("perf.trace", "start requested; rolling storage=2097152 bytes; no capture file writes while active");
+        if (!hp2::perf::Start(sysGetTimebaseFrequency()))
+            LogEvent("perf.trace", "start refused: already active or allocation unavailable");
+    } else if (std::strcmp(command, "stop") == 0) {
+        hp2::perf::Stop();
+        LogEvent("perf.trace", hp2::perf::Frozen() ? "stopped; frozen capture retained" : "no recording to stop");
+    } else if (std::strcmp(command, "dump") == 0) {
+        if (!hp2::perf::Frozen()) {
+            LogEvent("perf.trace", "dump refused: stop recording first");
+            return;
+        }
+        char path[192]{};
+        std::snprintf(path, sizeof(path), "%s/nfshp2_perf_%llu.jsonl", kDataDirectory,
+            static_cast<unsigned long long>(hp2::perf::StartedTicks()));
+        LogEvent(hp2::perf::Dump(path) ? "perf.dump" : "perf.dump_failed", path);
+    } else {
+        LogEvent("perf.trace", "unknown command: expected start, stop or dump");
+    }
 }
 
 // ---------------------------------------------------------------- watchdog
@@ -444,13 +482,19 @@ private:
             if (distance == 0 || distance > kAhead + 1) {
                 // The hardware passed the mixed region: restart just behind it.
                 ++underruns_;
+                hp2::perf::Record(hp2::perf::Lane::Audio, hp2::perf::Event::AudioUnderrun, 0,
+                    static_cast<std::uint32_t>(underruns_.load(std::memory_order_relaxed)), distance, current);
                 next = (current + 1) % blocks;
                 distance = 1;
             }
             for (; distance <= kAhead; ++distance) {
                 const std::uint64_t begin = __builtin_ppc_get_timebase();
                 sound_->MixSoftwareDevice(data + next * 2 * AUDIO_BLOCK_SAMPLES, AUDIO_BLOCK_SAMPLES);
-                mixTicks_.fetch_add(__builtin_ppc_get_timebase() - begin, std::memory_order_relaxed);
+                const std::uint64_t elapsed = __builtin_ppc_get_timebase() - begin;
+                mixTicks_.fetch_add(elapsed, std::memory_order_relaxed);
+                hp2::perf::RecordAt(hp2::perf::Lane::Audio, hp2::perf::Event::AudioMix, 0, begin,
+                    static_cast<std::uint32_t>(std::min<std::uint64_t>(elapsed,
+                        std::numeric_limits<std::uint32_t>::max())), distance, AUDIO_BLOCK_SAMPLES);
                 next = (next + 1) % blocks;
             }
         }
@@ -738,6 +782,18 @@ public:
     void SubmitFrame(hp2::EcstasyFrame& frame) override
     {
         TraceCall("SubmitFrame", g_traceSubmit);
+        if ((frames_ % 30) == 0) PollPerfTrace();
+        const auto perfFrame = hp2::perf::GameFrame();
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::HostSubmitBegin, perfFrame);
+        if (hp2::perf::Enabled()) {
+            const auto count = [](hp2::ProfileCount field) {
+                return static_cast<std::uint32_t>(hp2::hp2ProfileCounts[field].load(std::memory_order_relaxed));
+            };
+            hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::GameCounters, perfFrame,
+                count(hp2::kCountParticlesAdvanced), count(hp2::kCountParticlesDrawn), count(hp2::kCountModels));
+            hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::GameCountersMore, perfFrame,
+                count(hp2::kCountStrips), count(hp2::kCountSteps), count(hp2::kCountCaptures));
+        }
         if (device_) {
             // Remote check: a trigger file in USRDIR asks for a screenshot of the next frame.
             struct stat trigger{};
@@ -765,6 +821,7 @@ public:
                 for (char* c = flags; *c; ++c)
                     if (*c == '\n' || *c == '\r' || *c == '-') *c = ' ';
                 ::unlink(kShotTrigger);
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::ScreenshotRequested, perfFrame);
                 device_->RequestScreenshot(kShotFile, flags);
             }
             // Bring-up: heap growth inside Render vs. in the game between frames.
@@ -774,8 +831,13 @@ public:
             lastHeapAfter_ = static_cast<long>(mallinfo().uordblks);
             renderGrowth_ += lastHeapAfter_ - before;
             if ((frames_ % 60) == 0) {
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::HostDiagnosticsBegin, perfFrame);
                 UserMemoryInfo memory{};
                 const bool memoryOk = QueryUserMemory(memory);
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::MemorySnapshot, perfFrame,
+                    memoryOk ? memory.available / 1024u : std::numeric_limits<std::uint32_t>::max(),
+                    static_cast<std::uint32_t>(hp2HeapMappedBytes / 1024u),
+                    static_cast<std::uint32_t>(hp2LargeBytes / 1024u));
                 char detail[256];
                 std::snprintf(detail, sizeof(detail),
                     "frames=%llu used_kb=%ld game_growth_kb=%ld render_growth_kb=%ld large_kb=%llu large_blocks=%llu "
@@ -796,6 +858,7 @@ public:
                     }
                 }
                 gameGrowth_ = renderGrowth_ = 0;
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::HostDiagnosticsEnd, perfFrame);
             }
         } else {
             // Headless: retire the capture as a presenter would and pace to 60 Hz.
@@ -810,6 +873,8 @@ public:
         ++frames_;
         g_frames = frames_;
         if ((frames_ % 600) == 0) LogMemory("frame");
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::HostSubmitEnd, perfFrame);
+        hp2::perf::AdvanceGameFrame();
     }
     // The HUD's frame rate (Show FPS) counts the presentations accepted since the last read.
     // Every frame handed to the RSX device is drawn and flipped (three colour buffers, none
@@ -846,7 +911,10 @@ public:
     WorldAudioResult PumpAudio(bSound& sound) override
     {
         TraceCall("PumpAudio", g_traceAudio);
+        const auto perfFrame = hp2::perf::GameFrame();
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::AudioPumpBegin, perfFrame);
         const auto result = sound.PumpSoftwareDevice();
+        hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::AudioPumpEnd, perfFrame);
         const auto now = hp2::NativeFrameTiming::Clock::now();
         if (now - lastAudioStats_ >= std::chrono::seconds(10)) {
             // mix_ms_per_s: the output thread's mixing time per second of wall time.
@@ -876,7 +944,9 @@ public:
                     fast + general ? static_cast<double>(fast) / static_cast<double>(fast + general) : 0.0,
                     static_cast<unsigned long long>(checked), static_cast<double>(worst), static_cast<double>(drift));
                 LogEvent("audio.mix", detail);
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::VoiceDiagnosticsBegin, perfFrame);
                 LogEvent("audio.voices", sound.DescribeSoftwareVoices().substr(0, 1500).c_str());
+                hp2::perf::Record(hp2::perf::Lane::Game, hp2::perf::Event::VoiceDiagnosticsEnd, perfFrame);
             }
         }
         if (result != audioPumpResult_) {
@@ -1050,6 +1120,7 @@ void GameThread(void*)
         g_exitCode = 1;
     }
     g_gameDone = 1;
+    hp2::perf::Stop(); // freeze only: never add a capture-file write to shutdown
     LogEvent("game.thread.exit", nullptr);
     sysThreadExit(0);
 }
