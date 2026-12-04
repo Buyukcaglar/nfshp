@@ -1,0 +1,6 @@
+// RSX fragment program: the screen pass's depth pre-pass (rsx_debug 4). Opaque draws are drawn
+// first with colour writes off, so only depth is written; the colour is never stored.
+float4 main(float4 vColorIn : TEXCOORD1) : COLOR
+{
+    return float4(0.0, 0.0, 0.0, 0.0);
+}

@@ -434,7 +434,7 @@ if(PS3)
     set(HP2_RSX_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/rsx_shaders)
     set(HP2_RSX_SHADER_HEADERS)
     foreach(shader hp2_v.vcg hp2_f.fcg hp2_fog_f.fcg hp2_lean_f.fcg hp2_mod0_f.fcg hp2_mod1_f.fcg hp2_mod2_f.fcg
-            hp2_part0_f.fcg hp2_part1_f.fcg hp2_part2_f.fcg hp2_fxaa_f.fcg hp2_copy_f.fcg)
+            hp2_part0_f.fcg hp2_part1_f.fcg hp2_part2_f.fcg hp2_fxaa_f.fcg hp2_copy_f.fcg hp2_depth_f.fcg)
         get_filename_component(stem ${shader} NAME_WE)
         get_filename_component(extension ${shader} EXT)
         if(extension STREQUAL ".vcg")

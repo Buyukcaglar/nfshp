@@ -62,8 +62,9 @@ def say(*args):
 
 
 def step(button, done):
-    """Press button until done(text) holds (up to 4 tries, 9 s apart)."""
-    for attempt in range(4):
+    """Press button until done(text) holds (up to 10 tries, 9 s apart: webMAN's virtual pad
+    sometimes ignores presses for a minute after a launch, runs 120 and 123)."""
+    for attempt in range(10):
         console.pad(button)
         time.sleep(9)
         text = log_text()

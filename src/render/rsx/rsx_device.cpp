@@ -12,6 +12,7 @@
 #include "hp2_f_program.h"
 #include "hp2_fog_f_program.h"
 #include "hp2_copy_f_program.h"
+#include "hp2_depth_f_program.h"
 #include "hp2_fxaa_f_program.h"
 #include "hp2_lean_f_program.h"
 #include "hp2_mod0_f_program.h"
@@ -368,7 +369,9 @@ struct RsxDevice::Impl {
     // modulate ones): the same result without the level-of-detail arithmetic, since every
     // particle quad has w = 1 and q = 1.
     std::array<ExtraFragment, 3> particleFragments;
-    void LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name);
+    // sampled: the program samples uTexture, which must be on textureUnit; false for one that
+    // samples nothing (hp2_depth_f.fcg).
+    void LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name, bool sampled = true);
     std::uint64_t residentTriangles{};
     // Draws per fragment program (hp2_mod0/1/2_f.fcg, hp2_f.fcg, hp2_part0/1/2_f.fcg) and, for
     // hp2_f.fcg, per mode (texture function * 1000 + alpha test * 100 + untextured * 10 +
@@ -399,6 +402,10 @@ struct RsxDevice::Impl {
         gcmTexture gcm{};
         u8 minFilter{GCM_TEXTURE_NEAREST}, magFilter{GCM_TEXTURE_NEAREST};
         u8 wrapS{GCM_TEXTURE_CLAMP_TO_EDGE}, wrapT{GCM_TEXTURE_CLAMP_TO_EDGE};
+        // The smallest alpha byte of every uploaded level (0..255): above 0, no filtered sample
+        // of it has alpha 0 (OpaqueAlphaTest).
+        u8 minAlpha{};
+        float zeroAlphaShare{}; // level 0's texels with alpha 0, as a share (diagnostics)
         std::uint64_t validatedFrame{}, usedFrame{};
     };
     // Keyed by texture and, for storage published read-only by its pack, by the storage too:
@@ -464,6 +471,20 @@ struct RsxDevice::Impl {
         Texture texture;
     } particleLayer;
     ExtraFragment copyFragment;
+    ExtraFragment depthFragment; // hp2_depth_f.fcg: the depth pre-pass (rsx_debug 4)
+    u64 prepassDraws{}, prepassFrames{};
+    u64 alphaNoops{}; // alpha-tested draws drawn without the test, as it never discards (alpha_noop=)
+    // Screen-pass alpha-tested draws that keep the test, by the first reason (alpha_keep=):
+    // 0 a test other than 1 and 2, 1 not resident, 2 no texture/untextured/not modulate/
+    // showcase, 3 a texel with alpha 0, 4 reflection or alphaScale 0, 5 the smallest alpha
+    // may fall below the limit (rsx.texture_alpha counts the textures with alpha-0 texels).
+    std::array<u64, 6> alphaKeeps{};
+    // Screen-pass batches the pre-pass leaves out, by reason (prepass_skip=): 0 alpha test
+    // (without rsx_debug 5), 1 blended, 2 no depth test or write, 3 particle/lines/sampled
+    // target/showcase, 4 other; and where it stopped (prepass_stop=): 0 the pass's end, 1 fog,
+    // 2 HUD, 3 a depth write without a test.
+    std::array<u64, 5> prepassSkips{};
+    std::array<u64, 4> prepassStops{};
     u64 layerRuns{}, layerBatches{}, layerFallbacks{}; // rsx.stats half_particles=runs/batches/full
     // Why particle batches of the screen pass stayed full size (rsx.stats half_reject=): blend
     // not reducible, not an add, reads destination alpha, writes depth, samples a target,
@@ -596,7 +617,7 @@ struct RsxDevice::Impl {
     static constexpr unsigned kTimingSlots = 2000;
     static constexpr unsigned kTimingInterval = 150;
     static constexpr u16 kCostFog = 100, kCostFxaa = 101, kCostClear = 110, kCostPassSetup = 111, kCostPassEnd = 112, kCostRest = 113,
-                         kCostLayerDepth = 114, kCostLayerComposite = 115, kCostLayerDraw = 116,
+                         kCostLayerDepth = 114, kCostLayerComposite = 115, kCostLayerDraw = 116, kCostPrepass = 117,
                          kCostStart = 0xffff;
     bool timingFrame{}, timingPending{}, timingTruncated{};
     unsigned timingCount{};
@@ -613,7 +634,10 @@ struct RsxDevice::Impl {
     void StampFrameEnd()
     {
         CloseRun();
-        if (timingFrame && timingCount > 0) WriteStamp(kCostRest);
+        if (timingFrame && timingCount > 0) {
+            WriteStamp(kCostRest);
+            rsxSetZPixelCountEnable(context, GCM_FALSE);
+        }
     }
     // Draws are timed in runs: consecutive draws of one category share the stamp written just
     // before the first draw of another category (TimeDraw) or at the pass's end (CloseRun), so
@@ -647,6 +671,12 @@ struct RsxDevice::Impl {
     }
     void WriteStamp(u16 category)
     {
+        if (timingCount == 0) {
+            // Each report also carries the samples that passed the depth and stencil tests since
+            // this clear: per category, the pixels drawn (overdraw), read by ReadGpuTiming.
+            rsxSetZPixelCountEnable(context, GCM_TRUE);
+            rsxSetClearReport(context, GCM_ZPASS_PIXEL_CNT);
+        }
         timingCategory[timingCount] = category;
         // Not rsxSetTimeStamp: PSL1GHT's writes the value one word too far (word 1 is left as
         // stale memory and the value runs as the next command: RSX fault 0x106). Every report
@@ -1036,6 +1066,7 @@ void RsxDevice::Impl::Initialize()
     sceneTexture.minFilter = sceneTexture.magFilter = GCM_TEXTURE_LINEAR;
 
     LoadExtraFragment(hp2_copy_f_program, copyFragment, "hp2_copy_f");
+    LoadExtraFragment(hp2_depth_f_program, depthFragment, "hp2_depth_f", false);
     if (particleLayer.color) {
         auto& layer = particleLayer;
         {
@@ -1265,7 +1296,8 @@ void RsxDevice::Impl::CheckInlineCommands()
     // Fragment program loads: every program the batch loop uses, at two offsets.
     const rsxFragmentProgram* programs[] = {fragmentProgram, fogProgram, leanFragment.program, modulateFragments[0].program,
         modulateFragments[1].program, modulateFragments[2].program, particleFragments[0].program,
-        particleFragments[1].program, particleFragments[2].program, fxaaFragment.program, copyFragment.program};
+        particleFragments[1].program, particleFragments[2].program, fxaaFragment.program, copyFragment.program,
+        depthFragment.program};
     unsigned loads = 0, loadDiffer = 0;
     for (const auto* program : programs)
         for (const u32 offset : {fragmentOffset, 0x0abc'de40u}) {
@@ -1314,7 +1346,7 @@ void RsxDevice::Impl::CheckInlineCommands()
 
 // One more fragment program: its ucode copied to RSX memory. It must read its texture through
 // the same unit as hp2_f.fcg; a program that cannot be used is logged and left empty.
-void RsxDevice::Impl::LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name)
+void RsxDevice::Impl::LoadExtraFragment(const void* blob, ExtraFragment& out, const char* name, bool sampled)
 {
     out = {};
     const auto* program = reinterpret_cast<const rsxFragmentProgram*>(blob);
@@ -1322,7 +1354,8 @@ void RsxDevice::Impl::LoadExtraFragment(const void* blob, ExtraFragment& out, co
     u32 size = 0;
     rsxFragmentProgramGetUCode(program, &source, &size);
     const auto* sampler = rsxFragmentProgramGetAttrib(program, "uTexture");
-    auto* ucode = sampler && sampler->index == textureUnit && size ? static_cast<u32*>(rsxMemalign(64, size)) : nullptr;
+    const bool samplerFits = sampled ? sampler && sampler->index == textureUnit : true;
+    auto* ucode = samplerFits && size ? static_cast<u32*>(rsxMemalign(64, size)) : nullptr;
     if (!ucode) {
         log("rsx.fragment_program", (std::string(name) + " unavailable: hp2_f.fcg draws instead").c_str());
         return;
@@ -1382,7 +1415,7 @@ void RsxDevice::Impl::Shutdown()
     if (fogUcode) rsxFree(fogUcode);
     fogUcode = nullptr;
     for (auto* extra : {&leanFragment, &modulateFragments[0], &modulateFragments[1], &modulateFragments[2],
-             &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment, &copyFragment}) {
+             &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment, &copyFragment, &depthFragment}) {
         if (extra->ucode) rsxFree(extra->ucode);
         *extra = {};
     }
@@ -1678,11 +1711,13 @@ void RsxDevice::Impl::ReadGpuTiming()
     timingPending = false;
     static const char* const kKinds[17] = {"ui", "solid", "worldpoly", "rtpoly", "particle", "mirrorover", "worldstrip",
         "rtstrip", "reflect", "filter", "specular", "screen", "fogkind", "focus", "dof", "bw", "dstfilter"};
-    struct Cost { double ms{}; unsigned stamps{}; };
+    struct Cost { double ms{}; unsigned stamps{}; double pixels{}; };
     std::map<u16, Cost> costs;
     std::array<double, 15> passMs{};
     const u64 first = gcmGetTimeStamp(0);
     u64 previous = first;
+    u32 previousPixels = gcmGetReportDataAddress(0)->value;
+    double pass0Pixels = 0.0;
     bool traceInvalidTiming = first == 0;
     for (unsigned k = 1; k < timingCount; ++k) {
         const u64 now = gcmGetTimeStamp(k);
@@ -1690,8 +1725,14 @@ void RsxDevice::Impl::ReadGpuTiming()
         const double ms = now >= previous ? static_cast<double>(now - previous) / 1e6 : 0.0; // nanoseconds
         previous = now;
         const u16 category = timingCategory[k];
+        const u32 pixels = gcmGetReportDataAddress(k)->value;
         auto& cost = costs[category];
         cost.ms += ms;
+        if (pixels >= previousPixels) {
+            cost.pixels += pixels - previousPixels;
+            if (category / 128 == 0) pass0Pixels += pixels - previousPixels;
+        }
+        previousPixels = pixels;
         ++cost.stamps;
         if (category / 128 < passMs.size()) passMs[category / 128] += ms;
     }
@@ -1707,7 +1748,7 @@ void RsxDevice::Impl::ReadGpuTiming()
             timingParticleOffCentre);
         for (const auto& entry : costs) {
             const unsigned category = entry.first, sub = category % 128;
-            const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw;
+            const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw || sub == kCostPrepass;
             hp2::perf::Record(hp2::perf::Lane::Render, hp2::perf::Event::RenderGpuCategory,
                 traceTimingFrame, category, PerfFloatBits(entry.second.ms),
                 run && category < timingDraws.size() ? timingDraws[category] : entry.second.stamps);
@@ -1740,12 +1781,31 @@ void RsxDevice::Impl::ReadGpuTiming()
         else if (sub == kCostLayerDepth) std::snprintf(name, sizeof(name), "pdepth");
         else if (sub == kCostLayerComposite) std::snprintf(name, sizeof(name), "pcomp");
         else if (sub == kCostLayerDraw) std::snprintf(name, sizeof(name), "player");
+        else if (sub == kCostPrepass) std::snprintf(name, sizeof(name), "zpre");
         else std::snprintf(name, sizeof(name), "%s%s", (sub & 31) < 17 ? kKinds[sub & 31] : "?", sub >= 32 ? "+b" : "");
-        const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw;
+        const bool run = sub < 64 || sub == kCostFog || sub == kCostFxaa || sub == kCostLayerDraw || sub == kCostPrepass;
         n += std::snprintf(line + n, sizeof(line) - n, "%sp%u:%s=%.2f/%u", n ? " " : "", pass, name, order[i].first,
             run && category < timingDraws.size() ? timingDraws[category] : costs[category].stamps);
     }
     log("rsx.gpucost", line);
+    // Samples that passed the depth test, per category (kilopixels), and pass 0's total as
+    // screens' worth: the overdraw a depth pre-pass could remove from the shaded pixels.
+    std::vector<std::pair<double, u16>> byPixels;
+    for (const auto& entry : costs)
+        if (entry.second.pixels > 0.0) byPixels.emplace_back(entry.second.pixels, entry.first);
+    std::sort(byPixels.rbegin(), byPixels.rend());
+    const double screen = static_cast<double>(width) * height;
+    n = std::snprintf(line, sizeof(line), "frame=%llu screen_kpix=%.0f pass0_kpix=%.0f pass0_screens=%.2f",
+        static_cast<unsigned long long>(frameNumber - 1), screen / 1000.0, pass0Pixels / 1000.0,
+        screen > 0.0 ? pass0Pixels / screen : 0.0);
+    for (std::size_t i = 0; i < byPixels.size() && i < 10 && n < 540; ++i) {
+        const u16 category = byPixels[i].second;
+        const unsigned pass = category / 128, sub = category % 128;
+        const char* kind = sub < 64 && (sub & 31) < 17 ? kKinds[sub & 31] : sub == kCostPrepass ? "zpre" : "other";
+        n += std::snprintf(line + n, sizeof(line) - n, " p%u:%s%s=%.0f", pass, kind, sub >= 32 && sub < 64 ? "+b" : "",
+            byPixels[i].first / 1000.0);
+    }
+    log("rsx.zpass", line);
 }
 
 bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
@@ -1835,12 +1895,15 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
             spread(swizzleY, h, 1);
         }
         auto* base = textureStaging.data() + levelOffset[level];
+        if (level == 0) entry.minAlpha = 255;
         for (std::uint32_t row = 0; row < h; ++row) {
             const auto* in = rgba[level].data() + static_cast<std::size_t>(row) * w * 4;
             for (std::uint32_t x = 0; x < w; ++x, in += 4) {
                 auto* out = base + (swizzled ? static_cast<std::size_t>(swizzleX[x] | swizzleY[row]) * 4
                                              : static_cast<std::size_t>(row) * pitch + x * 4);
                 out[0] = in[3];
+                if (in[3] < entry.minAlpha) entry.minAlpha = in[3];
+                
                 out[1] = in[0];
                 out[2] = in[1];
                 out[3] = in[2];
@@ -1848,6 +1911,11 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
         }
     }
     std::memcpy(entry.memory, textureStaging.data(), bytes);
+    {
+        std::size_t zero = 0;
+        for (std::size_t k = 3; k < static_cast<std::size_t>(textureWidth) * textureHeight * 4; k += 4) zero += rgba[0][k] == 0;
+        entry.zeroAlphaShare = static_cast<float>(zero) / (static_cast<float>(textureWidth) * textureHeight);
+    }
     if (traceOn) traceUploadedBytes += bytes;
     u32 offset = 0;
     rsxAddressToOffset(entry.memory, &offset);
@@ -2586,6 +2654,45 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         const bool leanOnly = Debug('q') && leanFragment.ucode;
         const bool generalOnly = Debug('G');
         const bool tinyScissor = Debug('k');
+        // The alpha test a batch needs (on by default; rsx_debug 6 keeps every test): test 1 discards a pixel whose alpha is 0,
+        // test 2 one below 49/128 (every alpha-tested draw of a race uses 2, run 125), where the
+        // modulate programs' alpha is texture alpha * 255/128 * vertex alpha. A resident solid
+        // strip's vertex alpha is alphaScale, times the lit alpha when its lighting replaces
+        // alpha: floor(clamp(alphaBase + a non-negative specular term))/128. Bilinear and mip
+        // filtering never go below the texture's smallest alpha, so when that times the vertex
+        // alpha clears the limit, the test never discards: the draw is the same without it,
+        // and without it the RSX tests depth before shading (with a discard and a depth write
+        // it must shade every covered pixel first; run 122). Runs 125-126: about 60 % of a race's
+        // alpha-tested screen draws qualify; the RSX's opaque draws 7-8 % faster paused, the
+        // same picture (screenshots with and without it differ by at most one level outside the
+        // pause menu's animated text).
+        const bool skipNoopTests = !Debug('6');
+        // keep: where to count the reason a test stays (alphaKeeps), or null.
+        const auto neededAlphaTest = [&](const DrawBatch& b, const Texture* texture, std::array<u64, 6>* keep) -> unsigned {
+            if (!b.alphaTest || !skipNoopTests) return b.alphaTest;
+            const auto kept = [&](unsigned reason) {
+                if (keep) ++(*keep)[reason];
+                return static_cast<unsigned>(b.alphaTest);
+            };
+            if (b.alphaTest > 2) return kept(0);
+            if (b.resident < 0) return kept(1);
+            if (!texture || b.untextured || b.textureFunction != 0 || b.showcaseEnvironmentBlend) return kept(2);
+            if (!texture->minAlpha) return kept(3);
+            const auto& strip = residents[static_cast<std::size_t>(b.resident)];
+            if (strip.reflection || !(strip.alphaScale > 0.0f)) return kept(4);
+            float vertexAlpha = strip.alphaScale;
+            if (strip.lighting) {
+                const auto& l = residentLightings[strip.lighting];
+                if (l.alphaLit) {
+                    if (l.alphaSpecular && !(l.alphaAmplitude >= 0.0f && l.alphaSpecularScale >= 0.0f)) return kept(5);
+                    vertexAlpha *= std::floor(std::min(std::max(l.alphaBase, 0.0f), 255.0f)) / 128.0f;
+                }
+            }
+            // The smallest product, with a margin over the program's limit (test 1: 1/65536; test
+            // 2: 49/128). Bilinear and mip filtering never go below the smallest texel.
+            const float limit = b.alphaTest == 1 ? 4.0f / 65536.0f : 49.0f / 128.0f + 1.0f / 1024.0f;
+            return texture->minAlpha / 128.0f * vertexAlpha > limit ? 0u : kept(5);
+        };
         // Z-cull (z: off, A/B) on the screen pass only (pass 0, drawn last), from a depth
         // clear at its start, so the region matches that buffer whatever the offscreen passes
         // did to Z-cull. It keeps only depth that LEQUAL draws move towards the viewer, so the
@@ -2937,6 +3044,146 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
               boundTexture = nullptr;
               rsxSetWaitForIdle(context); // the composite has read the layer before it is cleared again
           };
+          // Depth pre-pass (rsx_debug 4): the screen pass's opaque draws (no blending, no alpha
+          // test, depth tested and written) are drawn first writing depth only, with the same
+          // vertex program, vertices and viewport, so the depth they leave is the depth the
+          // draws themselves write. The pass then runs unchanged with its LEQUAL test: a pixel
+          // that a later opaque draw covers fails the test and is not shaded. Same final
+          // picture: opaque draws replace what is under them, and equal depths still pass, so
+          // the last of them wins as before. It stops at the first draw that could depend on
+          // the depth so far in another way: fog (reads depth), the HUD (overlay), a draw that
+          // writes depth without testing it.
+          if (pass == 0 && Debug('4') && !legacyEncode && depthFragment.ucode && !Debug('d') && !Debug('a') &&
+              !Debug('1') && !Debug('x') && !tinyScissor) {
+              bool started = false, viewportSet = false, scissorSet = false;
+              std::array<float, 6> preViewport{};
+              std::array<int, 4> preScissor{};
+              // 5: alpha-tested draws too, with their own texture and fragment program (the same
+              // discard, so the same depth), colour writes still off.
+              const bool withAlphaTest = Debug('5');
+              unsigned stop = 0;
+              for (std::size_t n = 0; n < passCount; ++n) {
+                  const std::size_t i = passOrder[n];
+                  const auto& b = batches[i];
+                  if (b.target != 0) continue;
+                  if (b.depthPalette || b.overlay || (!b.depthTest && b.depthWrite)) {
+                      stop = b.depthPalette ? 1u : b.overlay ? 2u : 3u;
+                      break;
+                  }
+                  if (!b.depthTest || !b.depthWrite) {
+                      ++prepassSkips[2];
+                      continue;
+                  }
+                  if (b.particle || b.lines || b.sampledTarget >= 0 || b.showcaseEnvironmentBlend) {
+                      ++prepassSkips[3];
+                      continue;
+                  }
+                  if (!b.indexCount || (b.resident >= 0 && !residents[static_cast<std::size_t>(b.resident)].indexCount) ||
+                      (b.texture && !b.untextured && !batchTextures[i])) { // skipped by the pass
+                      ++prepassSkips[4];
+                      continue;
+                  }
+                  BlendState state;
+                  if (!ReduceGsBlend(b.blend, state) || (state.enabled && !Debug('b'))) {
+                      ++prepassSkips[1];
+                      continue;
+                  }
+                  const unsigned preTest = neededAlphaTest(b, batchTextures[i], nullptr);
+                  if (preTest && !withAlphaTest) {
+                      ++prepassSkips[0];
+                      continue;
+                  }
+                  const int x0 = std::max(0, b.scissor[0]), y0 = std::max(0, b.scissor[1]);
+                  const int x1 = std::min<int>(static_cast<int>(surfaceWidth), b.scissor[0] + b.scissor[2]);
+                  const int y1 = std::min<int>(static_cast<int>(surfaceHeight), b.scissor[1] + b.scissor[3]);
+                  if (x1 <= x0 || y1 <= y0) continue;
+                  if (!started) {
+                      started = true;
+                      ++prepassFrames;
+                      rsxSetColorMask(context, 0);
+                      rsxSetBlendEnable(context, GCM_FALSE);
+                      rsxSetDepthFunc(context, GCM_LEQUAL);
+                      rsxSetDepthWriteEnable(context, GCM_TRUE);
+                      if (overlayOffset) {
+                          overlayOffset = false;
+                          rsxSetPolygonOffsetFillEnable(context, GCM_FALSE);
+                      }
+                  }
+                  if (preTest) {
+                      // As the pass binds them (texture, program, mode and LOD constants).
+                      Texture* texture = batchTextures[i];
+                      const Texture* bind = texture && !Debug('w') ? texture : &white;
+                      const bool interfaceFilter = b.minification < 0;
+                      if (bind != boundTexture || interfaceFilter != boundInterface) {
+                          BindTexture(*bind, interfaceFilter);
+                          boundTexture = bind;
+                          boundInterface = interfaceFilter;
+                      }
+                      const bool untextured = b.untextured || !texture;
+                      const std::array<float, 4> mode{{Debug('T') ? 1.0f : kByteFloats.value[b.textureFunction],
+                          kByteFloats.value[preTest], untextured || Debug('u') ? 1.0f : 0.0f,
+                          Debug('W') ? 3.0f : Debug('C') ? 2.0f : 0.0f}};
+                      useMainFragment(mode, preTest, false);
+                      if (mode != boundMode) {
+                          SetConstant(modeConstant, mode[0], mode[1], mode[2], mode[3]);
+                          boundMode = mode;
+                      }
+                      std::array<float, 4> lod{};
+                      if (b.lodScale > 0.0f && b.textureQScale != 0.0f) {
+                          if (b.textureQScale != logQScale) {
+                              logQScale = b.textureQScale;
+                              log2QScale = static_cast<float>(std::log(std::fabs(logQScale)) * 1.4426950408889634);
+                          }
+                          lod = {{b.lodScale, 0.0f, b.lodK - b.lodScale * log2QScale, 0.0f}};
+                      } else if (b.lodScale > 0.0f) {
+                          lod = {{0.0f, -b.lodScale, b.lodK, 0.0f}};
+                      }
+                      if (lod != boundLod) {
+                          SetConstant(lodConstant, lod[0], lod[1], lod[2], lod[3]);
+                          boundLod = lod;
+                      }
+                  } else {
+                      useFragment(depthFragment.program, depthFragment.offset);
+                  }
+                  TimeDraw(static_cast<u16>(pass * 128 + kCostPrepass));
+                  const float vw = b.viewport[2] * 0.5f, vh = b.viewport[3] * 0.5f;
+                  const float scale[4] = {vw, vh, b.depthRange[1] - b.depthRange[0], 0.0f};
+                  const float offset[4] = {b.viewport[0] + vw, b.viewport[1] + vh, b.depthRange[0], 0.0f};
+                  const std::array<float, 6> viewportKey{{scale[0], scale[1], scale[2], offset[0], offset[1], offset[2]}};
+                  if (!viewportSet || viewportKey != preViewport) {
+                      viewportSet = true;
+                      rsxSetViewport(context, 0, 0, static_cast<u16>(surfaceWidth), static_cast<u16>(surfaceHeight), 0.0f,
+                          1.0f, scale, offset);
+                      preViewport = viewportKey;
+                  }
+                  const std::array<int, 4> scissorKey{{x0, y0, x1 - x0, y1 - y0}};
+                  if (!scissorSet || scissorKey != preScissor) {
+                      scissorSet = true;
+                      rsxSetScissor(context, static_cast<u16>(x0), static_cast<u16>(y0), static_cast<u16>(x1 - x0),
+                          static_cast<u16>(y1 - y0));
+                      preScissor = scissorKey;
+                  }
+                  useResident(b.resident >= 0);
+                  if (b.resident >= 0) {
+                      const auto& resident = residents[static_cast<std::size_t>(b.resident)];
+                      setResidentConstants(resident);
+                      rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES, residentOffset + resident.indexOffset,
+                          resident.indexCount, GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+                  } else {
+                      rsxDrawIndexArray(context, GCM_TYPE_TRIANGLES,
+                          geometryOffset + static_cast<u32>(indexStart) + b.firstIndex * 4u, b.indexCount,
+                          GCM_INDEX_TYPE_32B, GCM_LOCATION_RSX);
+                  }
+                  ++prepassDraws;
+                  afterDraw();
+              }
+              ++prepassStops[stop];
+              if (started) {
+                  CloseRun();
+                  rsxSetColorMask(context, GCM_COLOR_MASK_B | GCM_COLOR_MASK_G | GCM_COLOR_MASK_R | GCM_COLOR_MASK_A);
+                  // The pass's own state cache starts empty (stateValid): it binds everything again.
+              }
+          }
         for (std::size_t n = 0; n < passCount; ++n) {
             if (timePhases) { // since the last drawn batch: skipped batches, a pass's set-up
                 const std::uint64_t now = __builtin_ppc_get_timebase();
@@ -3145,7 +3392,9 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
                 boundInterface = interfaceFilter;
             }
             const bool untextured = batch.untextured || !texture;
-            const unsigned alphaTest = Debug('a') ? 0u : batch.alphaTest;
+            const unsigned neededTest = neededAlphaTest(batch, texture, pass == 0 ? &alphaKeeps : nullptr);
+            if (neededTest != batch.alphaTest) ++alphaNoops;
+            const unsigned alphaTest = Debug('a') ? 0u : neededTest;
             const std::array<float, 4> mode{{Debug('T') ? 1.0f : kByteFloats.value[batch.textureFunction], // T: decal
                 kByteFloats.value[alphaTest],
                 untextured || Debug('u') ? 1.0f : 0.0f,
@@ -3421,7 +3670,16 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         const double n = periodFrames;
         const auto& s = builder.Statistics();
         unsigned mipmapped = 0;
-        for (const auto& entry : textures) mipmapped += entry.second.gcm.mipmap > 1 ? 1u : 0u;
+        std::array<unsigned, 5> zeroShares{}; // textures whose level 0 has alpha-0 texels: none, <0.1%, <1%, <10%, more
+        for (const auto& entry : textures) {
+            mipmapped += entry.second.gcm.mipmap > 1 ? 1u : 0u;
+            const float share = entry.second.zeroAlphaShare;
+            ++zeroShares[share <= 0.0f ? 0 : share < 0.001f ? 1 : share < 0.01f ? 2 : share < 0.1f ? 3 : 4];
+        }
+        char zeroDetail[96];
+        std::snprintf(zeroDetail, sizeof(zeroDetail), "zero_alpha_textures=%u/%u/%u/%u/%u", zeroShares[0], zeroShares[1],
+            zeroShares[2], zeroShares[3], zeroShares[4]);
+        log("rsx.texture_alpha", zeroDetail);
         // The four most frequent hp2_f.fcg modes, draws per frame: "mode:draws,...".
         std::vector<std::pair<std::uint64_t, int>> top;
         for (const auto& entry : generalModes) top.emplace_back(entry.second, entry.first);
@@ -3444,7 +3702,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
             "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u "
             "resident_triangles=%u fragment_draws=%u/%u/%u/%u particle_draws=%u general_modes=%s shown=%u vblanks=%u "
-            "zcull=%u/%u fxaa=%u half_particles=%llu/%llu/%llu half_reject=%llu/%llu/%llu/%llu/%llu/%llu half_small=%llu",
+            "zcull=%u/%u fxaa=%u half_particles=%llu/%llu/%llu half_reject=%llu/%llu/%llu/%llu/%llu/%llu half_small=%llu alpha_noop=%llu alpha_keep=%llu/%llu/%llu/%llu/%llu/%llu prepass=%llu/%llu prepass_skip=%llu/%llu/%llu/%llu/%llu prepass_stop=%llu/%llu/%llu/%llu",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
             skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), mipmapped, textureBytes / 1024, uploadsThisPeriod,
@@ -3464,7 +3722,16 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             static_cast<unsigned long long>(layerFallbacks), static_cast<unsigned long long>(layerRejects[0]),
             static_cast<unsigned long long>(layerRejects[1]), static_cast<unsigned long long>(layerRejects[2]),
             static_cast<unsigned long long>(layerRejects[3]), static_cast<unsigned long long>(layerRejects[4]),
-            static_cast<unsigned long long>(layerRejects[5]), static_cast<unsigned long long>(layerSmallRuns));
+            static_cast<unsigned long long>(layerRejects[5]), static_cast<unsigned long long>(layerSmallRuns), static_cast<unsigned long long>(alphaNoops),
+            static_cast<unsigned long long>(alphaKeeps[0]), static_cast<unsigned long long>(alphaKeeps[1]),
+            static_cast<unsigned long long>(alphaKeeps[2]), static_cast<unsigned long long>(alphaKeeps[3]),
+            static_cast<unsigned long long>(alphaKeeps[4]), static_cast<unsigned long long>(alphaKeeps[5]),
+            static_cast<unsigned long long>(prepassFrames), static_cast<unsigned long long>(prepassDraws),
+            static_cast<unsigned long long>(prepassSkips[0]), static_cast<unsigned long long>(prepassSkips[1]),
+            static_cast<unsigned long long>(prepassSkips[2]), static_cast<unsigned long long>(prepassSkips[3]),
+            static_cast<unsigned long long>(prepassSkips[4]), static_cast<unsigned long long>(prepassStops[0]),
+            static_cast<unsigned long long>(prepassStops[1]), static_cast<unsigned long long>(prepassStops[2]),
+            static_cast<unsigned long long>(prepassStops[3]));
         periodFlips = flips;
         periodBlanks = blanks;
         log("rsx.stats", detail);
@@ -3512,6 +3779,10 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         layerRuns = layerBatches = layerFallbacks = 0;
         layerRejects = {};
         layerSmallRuns = 0;
+        prepassFrames = prepassDraws = alphaNoops = 0;
+        alphaKeeps = {};
+        prepassSkips = {};
+        prepassStops = {};
     }
 }
 

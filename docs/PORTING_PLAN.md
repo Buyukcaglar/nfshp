@@ -1107,6 +1107,55 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       a pause with little smoke 47.9 either way. Screenshots of the same frame with and
       without the layer show no visible difference (mean difference under one level; the
       pause menu's pulsing highlight differs between captures).
+    - Runs 117-118 (measurements, committed build e6fb996, scenario 11, car 37, seed
+      20261202, autopilot; 117 at 1920x1080, 118 at 1280x720 through `video_mode.txt`; the
+      same phases: recorder segments while driving, one paused on/off check, traces in each
+      run's folder). Recorder cost: paused, 34.87-35.01 frames a second without it against
+      34.90-34.94 with it (1080p); not measurable there. Simulation: 60.0 steps a second,
+      no discarded debt, no lag discards in any trace. The same frozen pause: 34.9 frames a
+      second at 1080p (RSX 27.6 ms a frame, the render thread waiting ~20 ms of it for the
+      RSX) against 60 at 720p. Pass 0's opaque `solid` draws, sampled while driving: frames
+      with 2,400+ of them 27.3 ms (9.2 us a draw, n=10) at 1080p against 11.6 ms (4.2 us,
+      n=7) at 720p; 1,200-2,400 draws 14.5 against 7.2 ms. The ratio (2.2-2.4) follows the
+      pixel count (2.25), so dense scenery is fill-bound, not draw-call-bound: the heavy
+      stretch's 38-55 ms RSX frames at 1080p are opaque shading, then `screen+b` (3-4.7 ms)
+      and fog (2.44 ms at any scene). Z-cull stays on through the screen pass (no breaks).
+    - Overdraw and the opaque draws (runs 119-126, owner-approved investigation, 4 Dec).
+      Timed frames now also count the samples that pass the depth test per category
+      (`rsx.zpass`: the pixel-count report every timing stamp already writes, enabled and
+      cleared at the frame's first stamp). Pass 0's opaque `solid` draws pass 4.7-8.6
+      million samples a frame in a race at 1080p (2.3-4.1 screens). A depth pre-pass
+      (`rsx_debug` `4`, off by default: the pass's opaque draws first with colour writes off and
+      `hp2_depth_f.fcg`, stopping at fog, the HUD or a depth write without a test) leaves the
+      picture unchanged (screenshots of the same frozen frame differ only in the frame-rate
+      counter and the pause menu's animated text) but reached only 200-500 draws a frame:
+      about 1,800-2,000 of a race's ~2,500 screen draws are alpha-tested, and every one of them
+      uses test 2 (discard below 49/128, run 125). With them in the pre-pass (`45`, their own
+      program and texture) the shaded samples fell from 8.3 to 3.2 million, but the opaque
+      draws still took 31 against 34 ms and the pre-pass itself 24-30 ms: 12.8 against 19.7
+      frames a second. A discard together with a depth write makes the RSX shade every covered
+      pixel before its depth test, so hidden pixels of those draws cost as much as visible ones.
+    - No-op alpha tests (on by default since run 127; `rsx_debug` `6` keeps every test).
+      Textures record their smallest alpha at upload (`Texture::minAlpha`, every level); a
+      resident solid strip's vertex alpha is alphaScale, times its lit alpha's floor when the
+      lighting replaces alpha. When the product clears the test's limit (with a margin), the
+      draw uses the program without the discard. 341 of 562 resident textures have no alpha-0
+      texel; about 60 % of the alpha-tested screen draws qualify (`alpha_noop=`, reasons for the
+      rest in `alpha_keep=`). Run 126, the same frozen frames: 35.4/45.2/39.3 frames a second
+      without it, 36.9/46.9/40.8 with it, 36.4/48.7/41.0 with the pre-pass as well; the opaque
+      draws 14.9/12.1/13.2 against 13.8/11.1/12.3 ms. Same picture: at most one level of
+      difference outside the pause menu's animated text, and the two variants identical to
+      each other. The pre-pass adds 1.5-2 ms of its own and saves about as much: it stays off.
+      What remains of the opaque draws is the shading of the visible pixels themselves
+      (8.8-12 ms a paused frame after the pre-pass, for at most a screen of them).
+    - Run 127 (the default build, skip on, against `6`): 46.9 against 44.7 frames a second
+      paused in light scenery, 20.8 against 20.3 in the densest; screenshots at most two levels
+      apart outside the menu's animated text. Driving in dense scenery still drops to 20-30
+      frames a second at 1080p: the visible pixels' shading (texture reads of uncompressed
+      A8R8G8B8, fog 2.44 ms, `screen+b` 3-4.7 ms) is the limit, which only a picture-changing
+      step (compressed or 16-bit textures, fog folded into the draws, a lower resolution)
+      would move. `tools/ps3/race.py` presses each menu button up to 10 times now: webMAN's
+      virtual pad ignored Start for a minute after two launches (runs 120 and 123).
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.
