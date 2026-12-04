@@ -3532,7 +3532,7 @@ void carFramePlayerDoSnapshot(CarFramePlayerState* player,ReplaySnapshot* snapsh
     replaySnapshotMoveInteger(snapshot,&player->drivingLocked,4);
     replaySnapshotMoveInteger(snapshot,&player->finishCounter,2);
     replaySnapshotMoveInteger(snapshot,&player->movement.steeringFeedbackBusy,1);
-    replaySnapshotMoveData(snapshot,player->cinematicStateFlags,8,8,0);
+    replaySnapshotMoveBytes(snapshot,player->cinematicStateFlags,8);
     replaySnapshotMoveData(snapshot,player->stateStartedTicks,32,-1,0);
     replaySnapshotMoveInteger(snapshot,&player->snapshotRetainedFlag,1);
     driverHistorySnapshot(&player->speedHistory,snapshot);

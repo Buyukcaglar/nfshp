@@ -1342,7 +1342,7 @@ void SmokeableScene::DoSnapshot(ReplaySnapshot& snapshot,ChopperMunitionRegistry
             uint32_t definitionKey=0,model=0;int32_t type=0;
             replaySnapshotMoveUnsigned(&snapshot,&definitionKey,4);
             replaySnapshotMoveUnsigned(&snapshot,&model,4);
-            replaySnapshotMoveData(&snapshot,&type,1,-1,0);
+            replaySnapshotMoveData(&snapshot,replaySnapshotLowByte(&type,sizeof(type)),1,-1,0);
             if(snapshot.result!=REPLAY_SNAPSHOT_OK)break;
             const auto* definition=state.data->Find(definitionKey);
             if(!definition)definition=inGameObjects.Find(definitionKey);
@@ -1375,7 +1375,7 @@ void SmokeableScene::DoSnapshot(ReplaySnapshot& snapshot,ChopperMunitionRegistry
             int32_t type=object->munition?(object->munition->kind==CHOPPER_MUNITION_ROCKET?1:
                 object->munition->kind==CHOPPER_MUNITION_SMOKE_BOMB?2:3):0;
             replaySnapshotMoveUnsigned(&snapshot,&id,2);replaySnapshotMoveUnsigned(&snapshot,&key,4);
-            replaySnapshotMoveUnsigned(&snapshot,&model,4);replaySnapshotMoveData(&snapshot,&type,1,-1,0);
+            replaySnapshotMoveUnsigned(&snapshot,&model,4);replaySnapshotMoveData(&snapshot,replaySnapshotLowByte(&type,sizeof(type)),1,-1,0);
             if(object->munition)chopperMunitionDoSnapshot(object->munition,&snapshot);
             else collisionBreakableDoSnapshot(object,&snapshot);
         }

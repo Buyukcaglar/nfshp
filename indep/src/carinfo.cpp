@@ -17,7 +17,7 @@ namespace hp2::frontend {
 void SnapshotRideInfo(CarAppearanceSelection& ride,ReplaySnapshot& snapshot)
 {
     replaySnapshotBeginSection(&snapshot,nullptr,"RideInfo");
-    replaySnapshotMoveData(&snapshot,&ride.modelCode,1,-1,0);
+    replaySnapshotMoveData(&snapshot,replaySnapshotLowByte(&ride.modelCode,sizeof(ride.modelCode)),1,-1,0);
     replaySnapshotMoveData(&snapshot,&ride.skinNumber,1,1,1);
     replaySnapshotMoveData(&snapshot,&ride.dashboardTextures,1,1,1);
     replaySnapshotEndSection(&snapshot);
@@ -31,7 +31,7 @@ void SnapshotDriverInfo(RaceDriverInfo& driver,ReplaySnapshot& snapshot,
     replaySnapshotMoveData(&snapshot,&driver.driverNumber,1,1,1);
     replaySnapshotMoveData(&snapshot,&driver.behaviorProfile,1,1,1);
     replaySnapshotMoveData(&snapshot,&driver.startingPosition,1,1,1);
-    replaySnapshotMoveData(&snapshot,&driver.driverClass,1,-1,0);
+    replaySnapshotMoveData(&snapshot,replaySnapshotLowByte(&driver.driverClass,sizeof(driver.driverClass)),1,-1,0);
     SnapshotRideInfo(driver.appearance,snapshot);
     replaySnapshotMoveData(&snapshot,&driver.characterIndex,1,1,1);
     if (driver.characterIndex!=-1 && snapshot.restoring)

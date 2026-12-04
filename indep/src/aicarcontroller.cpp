@@ -215,7 +215,7 @@ void driverAISnapshot(DriverAIBase* driver,ReplaySnapshot* snapshot)
     replaySnapshotBeginSection(snapshot,nullptr,"AICarController");
     carControllerSnapshot(driver->physics.movement,snapshot);
     driverPerceptionSnapshot(&driver->perception,registry,world,snapshot);
-    replaySnapshotMoveData(snapshot,&driver->actionCode,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&driver->actionCode,sizeof(driver->actionCode)),1,-1,0);
     replaySnapshotMoveInteger(snapshot,&driver->previousGroupId,1);
     replaySnapshotMoveFloat(snapshot,&driver->thinkDelay);
     driverAIActionSnapshot(driver,snapshot);

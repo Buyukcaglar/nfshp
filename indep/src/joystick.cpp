@@ -64,7 +64,7 @@ void joystickDoSnapshot(GameInputRouter* router,ReplaySnapshot* snapshot)
     if(!snapshot)return;
     if(!router) {snapshot->result=REPLAY_SNAPSHOT_INVALID_BINDING;return;}
     replaySnapshotBeginSection(snapshot,nullptr,"Joystick");
-    replaySnapshotMoveData(snapshot,router->monitoredTypes,2,-1,0);
+    replaySnapshotMoveBytes(snapshot,router->monitoredTypes,2);
     replaySnapshotEndSection(snapshot);
 }
 

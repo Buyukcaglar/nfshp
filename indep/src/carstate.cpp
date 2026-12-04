@@ -368,7 +368,7 @@ void vehicleStateSnapshot(VehicleState* state,ReplaySnapshot* snapshot)
         replaySnapshotMoveFloat(snapshot,&state->wheelNormalLoad[wheel]);
         replaySnapshotMoveFloat(snapshot,&state->suspensionImpulse[wheel]);
         replaySnapshotMoveData(snapshot,&state->wheelContact[wheel],1,1,1);
-        replaySnapshotMoveData(snapshot,&state->material[wheel],1,-1,0);
+        replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&state->material[wheel],sizeof(state->material[wheel])),1,-1,0);
         replaySnapshotMoveData(snapshot,state->wheelSlip[wheel],8,-1,0);
         replaySnapshotMoveFloat(snapshot,&state->wheelSlipRatio[wheel]);
         replaySnapshotMoveFloat(snapshot,&state->suspensionTravel[wheel]);
@@ -384,7 +384,7 @@ void vehicleStateSnapshot(VehicleState* state,ReplaySnapshot* snapshot)
     }
     replaySnapshotMoveFloat(snapshot,&state->forwardSpeed);
     replaySnapshotMoveFloat(snapshot,&state->speed);
-    replaySnapshotMoveData(snapshot,&state->gear,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&state->gear,sizeof(state->gear)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&state->effectiveThrottle);
     replaySnapshotMoveFloat(snapshot,&state->engineRpm);
     replaySnapshotMoveInteger(snapshot,&state->clutchEngaged,1);

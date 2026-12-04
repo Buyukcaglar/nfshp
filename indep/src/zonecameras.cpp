@@ -334,7 +334,10 @@ WorldServicesResult previewCometRenderFrame(PreviewComet* comet,float parameter,
             auto& to=polygon.vertices[vertex];
             to.position={{from.position[0],from.position[1],from.position[2],0}};
             to.textureCoordinate={{from.uv[0],from.uv[1],1}};
-            std::memcpy(&to.color,from.color,4);
+            // The packed word is R in bits 0-7 ... A in bits 24-31 on every host (big-endian
+            // audit): built from the channels, not copied from their bytes.
+            to.color=static_cast<std::uint32_t>(from.color[0])|(static_cast<std::uint32_t>(from.color[1])<<8)|
+                (static_cast<std::uint32_t>(from.color[2])<<16)|(static_cast<std::uint32_t>(from.color[3])<<24);
         }
         frame->RenderPolygon3D(polygon,texture,identity,*screen);
     }

@@ -1525,7 +1525,7 @@ void pursuitRoadBlockMachineDoSnapshot(PursuitRoadBlockMachine* machine,ReplaySn
     PursuitCollisionGroup* group)
 {
     hp2::Require(machine && snapshot && group,"Road-block snapshot has no pursuit owner");
-    replaySnapshotMoveData(snapshot,&machine->state,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&machine->state,sizeof(machine->state)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&machine->remainingSeconds);
     replaySnapshotMoveUnsigned(snapshot,&machine->requests,4);
     replaySnapshotMoveInteger(snapshot,&machine->result,4);
@@ -1564,14 +1564,14 @@ void pursuitGroupDoSnapshot(PursuitCollisionGroup* group,ReplaySnapshot* snapsho
     }
     replaySnapshotMoveFloat(snapshot,&state.chopperWaitSeconds);
     replaySnapshotMoveFloat(snapshot,&state.nextChopperWaitSeconds);
-    replaySnapshotMoveData(snapshot,&group->extendedTimeout,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&group->extendedTimeout,sizeof(group->extendedTimeout)),1,-1,0);
     replaySnapshotMoveInteger(snapshot,&group->activeCount,4);
     hp2::Require(group->activeCount>=0 && group->activeCount<=2,"Pursuit snapshot has too many chase officers");
     for(int index=0;index<group->activeCount;++index)
         pursuitManagerSnapshotCop(manager,snapshot,&group->active[index]);
-    replaySnapshotMoveData(snapshot,&group->phase,1,-1,0);
-    replaySnapshotMoveData(snapshot,&state.speechLevel,1,-1,0);
-    replaySnapshotMoveData(snapshot,&state.landmark,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&group->phase,sizeof(group->phase)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&state.speechLevel,sizeof(state.speechLevel)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&state.landmark,sizeof(state.landmark)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&state.stateRemainingSeconds);
     replaySnapshotMoveFloat(snapshot,&group->elapsed);
     replaySnapshotMoveFloat(snapshot,&state.roadBlockApproachSeconds);

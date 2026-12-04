@@ -72,12 +72,12 @@ void raceParametersSnapshot(RaceParameters* parameters,ReplaySnapshot* snapshot,
     auto& race=*parameters;auto& runtime=*race.runtimeSettings;
     replaySnapshotBeginSection(snapshot,nullptr,"RaceParameters");
     replaySnapshotMoveInteger(snapshot,&race.selectedScenario,1);
-    replaySnapshotMoveData(snapshot,&race.authoredTrackOptionFirst,1,-1,0);
-    replaySnapshotMoveData(snapshot,&race.authoredTrackOptionSecond,1,-1,0);
-    replaySnapshotMoveData(snapshot,&race.reverse,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.authoredTrackOptionFirst,sizeof(race.authoredTrackOptionFirst)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.authoredTrackOptionSecond,sizeof(race.authoredTrackOptionSecond)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.reverse,sizeof(race.reverse)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&race.trafficDensity);
     replaySnapshotMoveFloat(snapshot,&race.opposingTrafficProbability);
-    replaySnapshotMoveData(snapshot,&race.raceKind,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.raceKind,sizeof(race.raceKind)),1,-1,0);
     replaySnapshotMoveData(snapshot,&race.timeLimitTicks,4,-1,0);
     replaySnapshotMoveInteger(snapshot,&race.pointToPoint,1);
     replaySnapshotMoveInteger(snapshot,&race.totalLaps,1);
@@ -91,9 +91,9 @@ void raceParametersSnapshot(RaceParameters* parameters,ReplaySnapshot* snapshot,
     replaySnapshotMoveData(snapshot,&runtime.display.authoredOption7,1,1,1);
     replaySnapshotMoveData(snapshot,&race.authoredRaceOption4C,1,4,0);
     // PAL deliberately transfers this same float's first byte twice.
-    replaySnapshotMoveData(snapshot,&race.opposingTrafficProbability,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.opposingTrafficProbability,sizeof(race.opposingTrafficProbability)),1,-1,0);
     replaySnapshotMoveData(snapshot,&race.eventSelected,1,4,0);
-    replaySnapshotMoveData(snapshot,&race.authoredRaceOption254,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.authoredRaceOption254,sizeof(race.authoredRaceOption254)),1,-1,0);
     replaySnapshotMoveInteger(snapshot,&race.policeDriverCount,1);
     replaySnapshotMoveInteger(snapshot,&race.pulloversEnabled,1);
     replaySnapshotMoveInteger(snapshot,&race.roadBlocksEnabled,1);
@@ -105,10 +105,10 @@ void raceParametersSnapshot(RaceParameters* parameters,ReplaySnapshot* snapshot,
     replaySnapshotMoveInteger(snapshot,&race.pulloverLimit,1);
     replaySnapshotMoveInteger(snapshot,&race.initialRoadBlockRequests,1);
     replaySnapshotMoveInteger(snapshot,&race.initialChopperRequests,1);
-    replaySnapshotMoveData(snapshot,&race.pursuitDifficulty,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.pursuitDifficulty,sizeof(race.pursuitDifficulty)),1,-1,0);
     playerSettingsSnapshot(&runtime.players[0],snapshot);
     playerSettingsSnapshot(&runtime.players[1],snapshot);
-    replaySnapshotMoveData(snapshot,&race.opponentDifficulty,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&race.opponentDifficulty,sizeof(race.opponentDifficulty)),1,-1,0);
     replaySnapshotMoveInteger(snapshot,&race.relativePaceEnabled,1);
     replaySnapshotMoveFloat(snapshot,&race.playerPaceContribution[0]);
     replaySnapshotMoveFloat(snapshot,&race.playerPaceContribution[1]);

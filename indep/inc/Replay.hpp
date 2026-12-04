@@ -219,6 +219,11 @@ void replaySnapshotWriteData(ReplaySnapshot* snapshot,const void* values,int32_t
 void replaySnapshotReadData(ReplaySnapshot* snapshot,void* values,int32_t bytes,int32_t maximumBytes,int32_t signedExtension);
 void replaySnapshotMoveData(ReplaySnapshot* snapshot,void* values,int32_t bytes,int32_t maximumBytes,int32_t signedExtension);
 void replaySnapshotVerifyData(ReplaySnapshot* snapshot,void* values,int32_t bytes,int32_t maximumBytes,int32_t signedExtension);
+/* A byte array: each byte keeps its place in the stream on every host. */
+void replaySnapshotMoveBytes(ReplaySnapshot* snapshot,void* values,int32_t bytes);
+/* The least significant byte of an integer (or float) of `size` bytes, for the PAL transfers
+ * that move one byte of a wider field (bytes=1, maximumBytes=-1). */
+void* replaySnapshotLowByte(void* value,int32_t size);
 void replaySnapshotBitStream(BitStream* stream,ReplaySnapshot* snapshot,int32_t writingEnd);
 void replaySnapshotBeginSection(ReplaySnapshot* snapshot,const void* object,const char* name);
 void replaySnapshotEndSection(ReplaySnapshot* snapshot);

@@ -1548,10 +1548,10 @@ void pursuitEntryBaseDoSnapshot(PursuitManager* manager,PursuitCollisionEntry* e
     pursuitManagerSnapshotGroup(manager,snapshot,&entry->group);
     if(entry->group && (!pursuitGroupContainsCop(entry->group,entry) || entry->group->owner->id<0))
         entry->group=nullptr;
-    replaySnapshotMoveData(snapshot,&entry->lifecycleState,1,-1,0);
-    replaySnapshotMoveData(snapshot,&entry->drivingState,1,-1,0);
-    replaySnapshotMoveData(snapshot,&entry->state,1,-1,0);
-    replaySnapshotMoveData(snapshot,&entry->requestedDrivingState,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&entry->lifecycleState,sizeof(entry->lifecycleState)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&entry->drivingState,sizeof(entry->drivingState)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&entry->state,sizeof(entry->state)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&entry->requestedDrivingState,sizeof(entry->requestedDrivingState)),1,-1,0);
     replaySnapshotEndSection(snapshot);
 }
 

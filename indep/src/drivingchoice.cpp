@@ -80,7 +80,7 @@ int32_t driverLaneGoalsMatch(const DriverAIGoal* first,const DriverAIGoal* secon
 void driverAIGoalSnapshot(DriverAIGoal* goal,const World* world,ReplaySnapshot* snapshot)
 {
     replaySnapshotBeginSection(snapshot,nullptr,"DrivingChoice");
-    replaySnapshotMoveData(snapshot,&goal->kind,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&goal->kind,sizeof(goal->kind)),1,-1,0);
     Car* car=goal->target?goal->target->bindings.owner:nullptr;
     worldSnapshotCarPointer(world,snapshot,&car);
     if(snapshot->restoring)goal->target=car?car->Movement():nullptr;

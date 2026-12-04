@@ -1181,6 +1181,34 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       ms at 1080p). A movie's loop restart takes 30-35 ms (`movie.open`: mostly the ring's first
       504 KB read), one late frame. The game's FPS counter drops for a few seconds after each
       test screenshot (the BMP write stalls the game about 1.5 s): not a game stall.
+    - Big-endian audit of shared code (run 130, 4 Dec). Four reviews covered every file in
+      `indep`, `bware`, `bsound`, `cmn`, `inc`, `src/*.cpp`, `src/ecstasy` and `src/render/common`
+      (reinterpret casts, typed `memcpy`, unions, bitfields, byte indexing, checksums, file
+      formats). Disc and file data already go through the little-endian readers and writers
+      (`ReadU16/ReadU32`, the save and ghost writers, the AVI/RIFF and ISO parsers, VAG headers
+      read big-endian as authored); no unions or bitfields carry data. Fixed:
+      - Replay snapshots (`indep/src/replay.cpp`): the stream is little-endian on every host.
+        Multi-byte values were copied in host order, so on the PS3 a Demo recording or PC replay
+        would restore byte-reversed, a PS3 recording would not load elsewhere, and recorded
+        checksums would never match. Transfers are now stored least significant byte first: the
+        whole value up to 4 bytes, 4-byte lanes for longer ones (every such call site holds
+        float or int32 elements; checked), narrow integers as their low bytes. Byte arrays go
+        through the new `replaySnapshotMoveBytes` (cinematic flags, body damage sectors, joystick
+        types). Checksums hash the stream bytes. On a little-endian host every mapping is the
+        identity: same bytes as before.
+      - 38 PAL transfers of one byte of a 4-byte field (`bytes=1, maximumBytes=-1`: action
+        codes, gears, modes, race options) moved its most significant byte on the PS3, so a
+        restore (instant replay, lap restart) left the field unrestored. They now pass
+        `replaySnapshotLowByte(&field,sizeof(field))`.
+      - `indep/src/zonecameras.cpp`: the preview comet colour was a `memcpy` of four RGBA bytes
+        into a packed word; it is built from the channels now.
+      - Movie YUV palettes (five-pass movie path only; the PS3 menus use the CPU RGBA path) are
+        stored as R,G,B,A bytes, as the texture decoder reads them.
+      Verified: a harness linking the real `replay.cpp` records the same stream on x86-64 and on
+      ppc64 (qemu), restores the x86-64 stream on ppc64 to the same values and verifies its
+      checksums there. Run 130 on the PS3: boot, menus and the attract race as before
+      (`desynchronized=0`, 42-60 frames a second). This disc has no Demo recordings
+      (`REPLAY\*` is never opened), so the attract mode drives live AI on every port.
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.

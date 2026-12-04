@@ -180,7 +180,7 @@ void snapshotAIPlan(DriverAIAction& action,ReplaySnapshot* snapshot)
     replaySnapshotMoveData(snapshot,&action.hasDeadline,1,4,0);
     replaySnapshotMoveData(snapshot,&action.startedTicks,4,-1,0);
     replaySnapshotMoveFloat(snapshot,&action.duration);
-    replaySnapshotMoveData(snapshot,&action.status,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&action.status,sizeof(action.status)),1,-1,0);
     replaySnapshotEndSection(snapshot);
 }
 
@@ -329,7 +329,7 @@ void driverAIActionSnapshot(DriverAIBase* driver,ReplaySnapshot* snapshot)
         return;
     }
     int32_t kind=driver->action?driver->action->kind:0;
-    replaySnapshotMoveData(snapshot,&kind,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&kind,sizeof(kind)),1,-1,0);
     if(snapshot->result!=REPLAY_SNAPSHOT_OK) {
         replaySnapshotEndSection(snapshot);
         return;

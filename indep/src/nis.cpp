@@ -1036,8 +1036,8 @@ CarNisResult carLiveReplayDoSnapshot(CarFrameLiveReplay* replay,
     }
     replaySnapshotMoveInteger(snapshot,&replay->active,1);
     replaySnapshotMoveInteger(snapshot,&context.takeIndex,1);
-    replaySnapshotMoveData(snapshot,&context.savedFirstMode,1,-1,0);
-    replaySnapshotMoveData(snapshot,&context.savedSecondMode,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&context.savedFirstMode,sizeof(context.savedFirstMode)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&context.savedSecondMode,sizeof(context.savedSecondMode)),1,-1,0);
     CarNisResult result=CAR_NIS_OK;
     if (snapshot->result!=REPLAY_SNAPSHOT_OK)result=CAR_NIS_INVALID_BINDING;
     else if (snapshot->restoring && replay->active) {

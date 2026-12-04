@@ -78,7 +78,7 @@ void chopperDoSnapshot(Chopper* chopper,ReplaySnapshot* snapshot)
         chopperHide(chopper);
         hp2::Require(chopper->result==WORLD_SERVICES_OK,"Chopper snapshot could not retire its real sound/terrain state");
     }
-    replaySnapshotMoveData(snapshot,&chopper->phase,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&chopper->phase,sizeof(chopper->phase)),1,-1,0);
     if(chopper->phase!=6) {
         replaySnapshotMoveFloat(snapshot,&chopper->planningCooldown);
         Car* target=chopper->target?chopper->target->car:nullptr;
@@ -91,7 +91,7 @@ void chopperDoSnapshot(Chopper* chopper,ReplaySnapshot* snapshot)
                 }
             hp2::Require(!target || chopper->target,"Chopper snapshot target is absent from its real World target views");
         }
-        replaySnapshotMoveData(snapshot,&chopper->movementMode,1,-1,0);
+        replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&chopper->movementMode,sizeof(chopper->movementMode)),1,-1,0);
         carRecoverySnapshotGroup(chopper->environment.road,snapshot,&chopper->current.group);
         carRecoverySnapshotPoseInGroup(chopper->current.group,snapshot,&chopper->current.pose);
         carRecoverySnapshotGroup(chopper->environment.road,snapshot,&chopper->departure.group);
@@ -115,7 +115,7 @@ void chopperDoSnapshot(Chopper* chopper,ReplaySnapshot* snapshot)
         replaySnapshotMoveFloat(snapshot,&chopper->groundHeight);
         replaySnapshotMoveData(snapshot,&chopper->downwashEnabled,1,4,0);
         replaySnapshotMoveFloat(snapshot,&chopper->targetDistance);
-        replaySnapshotMoveData(snapshot,&chopper->attackProfile,1,-1,0);
+        replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&chopper->attackProfile,sizeof(chopper->attackProfile)),1,-1,0);
         replaySnapshotMoveInteger(snapshot,&chopper->drops,4);
         replaySnapshotMoveFloat(snapshot,&chopper->dropDelay);
         replaySnapshotMoveInteger(snapshot,&chopper->launchPattern,4);

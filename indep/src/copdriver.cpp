@@ -144,7 +144,7 @@ void copMoverSnapshot(CopMover* mover,ReplaySnapshot* snapshot)
     replaySnapshotMoveFloat(snapshot,&mover->speedLimit);
     replaySnapshotMoveFloat(snapshot,&mover->targetSpeed);
     replaySnapshotMoveData(snapshot,mover->targetVelocity,12,-1,0);
-    replaySnapshotMoveData(snapshot,&mover->mode,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&mover->mode,sizeof(mover->mode)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&mover->brakingLimit);
     replaySnapshotMoveFloat(snapshot,&mover->accelerationLimit);
     replaySnapshotMoveData(snapshot,mover->groundNormal,12,-1,0);
@@ -162,9 +162,9 @@ void copDriverSnapshot(CopDriver* driver,ReplaySnapshot* snapshot)
 {
     replaySnapshotBeginSection(snapshot,driver,"CopDriver");
     driverRouteSnapshot(&driver->base,snapshot);
-    replaySnapshotMoveData(snapshot,&driver->drivingMode,1,-1,0);
-    replaySnapshotMoveData(snapshot,&driver->previousMode,1,-1,0);
-    replaySnapshotMoveData(snapshot,&driver->commandFromTarget,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&driver->drivingMode,sizeof(driver->drivingMode)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&driver->previousMode,sizeof(driver->previousMode)),1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&driver->commandFromTarget,sizeof(driver->commandFromTarget)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&driver->stalledSeconds);
     replaySnapshotMoveFloat(snapshot,&driver->reverseSeconds);
     replaySnapshotMoveFloat(snapshot,&driver->targetSpeed);

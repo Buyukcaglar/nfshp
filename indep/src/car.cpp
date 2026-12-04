@@ -1224,7 +1224,7 @@ void carDoSnapshot(Car* car,ReplaySnapshot* snapshot)
     char sectionName[16];
     std::snprintf(sectionName,sizeof(sectionName),"Car%d",static_cast<int>(static_cast<int16_t>(car->tableIndex)));
     replaySnapshotBeginSection(snapshot,nullptr,sectionName);
-    replaySnapshotMoveData(snapshot,&frame.signalMode,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&frame.signalMode,sizeof(frame.signalMode)),1,-1,0);
     replaySnapshotMoveUnsigned(snapshot,&frame.retainedSnapshotFlag,1);
     replaySnapshotMoveData(snapshot,&frame.blinkStart,4,-1,0);
     replaySnapshotMoveFloat(snapshot,&frame.blinkInterval);
@@ -1285,7 +1285,7 @@ void carDoSnapshot(Car* car,ReplaySnapshot* snapshot)
     collisionCarSnapshot(movement.collisionSystem,motion.collision,snapshot);
     if(car->visual)carDriverVisualSnapshot(car->visual,snapshot);
     replaySnapshotMoveFloat(snapshot,&movement.displaySpeed);
-    replaySnapshotMoveData(snapshot,&movement.publishedGear,1,-1,0);
+    replaySnapshotMoveData(snapshot,replaySnapshotLowByte(&movement.publishedGear,sizeof(movement.publishedGear)),1,-1,0);
     replaySnapshotMoveFloat(snapshot,&movement.frictionBoost);
     replaySnapshotMoveData(snapshot,&motion.actionEnabled,1,1,1);
     replaySnapshotMoveData(snapshot,&car->driverVisible,1,4,0);

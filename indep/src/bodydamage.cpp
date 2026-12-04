@@ -111,7 +111,7 @@ void bodyDamageAddModel(BodyDamage* damage, EditorMarkerModel* model,
 void bodyDamageSnapshot(BodyDamage* damage, ReplaySnapshot* snapshot)
 {
     replaySnapshotBeginSection(snapshot, nullptr, "BodyDamage");
-    replaySnapshotMoveData(snapshot, damage->sectors, BODY_DAMAGE_SECTORS, BODY_DAMAGE_SECTORS, 0);
+    replaySnapshotMoveBytes(snapshot, damage->sectors, BODY_DAMAGE_SECTORS);
     replaySnapshotMoveData(snapshot, &damage->total, 2, 2, 0);
     if (snapshot->restoring) bodyDamageApply(damage);
     replaySnapshotEndSection(snapshot);

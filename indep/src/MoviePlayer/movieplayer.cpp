@@ -241,6 +241,12 @@ int MoviePlayer::InitFile(const char* filename) {
         return reinterpret_cast<std::uint32_t*>(texture->palette.MutableData());
     };
     BuildYUV2ABGRPalettes(palette(0),palette(1),palette(3),palette(2),palette(4));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+    // The texture decoder reads each entry as bytes R,G,B,A: the words' little-endian bytes
+    // (big-endian audit).
+    for (std::size_t i=0;i<5;++i)if (auto* table=palette(i))
+        for (std::size_t k=0;k<256;++k)table[k]=__builtin_bswap32(table[k]);
+#endif
     // These palettes are generated on the PC, not loaded in the authored
     // console texture layout. Keep their native order with the owning view;
     // copies preserve the format and a physical reload constructs a new view.

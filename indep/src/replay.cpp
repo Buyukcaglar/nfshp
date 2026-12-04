@@ -143,16 +143,133 @@ void replaySnapshotInitialize(ReplaySnapshot* snapshot,const char* name,const Ga
 }
 
 namespace {
-// A value transferred narrower than it is (bytes < maximumBytes) is an integer whose low
-// `bytes` bytes are stored. They lead the value on a little-endian CPU (the PS2 and PC)
-// and trail it on a big-endian one (the PS3 PPU); this is their offset in the value.
+// The snapshot stream is little-endian on every host (big-endian audit): the PS2 and PC
+// wrote it so (the Demo recordings on the disc, replays saved on PC), and a recording made
+// on the PS3 must load on the other ports. A transfer is either
+// - narrow (bytes < maximumBytes): an integer of maximumBytes whose low `bytes` bytes are
+//   stored, least significant first; or
+// - lanes of `lane` bytes, each stored least significant byte first: the whole value up to
+//   four bytes, 4-byte lanes for longer ones (float and int32 arrays, matrices, int32
+//   records), single bytes for byte arrays (replaySnapshotMoveBytes).
+// On a little-endian host every mapping is the identity: the original byte order.
+constexpr bool kBigEndianHost=
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
+    true;
+#else
+    false;
+#endif
+
+// A narrow value's low `bytes` bytes: their offset in the value (they lead it on a
+// little-endian CPU and trail it on a big-endian one).
 int32_t NarrowPayloadOffset(int32_t bytes,int32_t maximumBytes) noexcept
 {
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__==__ORDER_BIG_ENDIAN__
-    return maximumBytes>bytes ? maximumBytes-bytes : 0;
-#else
-    (void)bytes;(void)maximumBytes;return 0;
-#endif
+    return kBigEndianHost && maximumBytes>bytes ? maximumBytes-bytes : 0;
+}
+
+// 0 marks a narrow transfer.
+int32_t TransferLane(int32_t bytes,int32_t maximumBytes,int32_t laneHint) noexcept
+{
+    if (maximumBytes>bytes)return 0;
+    if (laneHint>0)return laneHint;
+    return bytes<=4 ? bytes : (bytes%4==0 ? 4 : 1);
+}
+
+// The value byte that holds byte `k` of this transfer's stream payload.
+int32_t StreamByteSource(int32_t k,int32_t maximumBytes,int32_t lane) noexcept
+{
+    if (!kBigEndianHost)return k;
+    if (lane==0)return maximumBytes-1-k;
+    return k-k%lane+(lane-1-k%lane);
+}
+
+void WriteData(ReplaySnapshot* snapshot,const void* values,int32_t bytes,
+    int32_t maximumBytes,int32_t signedExtension,int32_t laneHint)
+{
+    if (!TransferBinding(snapshot,values,bytes,maximumBytes))return;
+    const auto end=static_cast<uint64_t>(snapshot->cursor)+static_cast<uint32_t>(bytes);
+    if ((snapshot->nativeStateVersion<14 && end>REPLAY_SNAPSHOT_WRITE_LIMIT) || end>snapshot->capacity) {
+        snapshot->overflowReported=1;snapshot->result=REPLAY_SNAPSHOT_CAPACITY;return;
+    }
+    const auto* source=static_cast<const uint8_t*>(values);
+    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
+    const int32_t lane=TransferLane(bytes,maximumBytes,laneHint);
+    int32_t index=0,cursor=snapshot->cursor;
+    // Preserve the source's bytewise forward order, including aliases into
+    // this same stream. memmove would change its overlapping-write behavior.
+    for (;index<bytes;++index)snapshot->bytes[cursor++]=source[StreamByteSource(index,maximumBytes,lane)];
+    // The payload's most significant byte decides a signed extension.
+    const uint8_t top=bytes>0 ? source[offset ? offset:bytes-1] : 0;
+    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
+    for (int32_t pad=0;pad<maximumBytes-bytes;++pad) {
+        if (source[offset ? pad:bytes+pad]!=extension) {
+            // Source250AB0 is the noncanonical-width diagnostic. Keep a
+            // readable native result; all already-written bytes remain.
+            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;snapshot->cursor=cursor;return;
+        }
+    }
+    snapshot->cursor=cursor;
+}
+
+void ReadData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
+    int32_t maximumBytes,int32_t signedExtension,int32_t laneHint)
+{
+    if (!TransferBinding(snapshot,values,bytes,maximumBytes))return;
+    const auto end=static_cast<uint64_t>(snapshot->cursor)+static_cast<uint32_t>(bytes);
+    // A retained resource may carry a corrupt signed payload length. Casting
+    // -1 to unsigned would otherwise allow unpublished bytes to be read as a
+    // valid snapshot. Keep the source transfer order on every healthy stream.
+    if (snapshot->dataSize<0 || static_cast<uint64_t>(snapshot->dataSize)>snapshot->capacity ||
+        end>static_cast<uint32_t>(snapshot->dataSize) || end>snapshot->capacity) {
+        snapshot->result=REPLAY_SNAPSHOT_READ_BOUNDS;return;
+    }
+    auto* destination=static_cast<uint8_t*>(values);
+    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
+    const int32_t lane=TransferLane(bytes,maximumBytes,laneHint);
+    int32_t index=0,cursor=snapshot->cursor;
+    for (;index<bytes;++index)destination[StreamByteSource(index,maximumBytes,lane)]=snapshot->bytes[cursor++];
+    const uint8_t top=bytes>0 ? destination[offset ? offset:bytes-1] : 0;
+    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
+    for (int32_t pad=0;pad<maximumBytes-bytes;++pad)destination[offset ? pad:bytes+pad]=extension;
+    snapshot->cursor=cursor;
+}
+
+// replaySnapshotChecksum over the transfer's stream payload, the same bytes on every host.
+uint16_t TransferChecksum(const void* values,int32_t bytes,int32_t maximumBytes,int32_t laneHint)
+{
+    const auto* input=static_cast<const uint8_t*>(values);
+    const int32_t lane=TransferLane(bytes,maximumBytes,laneHint);
+    uint32_t hash=UINT32_MAX;
+    for (int32_t index=0;index<bytes;++index)hash=hash*33u+input[StreamByteSource(index,maximumBytes,lane)];
+    return static_cast<uint16_t>(hash);
+}
+
+void MoveData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
+    int32_t maximumBytes,int32_t signedExtension,int32_t laneHint)
+{
+    if (!snapshot || snapshot->result!=REPLAY_SNAPSHOT_OK)return;
+    if (snapshot->sectionDepth<0 || snapshot->sectionDepth>=REPLAY_SNAPSHOT_MAX_SECTIONS) {
+        snapshot->result=REPLAY_SNAPSHOT_SECTION_BOUNDS;return;
+    }
+    auto& section=snapshot->sections[snapshot->sectionDepth];
+    ++section.transferCount;
+    const auto maximum=maximumBytes==-1 ? bytes : maximumBytes;
+    if (snapshot->recording)WriteData(snapshot,values,bytes,maximum,signedExtension,laneHint);
+    else if (snapshot->restoring)ReadData(snapshot,values,bytes,maximum,signedExtension,laneHint);
+    else if (snapshot->recordingChecksums) {
+        const auto checksum=TransferChecksum(values,bytes,maximum,laneHint);
+        replaySnapshotWriteData(snapshot,&checksum,2,2,0);
+    } else if (snapshot->verifyingChecksums) {
+        const auto checksum=TransferChecksum(values,bytes,maximum,laneHint);
+        uint16_t recorded=0;
+        replaySnapshotReadData(snapshot,&recorded,2,2,0);
+        if (snapshot->result==REPLAY_SNAPSHOT_OK && checksum!=recorded) {
+            section.mismatchReported=1;
+            // PAL13CFF4->13D0A4->250AB0 traps, rather than merely reporting.
+            // Native verification returns a sticky typed failure; callers must
+            // reject it without installing a hardware exception interpreter.
+            snapshot->result=REPLAY_SNAPSHOT_CHECKSUM_MISMATCH;
+        }
+    }
 }
 }
 
@@ -168,79 +285,29 @@ uint32_t replaySnapshotChecksum(const ReplaySnapshot* snapshot,const void* value
 void replaySnapshotWriteData(ReplaySnapshot* snapshot,const void* values,int32_t bytes,
     int32_t maximumBytes,int32_t signedExtension)
 {
-    if (!TransferBinding(snapshot,values,bytes,maximumBytes))return;
-    const auto end=static_cast<uint64_t>(snapshot->cursor)+static_cast<uint32_t>(bytes);
-    if ((snapshot->nativeStateVersion<14 && end>REPLAY_SNAPSHOT_WRITE_LIMIT) || end>snapshot->capacity) {
-        snapshot->overflowReported=1;snapshot->result=REPLAY_SNAPSHOT_CAPACITY;return;
-    }
-    const auto* source=static_cast<const uint8_t*>(values);
-    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
-    int32_t index=0,cursor=snapshot->cursor;
-    // Preserve the source's bytewise forward order, including aliases into
-    // this same stream. memmove would change its overlapping-write behavior.
-    for (;index<bytes;++index)snapshot->bytes[cursor++]=source[offset+index];
-    // The payload's most significant byte decides a signed extension.
-    const uint8_t top=bytes>0 ? source[offset ? offset:bytes-1] : 0;
-    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
-    for (int32_t pad=0;pad<maximumBytes-bytes;++pad) {
-        if (source[offset ? pad:bytes+pad]!=extension) {
-            // Source250AB0 is the noncanonical-width diagnostic. Keep a
-            // readable native result; all already-written bytes remain.
-            snapshot->result=REPLAY_SNAPSHOT_NONCANONICAL_EXTENSION;snapshot->cursor=cursor;return;
-        }
-    }
-    snapshot->cursor=cursor;
+    WriteData(snapshot,values,bytes,maximumBytes,signedExtension,0);
 }
 
 void replaySnapshotReadData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
     int32_t maximumBytes,int32_t signedExtension)
 {
-    if (!TransferBinding(snapshot,values,bytes,maximumBytes))return;
-    const auto end=static_cast<uint64_t>(snapshot->cursor)+static_cast<uint32_t>(bytes);
-    // A retained resource may carry a corrupt signed payload length. Casting
-    // -1 to unsigned would otherwise allow unpublished bytes to be read as a
-    // valid snapshot. Keep the source transfer order on every healthy stream.
-    if (snapshot->dataSize<0 || static_cast<uint64_t>(snapshot->dataSize)>snapshot->capacity ||
-        end>static_cast<uint32_t>(snapshot->dataSize) || end>snapshot->capacity) {
-        snapshot->result=REPLAY_SNAPSHOT_READ_BOUNDS;return;
-    }
-    auto* destination=static_cast<uint8_t*>(values);
-    const int32_t offset=NarrowPayloadOffset(bytes,maximumBytes);
-    int32_t index=0,cursor=snapshot->cursor;
-    for (;index<bytes;++index)destination[offset+index]=snapshot->bytes[cursor++];
-    const uint8_t top=bytes>0 ? destination[offset ? offset:bytes-1] : 0;
-    const uint8_t extension=signedExtension && (top&0x80u) ? 0xffu : 0;
-    for (int32_t pad=0;pad<maximumBytes-bytes;++pad)destination[offset ? pad:bytes+pad]=extension;
-    snapshot->cursor=cursor;
+    ReadData(snapshot,values,bytes,maximumBytes,signedExtension,0);
 }
 
 void replaySnapshotMoveData(ReplaySnapshot* snapshot,void* values,int32_t bytes,
     int32_t maximumBytes,int32_t signedExtension)
 {
-    if (!snapshot || snapshot->result!=REPLAY_SNAPSHOT_OK)return;
-    if (snapshot->sectionDepth<0 || snapshot->sectionDepth>=REPLAY_SNAPSHOT_MAX_SECTIONS) {
-        snapshot->result=REPLAY_SNAPSHOT_SECTION_BOUNDS;return;
-    }
-    auto& section=snapshot->sections[snapshot->sectionDepth];
-    ++section.transferCount;
-    const auto maximum=maximumBytes==-1 ? bytes : maximumBytes;
-    if (snapshot->recording)replaySnapshotWriteData(snapshot,values,bytes,maximum,signedExtension);
-    else if (snapshot->restoring)replaySnapshotReadData(snapshot,values,bytes,maximum,signedExtension);
-    else if (snapshot->recordingChecksums) {
-        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,static_cast<const uint8_t*>(values)+NarrowPayloadOffset(bytes,maximum),bytes,signedExtension));
-        replaySnapshotWriteData(snapshot,&checksum,2,2,0);
-    } else if (snapshot->verifyingChecksums) {
-        const auto checksum=static_cast<uint16_t>(replaySnapshotChecksum(snapshot,static_cast<const uint8_t*>(values)+NarrowPayloadOffset(bytes,maximum),bytes,signedExtension));
-        uint16_t recorded=0;
-        replaySnapshotReadData(snapshot,&recorded,2,2,0);
-        if (snapshot->result==REPLAY_SNAPSHOT_OK && checksum!=recorded) {
-            section.mismatchReported=1;
-            // PAL13CFF4->13D0A4->250AB0 traps, rather than merely reporting.
-            // Native verification returns a sticky typed failure; callers must
-            // reject it without installing a hardware exception interpreter.
-            snapshot->result=REPLAY_SNAPSHOT_CHECKSUM_MISMATCH;
-        }
-    }
+    MoveData(snapshot,values,bytes,maximumBytes,signedExtension,0);
+}
+
+void replaySnapshotMoveBytes(ReplaySnapshot* snapshot,void* values,int32_t bytes)
+{
+    MoveData(snapshot,values,bytes,bytes,0,1);
+}
+
+void* replaySnapshotLowByte(void* value,int32_t size)
+{
+    return static_cast<uint8_t*>(value)+(kBigEndianHost && size>1 ? size-1 : 0);
 }
 
 // Complete PAL13D0D0..13D0F4; beta VerifyData(Pviii)13CED0..13CEF4.
