@@ -1,6 +1,7 @@
 #include "indep/inc/AICarController.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "indep/inc/NativeAppend.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
@@ -566,7 +567,7 @@ void editorMarkerModelReconnectSolid(EditorMarkerModel* model)
     if (!solid || !solid->rigidAnimation || solid->rigidAnimation->playbackType!=0)return;
     model->rigidAnimationStart=0xc000u;
     if (solid->resourceFlags&0x20u)
-        model->rigidAnimationStart=static_cast<std::uint16_t>(model->rigidAnimationStart|vectorDefaultRandomBounded(256));
+        model->rigidAnimationStart=static_cast<std::uint16_t>(model->rigidAnimationStart|vectorPresentationRandomBounded(256));
 }
 
 void editorMarkerModelReconnectTextureTable(EditorMarkerModel* model)
@@ -807,6 +808,10 @@ void ecstasyViewsApplyMode(CarCinematicServices* services)
         "View layout has no actual presentation extent");
     services->appliedPresentationLayout=services->presentationLayoutOverride ?
         services->presentationLayoutOverride:services->presentationLayout;
+    // Network race (NetPlay.hpp): both machines keep the two-player layout (its cameras run in
+    // the simulation's pre-race gate), and each shows only its own seat's view, full screen.
+    if(services->appliedPresentationLayout==3 && hp2::net::InRace())
+        services->appliedPresentationLayout=5+hp2::net::Seat();
     auto& one=services->screens[1];auto& two=services->screens[2];auto& mirror=services->screens[3];
     hp2::Require(one.target && two.target && mirror.target,"Original view target bank is incomplete");
     auto& first=*one.target;auto& second=*two.target;auto& rear=*mirror.target;
@@ -837,6 +842,15 @@ void ecstasyViewsApplyMode(CarCinematicServices* services)
         rectangle(firstAux,0,0,width,height);rectangle(secondAux,0,0,0,0);
         rectangle(rear,0,0,0,0);first.enabled=1;one.enabled=1;
         second.enabled=0;two.enabled=0;rear.enabled=0;mirror.enabled=0;break;
+    case 5:case 6: { // native: one seat of a two-player race, full screen
+        auto& shown=services->appliedPresentationLayout==5?one:two;auto& hidden=services->appliedPresentationLayout==5?two:one;
+        auto& shownAux=services->appliedPresentationLayout==5?firstAux:secondAux;
+        auto& hiddenAux=services->appliedPresentationLayout==5?secondAux:firstAux;
+        rectangle(*shown.target,0,0,width,height);rectangle(shownAux,0,0,width,height);
+        rectangle(*hidden.target,0,0,0,0);rectangle(hiddenAux,0,0,0,0);rectangle(rear,0,0,0,0);
+        shown.target->enabled=1;shown.enabled=1;hidden.target->enabled=0;hidden.enabled=0;
+        rear.enabled=0;mirror.enabled=0;break;
+    }
     default:break; // Source unsigned mode>=5 returns without layout writes.
     }
 }
@@ -2479,6 +2493,16 @@ void EcstasyFrame::OverlayRVMImages(const CarCinematicServices& views,ResourceRe
         worldPolygons_.push_back(std::move(polygon));
         try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
     }
+}
+
+EcstasyUiPlacement ecstasyResolveMenuCanvas(const frontend::FlailerPoly* polygon,bool inGame) noexcept
+{
+    if (!inGame || !polygon) return EcstasyUiPlacement::CenteredCanvas;
+    float left=polygon->vertices[0].position[0],right=left;
+    for (const auto& vertex:polygon->vertices) {
+        left=std::min(left,vertex.position[0]);right=std::max(right,vertex.position[0]);
+    }
+    return left<=2.0f && right>=638.0f ? EcstasyUiPlacement::OriginalCanvas : EcstasyUiPlacement::CenteredCanvas;
 }
 
 std::array<float,4> ecstasyNativeUiViewport(EcstasyUiPlacement placement,
@@ -11572,6 +11596,8 @@ void EcstasyVulkanDevice::Storage::Gather(const EcstasyFrame& frame,
             placement=draw.uiPlacement;
         if (placement==EcstasyUiPlacement::HudLeftDuringRace)
             placement=frame.ApplicationState()==6 ? EcstasyUiPlacement::HudLeft : EcstasyUiPlacement::OriginalCanvas;
+        if (placement==EcstasyUiPlacement::MenuCanvas)
+            placement=ecstasyResolveMenuCanvas(draw.polygon,frame.InGamePresentation());
         if (draw.kind==EcstasyDrawKind::FlailerPolygon && placement==EcstasyUiPlacement::OriginalCanvas &&
             !frame.InGamePresentation())
             placement=EcstasyUiPlacement::CenteredCanvas;

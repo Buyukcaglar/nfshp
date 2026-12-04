@@ -400,7 +400,7 @@ void FlailerHighlightAnimation::Animate()
 
 float FlailerAnimationRandomRange(float minimum,float maximum)
 {
-    const float value=static_cast<float>(vectorDefaultRandomBounded(10000));
+    const float value=static_cast<float>(vectorPresentationRandomBounded(10000));
     return minimum+(value*0.00009999999747378752f)*(maximum-minimum);
 }
 
@@ -471,7 +471,7 @@ void FlailerGlobalBackgroundAnimation::Reset()
         x.duration=y.duration=ui_->animationSettings.backgroundDuration;
         const auto count=GetNumTextures();
         Require(count,"Background animation has no authored texture choices");
-        fading->ChangeTexture(GetNthTexture(vectorDefaultRandomBounded(count)));
+        fading->ChangeTexture(GetNthTexture(vectorPresentationRandomBounded(count)));
     }
     startedTicks=static_cast<std::uint32_t>(ui_->clock->realTimer);
 }

@@ -1,4 +1,5 @@
 #include "indep/inc/TrackRoute.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "bware/inc/bWare.hpp"
 #include "indep/inc/TrackMap.hpp"
 #include "indep/inc/Player.hpp"
@@ -1824,7 +1825,9 @@ void carFramePlayerUpdateNonGameState(CarFramePlayerState* player)
         ((type==JOYSTICK_PROFILE_KEYBOARD && player->joystickType==JOYSTICK_PROFILE_GAMEPAD) ||
          (type==JOYSTICK_PROFILE_GAMEPAD && player->joystickType==JOYSTICK_PROFILE_KEYBOARD));
     if(nativeHandoff)player->joystickType=type;
-    if (session.state==3) {
+    // Network race (NetPlay.hpp): the other seat's port has no pad here, and a pad unplugged on one
+    // machine only must not pause one simulation: a pause is an input event like any other there.
+    if (session.state==3 && !hp2::net::InRace()) {
         if (!joystickIsPluggedIn(own.bindings.input,player->movement.controllerPort) || type!=player->joystickType)
             raceCoordinatorRequestPause(&session,player->movement.controllerPort);
     } else player->joystickType=type;

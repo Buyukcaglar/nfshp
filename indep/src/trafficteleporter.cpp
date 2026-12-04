@@ -148,7 +148,7 @@ bool trafficSchedulerFitsRestoredVehicle(const TrafficScheduler& scheduler,
     TerrainSurface terrain{};
     terrainSurfaceInitialize(&terrain,bindings.topology);
     const std::unique_ptr<TerrainSurface,decltype(&terrainSurfaceDispose)> releaseTerrain(&terrain,terrainSurfaceDispose);
-    terrainSurfaceUpdate(&terrain,pose.position,std::hypot(halfLength,halfWidth)+1.0f,nullptr);
+    terrainSurfaceUpdate(&terrain,pose.position,static_cast<float>(vectorHypot(halfLength,halfWidth))+1.0f,nullptr);
     const auto hit=[&](const float first[4],const float second[4],std::uint8_t flags) {
         for(std::size_t index=terrain.groundCount;index<terrain.polygonCount;++index) {
             const auto* polygon=terrain.polygons[index];

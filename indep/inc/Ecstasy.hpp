@@ -800,8 +800,14 @@ EcstasyNativeFeedbackRegion ecstasyNativeFeedbackRegion(const EcstasyRenderTarge
 enum class EcstasyDrawKind { FlailerPolygon,SolidStrip,WorldPolygon,RenderTargetPolygon,ParticleGroup,MirrorOverlayPolygon,WorldStrip,RenderTargetStrip,SolidReflectionStrip,ScreenFilterPolygon,SolidSpecularStrip,ScreenPolygon,FogPass,FocusMaskPass,DepthOfFieldPass,BlackAndWhitePass,DestinationFilterPass };
 // Native presentation of authored UI groups in the 640x480 design space.
 enum class EcstasyUiPlacement : std::uint8_t {
-    OriginalCanvas,CenteredCanvas,HudLeft,HudRight,HudLeftDuringRace,CoverCanvas,FitImage
+    OriginalCanvas,CenteredCanvas,HudLeft,HudRight,HudLeftDuringRace,CoverCanvas,FitImage,
+    // Native widescreen: a menu shown over the race (pause, pre-race, end of race). Resolved per
+    // polygon by ecstasyResolveMenuCanvas before any viewport lookup; never reaches one itself.
+    MenuCanvas
 };
+// MenuCanvas during the race: the 4:3 canvas centred, except polygons spanning its whole width
+// (darkening, backdrops), which keep covering the screen. Outside the race: centred, as before.
+EcstasyUiPlacement ecstasyResolveMenuCanvas(const frontend::FlailerPoly* polygon,bool inGame) noexcept;
 std::array<float,4> ecstasyNativeUiViewport(EcstasyUiPlacement placement,
     const std::array<float,4>& viewport);
 enum EcstasyNativeRenderEggState : std::uint32_t {

@@ -11,7 +11,7 @@ namespace {
 void ShuffleArray(uint32_t* values,uint32_t count)
 {
     while (count>=2) {
-        const uint32_t selected=vectorDefaultRandomBounded(count);
+        const uint32_t selected=vectorPresentationRandomBounded(count);
         std::swap(values[0],values[selected]);
         ++values;
         --count;

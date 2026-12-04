@@ -27,7 +27,7 @@ inline uint32_t worldSpeechConditionTargetIdSet(const WorldSpeechIdentityMap& id
 }
 inline uint32_t worldSpeechConditionRandom(const WorldSpeechContext&)
 {
-    return vectorDefaultRandomBounded(100) >= 50;
+    return vectorPresentationRandomBounded(100) >= 50;
 }
 
 #endif

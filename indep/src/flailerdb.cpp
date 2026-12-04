@@ -1,4 +1,5 @@
 #include "FlailerChunks.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "FlailerDB.hpp"
 #include "indep/src/MoviePlayer/MV3Codec.h"
 #include "Texture.hpp"
@@ -385,6 +386,22 @@ void decodeObject(FlailerObjectChunk& object,const std::uint8_t* bytes)
     object.authoredMetrics={ReadU32(bytes+68),ReadU32(bytes+72)};
 }
 
+// The menus drawn over a running race: pause, pre-race and end-of-race screens.
+bool raceMenuScreen(std::uint32_t screen)
+{
+    static const std::uint32_t keys[]={
+        hashString("Pause Menu"),hashString("Pause Options"),hashString("Pause audio"),
+        hashString("Pause display"),hashString("Debug Menu"),hashString("Race Objective"),
+        hashString("Race Objective 2PBAC"),hashString("Pause BAC controls"),
+        hashString("Pre Race Blurb"),hashString("Pre Race 2P Be A Cop"),hashString("Pre Race Stats"),
+        hashString("Lap Times 2P"),hashString("Lap Times 1P"),hashString("Tourney Standings"),
+        hashString("Best Lap Times"),hashString("Best Total Times"),hashString("Events Unlocked"),
+        hashString("Reward menu"),hashString("Race Results"),hashString("End Game Menu"),
+        hashString("Be The Cop Results 1P"),hashString("Be The Cop Results 2P"),
+        hashString("Points Rewards"),hashString("Task Rewards"),hashString("NameEntry")};
+    return std::find(std::begin(keys),std::end(keys),screen)!=std::end(keys);
+}
+
 EcstasyUiPlacement raceHudPlacement(std::uint32_t screen,const FlailerObjectChunk& object)
 {
     using Placement=EcstasyUiPlacement;
@@ -506,6 +523,10 @@ void appendObject(FlailerScreenResource& screen,FlailerObjectChunk& object)
             // The grid, blueprint and their shadows share a continuous backdrop.
             object.uiPlacement=EcstasyUiPlacement::CoverCanvas;
         }
+    }
+    if (object.uiPlacement==EcstasyUiPlacement::OriginalCanvas && raceMenuScreen(screen.key)) {
+        // Native widescreen: menus over the race keep their 4:3 shape (ecstasyResolveMenuCanvas).
+        object.uiPlacement=EcstasyUiPlacement::MenuCanvas;
     }
     if (screen.key==0xF1F1F8E5u && object.kind==2 && object.parentKey==0x062743F5u) {
         // The single-player radar and the rear-view mirror use the same
@@ -1998,6 +2019,20 @@ void FlailerRenderManager::AddFlailerStrip(FlailerObjectChunk& object)
 {
     auto* strip=object.strip;
     if (!strip) return;
+    if (seatBand)
+        for (auto* batch=strip;batch;batch=batch->nextTexture.get()) {
+            if (batch->seatBandApplied) continue;
+            // A polygon in the upper half of the band keeps to the top of the screen, one in
+            // the lower half to the bottom: elements keep their shape and their corner.
+            for (auto& polygon:batch->polygons) {
+                float centre=0.0f;
+                for (const auto& vertex:polygon.vertices) centre+=vertex.position[1];
+                centre/=static_cast<float>(polygon.vertices.size());
+                const float shift=seatBand==1 ? (centre>=120.0f ? 240.0f:0.0f) : (centre<360.0f ? -240.0f:0.0f);
+                if (shift!=0.0f) for (auto& vertex:polygon.vertices) vertex.position[1]+=shift;
+            }
+            batch->seatBand=seatBand;batch->seatBandApplied=true;
+        }
     const auto depth=static_cast<std::int8_t>(object.authoredFlags);
     Require(depth>=0 && static_cast<std::size_t>(depth)<layers.size(),
         "Flailer strip depth is outside the original29 layers");
@@ -2193,10 +2228,22 @@ void RenderFlailerTachometer(FlailerBitmapChunk& bitmap,const FlailerTachometerP
 void FlailerRenderManager::BeginFrame(FlailerResources& resources,const LanguageManager* language,float textureTime)
 {
     for (const auto* screen:visibleScreens)if (screen) {
+        // Network race: each machine shows only its own seat of the two-player race. The
+        // other seat's HUD, NIS and letterbox screens are not drawn; its own (authored for
+        // one half of the screen) is spread over the whole screen.
+        seatBand=0;
+        if (hp2::net::InRace()) {
+            const auto key=screen->key;
+            const int seat=key==0xA8EB7AF0u || key==0xD4D25EE7u || key==0xACCBFCB8u ? 0 :
+                key==0x6283BE92u || key==0xC17316C9u || key==0xACCBFCB9u ? 1 : -1;
+            if (seat>=0 && seat!=hp2::net::Seat()) continue;
+            if (seat>=0) seatBand=static_cast<std::int8_t>(seat+1);
+        }
         if (auto* shared=resources.FindScreen(screen->sharedScreenKey))
             RenderObjectList(resources,shared->objects,language,textureTime);
         RenderObjectList(resources,const_cast<FlailerObjectChunk&>(screen->objects),language,textureTime);
     }
+    seatBand=0;
 }
 
 // PAL145F30: stable ascending depth sort, followed by the source reverse walk.

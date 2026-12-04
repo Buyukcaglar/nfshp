@@ -4,6 +4,7 @@
 #include "Flags.hpp"
 #include "inc/dbFiles.hpp"
 #include "bware/inc/bWare.hpp"
+#include <cstdlib>
 #include <algorithm>
 #include <cstring>
 #include <utility>
@@ -237,8 +238,13 @@ std::string LowercaseProfile(std::string name)
 }
 
 const std::string& MemcardScreens::ActiveProfile() const noexcept {return storage_->activeProfile;}
+// HP2_SKIP_PROFILE_MENU (unattended tests, e.g. a network race joined by the PC build): load the
+// default profile at startup as the consoles and the headless build do, without the PC chooser.
 bool MemcardScreens::ChoosingAtStartup() const noexcept
-{return storage_->menus && storage_->menus->pcHost && ActiveProfile().empty();}
+{
+    static const bool skip=std::getenv("HP2_SKIP_PROFILE_MENU")!=nullptr;
+    return storage_->menus && storage_->menus->pcHost && ActiveProfile().empty() && !skip;
+}
 
 std::vector<std::string> MemcardScreens::Profiles() const
 {

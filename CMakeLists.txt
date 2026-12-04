@@ -101,6 +101,20 @@ target_sources(NFSHP2Engine PRIVATE
     indep/src/realcontroller.cpp
 )
 
+# Network races (indep/inc/NetPlay.hpp).
+target_sources(NFSHP2Engine PRIVATE indep/src/net/socket.cpp indep/src/net/netplay.cpp indep/src/net/netrace.cpp)
+# Online play through the nfs3.xyz lobby (indep/src/net/Online.hpp): WebSocket over TLS, mbedTLS
+# (third_party/mbedtls, a TLS 1.2 client configured by indep/src/net/tls_config.h).
+target_sources(NFSHP2Engine PRIVATE indep/src/net/online.cpp indep/src/net/tls.cpp indep/src/net/tcp.cpp)
+file(GLOB HP2_MBEDTLS_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/library/*.c")
+add_library(NFSHP2Tls STATIC ${HP2_MBEDTLS_SOURCES})
+target_include_directories(NFSHP2Tls PUBLIC third_party/mbedtls/include indep/src/net)
+target_compile_definitions(NFSHP2Tls PUBLIC MBEDTLS_USER_CONFIG_FILE="tls_config.h")
+if(WIN32)
+    target_link_libraries(NFSHP2Tls PUBLIC ws2_32 bcrypt)
+endif()
+target_link_libraries(NFSHP2Engine PUBLIC NFSHP2Tls)
+
 target_sources(NFSHP2Engine PRIVATE
     bware/src/bMath.cpp
     bware/src/bMatrix.cpp
@@ -394,6 +408,7 @@ if(VITA)
     target_link_libraries(NFSHP2Vita PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
         SceGxm_stub SceShaccCg_stub_weak SceAudio_stub SceCtrl_stub SceDisplay_stub ScePower_stub SceAppMgr_stub SceLibKernel_stub SceSysmem_stub
+        SceNet_stub SceNetCtl_stub SceSysmodule_stub
         # libstdc++ decides whether threads exist from weak pthread symbols;
         # a static link must pull the whole library in for std::thread to work.
         -Wl,--whole-archive pthread -Wl,--no-whole-archive m)
@@ -472,7 +487,7 @@ if(PS3)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/render/common/draw_digest.h
             ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/particle_job.h tools/ps3/bin2header.py
         VERBATIM)
-    add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c
+    add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c src/host/ps3/ps3_math.c
         src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/host/ps3/ps3_spu_particles.cpp
         src/host/ps3/ps3_perf_trace.cpp
         src/render/rsx/rsx_device.cpp ${HP2_RSX_SHADER_HEADERS} ${HP2_RSX_SHADER_DIR}/particle_spu_program.h)
@@ -512,5 +527,5 @@ if(PS3)
         # libstdc++ decides whether threads exist from weak pthread symbols;
         # a static link must pull the whole library in for std::thread to work.
         -Wl,--whole-archive pthread -Wl,--no-whole-archive
-        rsx gcm_sys io sysutil audio rt lv2 m)
+        rsx gcm_sys io sysutil audio net sysmodule rt lv2 m)
 endif()

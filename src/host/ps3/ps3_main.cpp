@@ -77,6 +77,8 @@ constexpr const char* kAutopilotFile = "/dev_hdd0/game/NFHP30001/USRDIR/autopilo
 // Test switch: a number in this file seeds the quick race's track and car picks
 // (hp2::testRaceSeed), so two tests race the same event.
 constexpr const char* kRaceSeedFile = "/dev_hdd0/game/NFHP30001/USRDIR/race_seed.txt";
+// Network race switch: see where the runtime is created (main).
+constexpr const char* kNetFile = "/dev_hdd0/game/NFHP30001/USRDIR/net.txt";
 constexpr const char* kPerfTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/perf_trace.trigger";
 // Test input: while this file exists, game port 0 also holds the buttons and stick positions
 // it names, e.g. "r2 circle lx=0" (full throttle and handbrake at full left lock: doughnuts
@@ -1099,6 +1101,27 @@ void GameThread(void*)
         // Particle projection on the SPUs (run 86); without them the PPU projects as before.
         Ps3SpuParticlesStart(&LogEvent);
     host.AttachRenderer(hp2::render::rsx::RsxDevice::Create(SessionSink));
+        // Network race (indep/inc/NetPlay.hpp), until the menus have entries for it: USRDIR/net.txt
+        // holds what HP2_NET holds on a PC (host[:NAME], join, join:A.B.C.D[:PORT]); a second line,
+        // if any, is HP2_NET_PEERS; a third, HP2_ONLINE (auto or a room code: play through nfs3.xyz).
+        // The runtime reads them when it starts.
+        if (std::FILE* file = std::fopen(kNetFile, "r")) {
+            char line[128]{};
+            const auto trim = [](char* text) { text[std::strcspn(text, "\r\n")] = 0; };
+            if (std::fgets(line, sizeof(line), file)) {
+                trim(line);
+                if (line[0]) { ::setenv("HP2_NET", line, 1); LogEvent("net.switch", line); }
+            }
+            if (std::fgets(line, sizeof(line), file)) {
+                trim(line);
+                if (line[0]) ::setenv("HP2_NET_PEERS", line, 1);
+            }
+            if (std::fgets(line, sizeof(line), file)) {
+                trim(line);
+                if (line[0]) ::setenv("HP2_ONLINE", line, 1);
+            }
+            std::fclose(file);
+        }
         hp2::ApplicationRuntime application(*files, host, std::filesystem::path(kSaveDirectory));
         LogEvent("startup.phase", "initialize_application");
         application.Initialize();

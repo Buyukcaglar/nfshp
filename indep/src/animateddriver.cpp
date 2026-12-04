@@ -619,7 +619,7 @@ void carDriverVisualQueueRandomAnimations(CarDriverVisual* visual,int32_t first,
     int32_t requested=0;
     for (int32_t attempt=1;attempt<=1001 && requested<count;++attempt) {
         const int32_t selected=first+static_cast<int32_t>(
-            vectorDefaultRandomBounded(static_cast<uint32_t>(width)));
+            vectorPresentationRandomBounded(static_cast<uint32_t>(width)));
         if (selected==previous)continue;
         // Source311208 is definition+16: the authored/prepared frame count,
         // not the separate animation pointer at definition+4.

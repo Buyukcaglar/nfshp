@@ -614,7 +614,7 @@ inline WorldSpeechResult worldSpeechDispatchSpikeStripSet(WorldAudioMessages& me
     [[maybe_unused]] const WorldSpeechIdentityMap& identityMap,
     [[maybe_unused]] const WorldSpeechContext& context)
 {
-    if (context.copLocation != 0 && vectorDefaultRandomBounded(2) == 0) {
+    if (context.copLocation != 0 && vectorPresentationRandomBounded(2) == 0) {
         return worldSpeechEnqueueAction(messages, 170u, {static_cast<uint32_t>(context.copLocation)});
     }
     return worldSpeechEnqueueAction(messages, 73u, {});
@@ -625,7 +625,7 @@ inline WorldSpeechResult worldSpeechDispatchRoadBlockUpdate(WorldAudioMessages& 
     [[maybe_unused]] const WorldSpeechIdentityMap& identityMap,
     [[maybe_unused]] const WorldSpeechContext& context)
 {
-    if (context.copLocation != 0 && vectorDefaultRandomBounded(2) == 0) {
+    if (context.copLocation != 0 && vectorPresentationRandomBounded(2) == 0) {
         return worldSpeechEnqueueAction(messages, 71u, {static_cast<uint32_t>(context.copLocation)});
     }
     return worldSpeechEnqueueAction(messages, 171u, {});

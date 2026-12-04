@@ -1722,9 +1722,9 @@ CarAirborneCamera* carAirborneCameraCreate(const CarAirborneCameraContext* conte
 
     camera->base.view->current.farClip = camera->items.farClip;
 
-    int32_t initialNoise = (int32_t)vectorDefaultRandomBounded(19) + 26;
+    int32_t initialNoise = (int32_t)vectorPresentationRandomBounded(19) + 26;
 
-    if (vectorDefaultRandomBounded(2)) initialNoise = -initialNoise;
+    if (vectorPresentationRandomBounded(2)) initialNoise = -initialNoise;
 
     camera->focusNoise.value = (float)initialNoise;
 

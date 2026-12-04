@@ -471,7 +471,7 @@ extern "C" const CarCameraOffsetTrack* carViewCameraResourcesChooseOffset(const 
     std::uint32_t count=0;
     for (const auto& record:*resources->currentOffsets) if (record.flags==selector) ++count;
     if (!count) return nullptr;
-    auto chosen=vectorDefaultRandomBounded(count);
+    auto chosen=vectorPresentationRandomBounded(count);
     for (const auto& record:*resources->currentOffsets) if (record.flags==selector) {
         if (!chosen) return &record;
         --chosen;
@@ -1066,7 +1066,7 @@ CarViewMoverResult carViewMoverUpdateCar(CarViewMover* mover)
         if (!vehicle || !vehicle->catalogue) return CAR_VIEW_MOVER_INVALID_BINDING;
         const int layout=environment->services->presentationLayout==3;
         const int32_t count=vehicle->catalogue->viewCount[layout];
-        int32_t selected=count>0?(int32_t)vectorDefaultRandomBounded((uint32_t)count):0;
+        int32_t selected=count>0?(int32_t)vectorPresentationRandomBounded((uint32_t)count):0;
         if (selected==mover->state.car.viewIndex && count>0) selected=(selected+1)%count;
         mover->state.car.viewIndex=selected;mover->state.car.rearFacing=!mover->state.car.rearFacing;
         CarChaseCameraContext context=coordinatorChaseContext(mover,car,selected,1,mover->state.car.rearFacing,300.0f,0);

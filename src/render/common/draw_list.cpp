@@ -966,6 +966,8 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
             placement = draw.uiPlacement;
         if (placement == EcstasyUiPlacement::HudLeftDuringRace)
             placement = frame.ApplicationState() == 6 ? EcstasyUiPlacement::HudLeft : EcstasyUiPlacement::OriginalCanvas;
+        if (placement == EcstasyUiPlacement::MenuCanvas)
+            placement = ecstasyResolveMenuCanvas(draw.polygon, frame.InGamePresentation());
         if (draw.kind == EcstasyDrawKind::FlailerPolygon && placement == EcstasyUiPlacement::OriginalCanvas &&
             !frame.InGamePresentation())
             placement = EcstasyUiPlacement::CenteredCanvas;

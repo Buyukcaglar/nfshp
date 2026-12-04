@@ -52,6 +52,9 @@
 #include <cstdio>
 #include <thread>
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NetPlay.hpp"
+#include "indep/src/net/Online.hpp"
+#include "indep/inc/NetRace.hpp"
 #include "indep/inc/NativePerfTrace.hpp"
 
 // Native terminal lifetime API in the proven weatherman.cpp definition path.
@@ -235,6 +238,11 @@ struct ApplicationRuntime::Storage {
     GameResources& files;NativeApplicationHost& host;
     std::filesystem::path profileDirectory,legacyProfileDirectory;
     GameTime clock{};ReplayIntegerLog joylog{};ApplicationChecksumState checksum{};
+    std::int32_t lastSimCheckLoop{-1}; // sim.check: the last world loop logged
+    std::uint32_t lastPreRaceKey{0xffffffffu}; // camera.prerace: the last cut logged
+    std::size_t netInfoBytes=~std::size_t{0}; // last net.client_info size
+    bool netAutoJoin{};                // HP2_NET=join: join the first game found
+    std::uint32_t netInfoTicks{};      // client: refresh its car/settings for the host
     NativeRefreshClock videoBlanks;
     DemoDiscManager& demo{TheDemoDiscManager};
     CarCinematicServices cameras{};
@@ -354,8 +362,9 @@ struct ApplicationRuntime::Storage {
         char detail[640]{};
         if(state!=journalState) {
             journalState=state;
-            std::snprintf(detail,sizeof(detail),"screen=%08x race_state=%d scenario=%d mode=%d drivers=%d player_model=%d skin=%d demo=%d",
-                static_cast<unsigned>(state[0]),state[1],state[2],state[3],state[4],state[5],state[6],demoReplay.active);
+            std::snprintf(detail,sizeof(detail),"screen=%08x race_state=%d scenario=%d mode=%d drivers=%d player_model=%d skin=%d demo=%d loop=%d",
+                static_cast<unsigned>(state[0]),state[1],state[2],state[3],state[4],state[5],state[6],demoReplay.active,
+                clock.worldLoopCounter);
             host.RecordSessionEvent("application.state",detail);
         }
         const auto ticks=static_cast<uint32_t>(clock.realTimer);
@@ -459,13 +468,13 @@ struct ApplicationRuntime::Storage {
                 Car* other=world.carTable[index];
                 if(!other)continue;
                 const CarMovement* mover=other->Movement();
-                const CarDriver* driver=other->Driver();
+                const CarDriver* otherDriver=other->Driver();
                 if(!mover||!mover->bindings.state||!mover->bindings.controls||
-                   mover->bindings.player||!driver||driver->kind!=CAR_DRIVER_AI||
-                   !driver->owner.ai)continue;
+                   mover->bindings.player||!otherDriver||otherDriver->kind!=CAR_DRIVER_AI||
+                   !otherDriver->owner.ai)continue;
                 const auto& vehicleState=*mover->bindings.state;
                 const auto& controls=*mover->bindings.controls;
-                const auto& ai=driver->owner.ai->base;
+                const auto& ai=otherDriver->owner.ai->base;
                 const float beltParameter=mover->mode==6 && mover->belt ? mover->belt->parameterScale:0.0f;
                 const float beltMotion=mover->mode==6 && mover->belt ? mover->belt->velocityParameter:0.0f;
                 const float beltAcceleration=mover->mode==6 && mover->belt ? mover->belt->accelerationParameter:0.0f;
@@ -484,7 +493,7 @@ struct ApplicationRuntime::Storage {
                     (pair->first->shape==shape ? pair->second : pair->first) : nullptr;
                 const auto* collider=counterpart ? counterpart->shape : nullptr;
                 const auto* polygon=counterpart ? counterpart->polygon : nullptr;
-                const auto& aiInput=driver->owner.ai->input;
+                const auto& aiInput=otherDriver->owner.ai->input;
                 std::snprintf(detail,sizeof(detail),
                     "world_loop=%d slot=%d mode=%d action=%d kmh=%.2f forward_mps=%.3f target_mps=%.3f "
                     "performance=%.4f gas=%.4f brake=%.4f handbrake=%.4f contacts=%d%d%d%d "
@@ -583,15 +592,15 @@ struct ApplicationRuntime::Storage {
             const auto* players=trackPhase->Players();
             if(players && players->count && players->players[0] && players->players[0]->car)
                 observed=players->players[0]->car->bindings.owner;
-            const auto* driver=observed?static_cast<const CarDriver*>(observed->controller):nullptr;
+            const auto* observedDriver=observed?static_cast<const CarDriver*>(observed->controller):nullptr;
             const auto* motion=observed?static_cast<const CarMovement*>(observed->movement):nullptr;
-            const auto* ai=driver && driver->kind==CAR_DRIVER_AI?driver->owner.ai:nullptr;
+            const auto* ai=observedDriver && observedDriver->kind==CAR_DRIVER_AI?observedDriver->owner.ai:nullptr;
             const auto* road=ai?ai->base.currentRoad:nullptr;
             const auto* action=ai?ai->base.action:nullptr;
             std::snprintf(detail,sizeof(detail),"world_loop=%d path=%s recording=%d driver=%d kind=%d "
                 "mover=%d action=%d action_status=%d road_group=%d lane=%d path_points=%d target_speed=%.3f progress=%.6f",
                 clock.worldLoopCounter,demoReplay.active?"authored_input":"live_ai",demoReplay.selectedRecording,
-                observed?observed->driverNumber:-1,driver?static_cast<int>(driver->kind):-1,motion?motion->mode:-1,
+                observed?observed->driverNumber:-1,observedDriver?static_cast<int>(observedDriver->kind):-1,motion?motion->mode:-1,
                 action?action->kind:-1,action?static_cast<int>(action->status):-1,
                 road && road->group?road->group->id:-1,road?road->lane:-1,ai?ai->input.command.count:0,
                 static_cast<double>(ai?ai->input.targetSpeed:0.0f),
@@ -853,6 +862,7 @@ struct ApplicationRuntime::Storage {
     }
 };
 
+namespace {const GameTime* drawClock=nullptr;} // rng.draw (test runs)
 ApplicationRuntime::ApplicationRuntime(GameResources& files,NativeApplicationHost& host,
     const std::filesystem::path& profileDirectory,const std::filesystem::path& legacyProfileDirectory)
     :storage_(std::make_unique<Storage>(files,host,profileDirectory,legacyProfileDirectory))
@@ -860,13 +870,66 @@ ApplicationRuntime::ApplicationRuntime(GameResources& files,NativeApplicationHos
     Require(!applicationHost,"Only one source application process may own input");applicationHost=&host;
     // Test switch (NativeProfile.hpp): HP2_AUTOPILOT lets the AI drive the player's car.
     if(std::getenv("HP2_AUTOPILOT"))hp2::testAutopilot.store(true,std::memory_order_relaxed);
+    hp2::net::SetLog([](const char* event,const char* detail) {
+        if(applicationHost)applicationHost->RecordSessionEvent(event,detail);
+    });
+    // Network race session (NetPlay.hpp), until the menus have one: HP2_NET=host[:NAME] |
+    // join (the first game found) | join:A.B.C.D[:PORT]. HP2_NET_PEERS: extra broadcast addresses.
+    if(const char* peers=std::getenv("HP2_NET_PEERS"))hp2::net::SetBroadcastPeers(peers);
+    // Online (Online.hpp): HP2_ONLINE=auto (this port's shared room) or a room code puts the session
+    // on the nfs3.xyz relay instead of the local network; HP2_ONLINE_NAME, _PASSWORD, _SERVER.
+    if(const char* room=std::getenv("HP2_ONLINE"); room && std::getenv("HP2_NET")) {
+        hp2::net::OnlineSettings online;online.room=room;
+        if(const char* v=std::getenv("HP2_ONLINE_NAME"))online.name=v;
+        if(const char* v=std::getenv("HP2_ONLINE_PASSWORD"))online.password=v;
+        if(const char* v=std::getenv("HP2_ONLINE_SERVER"))online.server=v;
+        hp2::net::OnlineStart(online);
+    }
+    if(const char* mode=std::getenv("HP2_NET")) {
+        const std::string value=mode;
+        if(value.rfind("host",0)==0)hp2::net::Host(value.size()>5?value.substr(5):"NFSHP2",{});
+        else if(value.rfind("join",0)==0) {
+            hp2::net::Address address{};
+            if(value.size()>5 && hp2::net::ParseAddress(value.c_str()+5,address))hp2::net::Join(address,"NFSHP2");
+            else {hp2::net::Search();storage_->netAutoJoin=true;}
+        }
+    }
     if(const char* seed=std::getenv("HP2_RACE_SEED"))
         hp2::testRaceSeed.store(static_cast<std::uint32_t>(std::strtoul(seed,nullptr,0)),std::memory_order_relaxed);
+    // Seeded test runs: every draw from the shared random state between world loops kDrawTraceFrom
+    // and kDrawTraceTo is logged with its caller (rng.draw; base is vectorDefaultRandomBounded's
+    // address, for position-independent builds; addr2line maps it), to find a draw one platform
+    // makes and another does not. Off (-1); runs 142-143 used 3000..5200 (pursuit speech).
+    drawClock=&storage_->clock;
+    { // Floating-point environment (determinism): are denormals kept or flushed to zero?
+        volatile float tiny=1.0e-38f;volatile float scaled=tiny*0.001f;volatile float sum=scaled+scaled;
+        // Square roots must be IEEE correctly rounded (PS3: src/host/ps3/ps3_math.c). 0.0011 is a value
+        // newlib's Newton-step sqrtf rounds wrongly; 2 and 1e-3 (double) for reference.
+        volatile float rootIn=0.0011f;volatile double rootInD=1.0e-3;
+        const float root=std::sqrt(static_cast<float>(rootIn)),two=std::sqrt(2.0f);const double rootD=std::sqrt(static_cast<double>(rootInD));
+        std::uint32_t rootBits,twoBits;std::uint64_t rootDBits;
+        std::memcpy(&rootBits,&root,4);std::memcpy(&twoBits,&two,4);std::memcpy(&rootDBits,&rootD,8);
+        char line[160];std::snprintf(line,sizeof(line),"denormal=%g kept=%d sum=%g sqrtf=%08x,%08x sqrt=%016llx",static_cast<double>(scaled),
+            scaled!=0.0f ? 1:0,static_cast<double>(sum),static_cast<unsigned>(rootBits),static_cast<unsigned>(twoBits),
+            static_cast<unsigned long long>(rootDBits));
+        host.RecordSessionEvent("fp.env",line);
+    }
+    vectorDefaultRandomObserver=[](const void* caller) {
+        if(!applicationHost || !drawClock || !hp2::testRaceSeed.load(std::memory_order_relaxed))return;
+        const auto loop=drawClock->worldLoopCounter;
+        constexpr std::int32_t kDrawTraceFrom=-1,kDrawTraceTo=-1;
+        if(loop<kDrawTraceFrom || loop>kDrawTraceTo)return;
+        char line[120];
+        std::snprintf(line,sizeof(line),"loop=%d caller=%p base=%p",loop,caller,
+            reinterpret_cast<const void*>(&vectorDefaultRandomBounded));
+        applicationHost->RecordSessionEvent("rng.draw",line);
+    };
 }
 ApplicationRuntime::~ApplicationRuntime()
 {
     (void)ShutdownNoThrow();
     if(applicationHost==&storage_->host)applicationHost=nullptr;
+    vectorDefaultRandomObserver=nullptr;drawClock=nullptr;
 }
 EcstasyFrame& ApplicationRuntime::Frame() noexcept {return *storage_->frame;}
 bSound& ApplicationRuntime::Audio() noexcept {return storage_->sound;}
@@ -1112,6 +1175,20 @@ bool ApplicationRuntime::Tick()
     if(!s.host.PollEvents() || s.demo.ExitRequested() || applicationDebugExitRequested) {
         perfTick.outcome=1;return false;
     }
+    hp2::net::Poll();
+    if(s.netAutoJoin && hp2::net::CurrentPhase()==hp2::net::Phase::Searching && !hp2::net::Games().empty()) {
+        s.netAutoJoin=false;hp2::net::Join(hp2::net::Games().front().address,"NFSHP2");
+    }
+    if(hp2::net::Seat()==1 && (hp2::net::CurrentPhase()==hp2::net::Phase::Joining ||
+        hp2::net::CurrentPhase()==hp2::net::Phase::Ready) && s.netInfoTicks++%30==0) {
+        auto info=frontend::NetRaceClientInfo(s.profilesOwner);
+        if(info.size()!=s.netInfoBytes) { // net.client_info: what the host will read (0: no player yet)
+            s.netInfoBytes=info.size();char detail[48];
+            std::snprintf(detail,sizeof(detail),"bytes=%u",static_cast<unsigned>(info.size()));
+            s.host.RecordSessionEvent("net.client_info",detail);
+        }
+        hp2::net::SetLocalInfo(info);
+    }
     if(s.presentationTimingEpoch!=s.host.PresentationTimingEpoch()) {
         s.presentationTimingEpoch=s.host.PresentationTimingEpoch();
         const auto resumed=s.host.FrameTime();
@@ -1123,12 +1200,15 @@ bool ApplicationRuntime::Tick()
     // A host that cannot run logical steps at real-time speed would otherwise
     // only catch up and never present; it gives up the time beyond its limit.
     s.simulationClock.LimitLag(observed,s.host.MaximumSimulationLag());
-    const bool updateDue=s.simulationClock.UpdateDue(observed);
+    // Network race: a due step waits for the other machine's events for it (NetPlay.hpp).
+    const bool stepWaiting=s.simulationClock.UpdateDue(observed) && !hp2::net::StepReady();
+    const bool updateDue=s.simulationClock.UpdateDue(observed) && !stepWaiting;
     if(updateDue && s.frame->State()==EcstasyFrame::Phase::Ready)s.InvalidatePreparedScene();
     const bool captureReady=s.frame->State()==EcstasyFrame::Phase::Ready;
     if(!captureReady && s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
     if(!updateDue && !s.host.PresentationDue(observed)) {
-        s.host.WaitUntil(std::min(s.simulationClock.Deadline(),s.host.PresentationDeadline()));
+        s.host.WaitUntil(stepWaiting?std::min(observed+std::chrono::milliseconds(1),s.host.PresentationDeadline()):
+            std::min(s.simulationClock.Deadline(),s.host.PresentationDeadline()));
         perfTick.outcome=2;
         return true;
     }
@@ -1147,7 +1227,7 @@ bool ApplicationRuntime::Tick()
     double captureMilliseconds=0.0,sealMilliseconds=0.0;
     if(!captureReady && !reusedPreparation)for(;;) {
         HP2_STAGE(460);
-        advancedPresentation=s.simulationClock.UpdateDue(observed);
+        advancedPresentation=s.simulationClock.UpdateDue(observed) && hp2::net::StepReady();
         if(advancedPresentation) {
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::SimulationStepBegin,perfFrame,
                 static_cast<std::uint32_t>(s.clock.worldLoopCounter),static_cast<std::uint32_t>(s.clock.realTimer),
@@ -1176,6 +1256,15 @@ bool ApplicationRuntime::Tick()
             const auto* previousSimulation=s.Simulation();
             const bool previouslyInGame=s.flow.inGameFlag!=0;
             HP2_STAGE(464);
+            // Network race client: the host's race starts from whichever menu is showing.
+            if(hp2::net::Seat()==1 && hp2::net::CurrentPhase()==hp2::net::Phase::Ready && s.screens.active &&
+               !previousSimulation && !s.Session() && !s.flow.inGameFlag && s.flow.requestedState==s.flow.currentState) {
+                std::vector<std::uint8_t> raceSetup;
+                if(hp2::net::TakeRaceSetup(raceSetup) && !frontend::NetRaceClientLaunch(s.profilesOwner,s.setup,raceSetup)) {
+                    s.host.RecordSessionEvent("net.race_setup","unreadable: left the session");
+                    hp2::net::Leave();
+                }
+            }
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceBegin,perfFrame,
                 static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,1);
             s.ServiceFlow();
@@ -1210,6 +1299,12 @@ bool ApplicationRuntime::Tick()
                         static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u);
                     perf::Record(perf::Lane::Game,perf::Event::SimulationClockReset,perfFrame,2,s.perfRaceEpoch);
                 }
+            }
+            // Network race: the lockstep starts with the race world, on both machines at its
+            // first step, and ends with it.
+            if(simulation!=previousSimulation) {
+                if(previousSimulation && hp2::net::InRace()) {hp2::net::EndRace();frontend::NetRaceEnded(s.profilesOwner);}
+                if(simulation)hp2::net::BeginRace();
             }
             s.RecordLifecycle(simulation,session);
             HP2_STAGE(468);
@@ -1386,6 +1481,19 @@ bool ApplicationRuntime::Tick()
             if(session)raceCoordinatorUpdateReplayScreen(*session);
             if(simulation)Require(carViewMoversAdvance(s.trackPhase->ViewMovers(),s.clock.realTimeElapsed)==CAR_VIEW_MOVER_OK,
                 "Source camera coordinator update failed");
+            // Seeded test runs: each pre-race camera cut, by world loop (the green light waits
+            // for the last one; a cross-platform comparison shows where the two part).
+            if(session && session->preRaceCamera && hp2::testRaceSeed.load(std::memory_order_relaxed)) {
+                const auto& pre=session->preRaceCamera->state.preRace;
+                const std::uint32_t key=static_cast<std::uint32_t>(pre.shownCount)<<8|static_cast<std::uint32_t>(pre.finished);
+                if(key!=s.lastPreRaceKey) {
+                    s.lastPreRaceKey=key;
+                    char line[120];
+                    std::snprintf(line,sizeof(line),"loop=%d shown=%d car=%d camera=%d finished=%d",
+                        s.clock.worldLoopCounter,pre.shownCount,pre.carIndex,pre.cameraIndex,pre.finished);
+                    s.host.RecordSessionEvent("camera.prerace",line);
+                }
+            }
             // UpdateCameraMovers15EF28 advances the top concrete CameraMover of ten
             // views. C++ dispatch targets the actual owner, never a replacement pose.
             for(auto& screen:s.cameras.screens)if(screen.last)
@@ -1410,6 +1518,80 @@ bool ApplicationRuntime::Tick()
             s.pendingClockAdvance=true;
             HP2_STAGE(25);
             s.simulationClock.CompleteStep(s.scheduledStepQuanta);
+            // Cross-platform determinism check (test runs with a race seed): once a second of
+            // world time, the random states and a byte-order-independent hash of every car.
+            // Two platforms racing the same seed must log the same lines. Seeded test runs also log
+            // every 10 loops, with every car, over the race's first 10 s (world loops 600..1200,
+            // the scripted start is at 600: joystick.cpp), where a cross-platform drift shows first.
+            // kSimCheckEveryLoop*: a window logged on every loop, with raw velocity and wheel-spin bits,
+            // to find the step where a drift begins (off: -1). Runs 148-149 used 3300..3320 and found
+            // newlib's sqrtf (src/host/ps3/ps3_math.c).
+            constexpr std::int32_t kSimCheckEveryLoopFrom=-1,kSimCheckEveryLoopTo=-1;
+            const bool testEveryLoop=hp2::testRaceSeed.load(std::memory_order_relaxed)!=0 &&
+                s.clock.worldLoopCounter>=kSimCheckEveryLoopFrom && s.clock.worldLoopCounter<=kSimCheckEveryLoopTo;
+            const bool testFineWindow=testEveryLoop || (hp2::testRaceSeed.load(std::memory_order_relaxed)!=0 &&
+                s.clock.worldLoopCounter>=600 && s.clock.worldLoopCounter<=1200);
+            if(simulation && simulation->world && (hp2::testRaceSeed.load(std::memory_order_relaxed) || hp2::net::InRace()) &&
+               (s.clock.worldLoopCounter%60==0 || (testFineWindow && s.clock.worldLoopCounter%10==0) || testEveryLoop) &&
+               s.clock.worldLoopCounter!=s.lastSimCheckLoop) {
+                s.lastSimCheckLoop=s.clock.worldLoopCounter;
+                const World* world=simulation->world;
+                std::uint32_t hash=2166136261u;
+                const auto mix=[&hash](std::uint32_t value) {
+                    for(int shift=0;shift<32;shift+=8)hash=(hash^((value>>shift)&0xffu))*16777619u;
+                };
+                mix(static_cast<std::uint32_t>(world->totalCars));
+                for(std::int32_t index=0;index<world->totalCars;++index) {
+                    const Car* car=world->carTable[index];
+                    if(!car) {mix(0xffffffffu);continue;}
+                    for(int axis=0;axis<3;++axis) {
+                        std::uint32_t bits{};std::memcpy(&bits,&car->position[axis],sizeof(bits));mix(bits);
+                    }
+                    mix(static_cast<std::uint32_t>(carCalculateDebugChecksum(car)));
+                }
+                char detail[400];
+                std::snprintf(detail,sizeof(detail),"loop=%d world_timer=%d cars=%d rng=%08x sim_rng=%08x cars_hash=%08x",
+                    s.clock.worldLoopCounter,s.clock.worldTimer,world->totalCars,
+                    static_cast<unsigned>(vectorDefaultRandomState),
+                    static_cast<unsigned>(world->simulationRandomState),static_cast<unsigned>(hash));
+                s.host.RecordSessionEvent("sim.check",detail);
+                hp2::net::RecordCheck(static_cast<std::uint32_t>(s.clock.worldLoopCounter),hash);
+                // HP2_SIM_CHECK_CARS (test runs): one line per car too, to find which car differs.
+                static const bool perCar=std::getenv("HP2_SIM_CHECK_CARS")!=nullptr;
+                if(perCar || testFineWindow)for(std::int32_t index=0;index<world->totalCars;++index)if(const Car* car=world->carTable[index]) {
+                    std::uint32_t bits[3]{};std::memcpy(bits,car->position,sizeof(bits));
+                    std::snprintf(detail,sizeof(detail),"loop=%d slot=%d driver=%d pos=%.6f,%.6f,%.6f bits=%08x,%08x,%08x sum=%08x",
+                        s.clock.worldLoopCounter,index,car->driverNumber,
+                        static_cast<double>(car->position[0]),static_cast<double>(car->position[1]),static_cast<double>(car->position[2]),
+                        static_cast<unsigned>(bits[0]),static_cast<unsigned>(bits[1]),static_cast<unsigned>(bits[2]),
+                        static_cast<unsigned>(carCalculateDebugChecksum(car)));
+                    // Every-loop window: hashes of the movement state's groups, to see which differs first.
+                    const auto* movement=static_cast<const CarMovement*>(car->movement);
+                    if(testFineWindow && movement && movement->bindings.state) {
+                        const auto& v=*movement->bindings.state;
+                        const auto group=[](const void* data,std::size_t size) { // 32-bit words: byte-order independent
+                            std::uint32_t h=2166136261u;const auto* b=static_cast<const unsigned char*>(data);
+                            for(std::size_t i=0;i+4<=size;i+=4){std::uint32_t w;std::memcpy(&w,b+i,4);h^=w;h*=16777619u;}
+                            return static_cast<unsigned>(h);
+                        };
+                        const std::size_t used=std::strlen(detail);
+                        std::snprintf(detail+used,sizeof(detail)-used,
+                            " vel=%08x ori=%08x ang=%08x wspin=%08x wload=%08x susp=%08x slip=%08x",
+                            group(v.velocity,sizeof(float)*3),group(v.orientation,sizeof(v.orientation)),
+                            group(v.angularVelocity,sizeof(float)*3),group(v.wheelAngularVelocity,sizeof(v.wheelAngularVelocity)),
+                            group(v.wheelNormalLoad,sizeof(v.wheelNormalLoad)),group(v.suspensionTravel,sizeof(v.suspensionTravel)),
+                            group(v.wheelSlip,sizeof(v.wheelSlip)));
+                        if(testEveryLoop) { // raw bits: velocity xyz, wheel spin 0..3
+                            std::uint32_t r[7];std::memcpy(r,v.velocity,12);std::memcpy(r+3,v.wheelAngularVelocity,16);
+                            const std::size_t at=std::strlen(detail);
+                            std::snprintf(detail+at,sizeof(detail)-at," raw=%08x,%08x,%08x|%08x,%08x,%08x,%08x",
+                                static_cast<unsigned>(r[0]),static_cast<unsigned>(r[1]),static_cast<unsigned>(r[2]),static_cast<unsigned>(r[3]),
+                                static_cast<unsigned>(r[4]),static_cast<unsigned>(r[5]),static_cast<unsigned>(r[6]));
+                        }
+                    }
+                    s.host.RecordSessionEvent("sim.car",detail);
+                }
+            }
             ++updates;HP2_COUNT(hp2::kCountSteps,1);
             perfTick.updates=updates;
             if(perfTrace) {
@@ -1435,7 +1617,10 @@ bool ApplicationRuntime::Tick()
         // The same observed deadline controls both catch-up and submission.
         // A superseded step still runs ordered display-side state changes.
         HP2_STAGE(30);
-        const bool catchingUp=s.simulationClock.UpdateDue(observed);
+        // A due step that waits for the other machine's events (network race) is not catching up:
+        // otherwise this loop captures again and again without a step and the tick never returns
+        // to Poll, which receives those events (host and client both hung, 2026-12-04).
+        const bool catchingUp=s.simulationClock.UpdateDue(observed) && hp2::net::StepKnown();
         Require(s.frame->State()==EcstasyFrame::Phase::Complete || s.frame->Commands().empty(),"Previous CPU frame capture is still live");
         if(s.frame->State()==EcstasyFrame::Phase::Complete)s.frame->BeginNextFrame();
         else Require(s.frame->State()==EcstasyFrame::Phase::Building && s.frame->Commands().empty(),"Previous CPU frame capture is still live");
@@ -1505,7 +1690,7 @@ bool ApplicationRuntime::Tick()
     sourceMeasure.Finish();
     HP2_STAGE(45);
     const auto capturedUpdateMs=static_cast<double>(s.sourceUpdateTiming.totalNanoseconds-sourceBefore)*1.0e-6;
-    const bool simulationBehind=s.simulationClock.UpdateDue(observed);
+    const bool simulationBehind=s.simulationClock.UpdateDue(observed) && hp2::net::StepKnown(); // see catchingUp
     if(!reusedPreparation && (simulationBehind || !s.host.PresentationDue(s.host.FrameTime()))) {
         // Keep the sealed scene when the cap is the only reason to wait. A new
         // logical step retires it before advancing any of its resource owners.

@@ -5,6 +5,11 @@
 #include "indep/inc/Car.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/eMath.hpp"
+#if defined(__GNUC__) || defined(__clang__)
+#define HP2_ACID_PREFETCH(...) __builtin_prefetch(__VA_ARGS__)
+#else
+#define HP2_ACID_PREFETCH(...) ((void)0)
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -635,7 +640,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
         bool gatherGroup = false;
         while (particle) {
             WorldParticle* following = particle->next;
-            if (following) __builtin_prefetch(following); // the next particle's line, during this one
+            if (following) HP2_ACID_PREFETCH(following); // the next particle's line, during this one
             if (static_cast<int32_t>(particle->remainingTicks) - ticks <= 0)
                 removeParticle(*system, *group, *particle);
             else {
@@ -709,7 +714,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
             std::uint32_t loaded = ~0u;
             for (std::size_t index = first; index < first + count; ++index) {
                 auto& record = g_stepRecords[index];
-                if (index + 2 < first + count) __builtin_prefetch(g_stepParticles[index + 2], 1);
+                if (index + 2 < first + count) HP2_ACID_PREFETCH(g_stepParticles[index + 2], 1);
                 if (record.group != loaded) {
                     const auto& source = g_stepGroups[record.group];
                     loaded = record.group;
@@ -742,7 +747,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
             WorldParticle& target = *g_stepParticles[index];
             const auto& record = g_stepRecords[index];
             if (record.pad) continue; // stepped by this thread during the host's run
-            if (index + 4 < gathered) __builtin_prefetch(g_stepParticles[index + 4], 1);
+            if (index + 4 < gathered) HP2_ACID_PREFETCH(g_stepParticles[index + 4], 1);
             if (!stepped || checking) {
                 advanceParticleGrouped(target, constantsOf(g_stepGroups[record.group]), elapsed, ticks);
                 if (stepped &&
@@ -1741,6 +1746,7 @@ void afxMatrixInverse(float output[16],const float input[16])
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/NativeParticleOffload.hpp"
+
 
 namespace hp2 {
 namespace {

@@ -39,7 +39,7 @@ APP = '/dev_hdd0/game/NFHP30001'
 USR = APP + '/USRDIR'
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 BACKUP = os.path.join(ROOT, 'build', 'ps3', 'console_backup')
-TEST_FILES = ('nfshp2_shot.trigger', 'rsx_debug.txt', 'autopilot.txt', 'test_hold.txt', 'race_seed.txt',
+TEST_FILES = ('nfshp2_shot.trigger', 'rsx_debug.txt', 'autopilot.txt', 'test_hold.txt', 'race_seed.txt', 'net.txt',
               'video_mode.txt', 'perf_trace.trigger')
 
 

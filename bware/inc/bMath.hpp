@@ -129,12 +129,23 @@ void vectorMatrixTransform(float output[4], const float matrix[16], const float 
 void vectorMatrixTransformPoint(float output[4], const float matrix[16], const float value[4]);
 float* vectorMatrixTranspose(float output[16], const float matrix[16]);
 
+// Native: sqrt(a*a+b*b) in double. std::hypot's last bit differs between C libraries (glibc,
+// newlib on the PS3, MSVC); these are exactly rounded IEEE operations, so the simulation gets the
+// same bits on every platform. Inputs are floats or products of floats: no overflow.
+double vectorHypot(double a, double b);
 uint32_t vectorRandomBounded(uint32_t bound, uint32_t* state);
 float vectorRandomFloat(uint32_t* state, float maximum);
 uint32_t vectorRandomSeed(uint32_t seed, uint32_t* state);
 extern uint32_t vectorDefaultRandomState;
 uint32_t vectorDefaultRandomBounded(uint32_t bound);
 float vectorDefaultRandomFloat(float maximum);
+// Test runs (main.cpp, seeded races): called with the caller's address before each draw above.
+extern void (*vectorDefaultRandomObserver)(const void* caller);
+// Native: cameras, speech and animation draw from a generator of their own. They run at a
+// different cadence on each machine (each shows its own player, audio timing differs), so on
+// the shared one they would make a network race (or a replay) take different branches.
+extern uint32_t vectorPresentationRandomState;
+uint32_t vectorPresentationRandomBounded(uint32_t bound);
 float vectorWrapFloat(float value, float period);
 int32_t vectorWrapInteger(int32_t value, int32_t period);
 float vectorCosineAngle(uint16_t angle);

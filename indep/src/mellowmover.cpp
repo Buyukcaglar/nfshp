@@ -47,8 +47,8 @@ static bool normalizeThree(float vector[4])
         for (int axis=0;axis<4;++axis) vector[axis]=bScalarMultiply(vector[axis],scale);
         return true;
     }
-    const double length=std::hypot(static_cast<double>(vector[0]),
-        std::hypot(static_cast<double>(vector[1]),static_cast<double>(vector[2])));
+    const double length=vectorHypot(static_cast<double>(vector[0]),
+        vectorHypot(static_cast<double>(vector[1]),static_cast<double>(vector[2])));
     if (length==0.0) return false;
     for (int axis=0;axis<4;++axis)vector[axis]=static_cast<float>(vector[axis]/length);
     return true;
@@ -465,7 +465,7 @@ static float* mellovatorDerivativesForStep(const Mellovator* component, float de
                 const float greatestGrip=maximumFinite(1.0f,component->frictionBoost*0.25f);
                 const float worstStep=elapsed*inverseWheelInertia*(brakeSlope+resistance*radius*loadScale*greatestGrip);
                 if (reversed || worstStep>=2.0f) {
-                    const float grip=std::hypot(slip,lateral)>component->frictionBoost*0.05f ?
+                    const float grip=vectorHypot(slip,lateral)>static_cast<double>(component->frictionBoost*0.05f) ?
                         component->frictionBoost*0.25f:1.0f;
                     float projection=1.0f;
                     if (reversed) {
@@ -606,7 +606,7 @@ static void addSlopeHold(float force[4],float slopeX,float slopeY,
     // Its native domain is bounded by the existing contact friction budget.
     const double x=static_cast<double>(slopeX)*load;
     const double y=static_cast<double>(slopeY)*load;
-    const double projected=std::hypot(x,y);
+    const double projected=vectorHypot(x,y); // native: same bits on every platform (bMath.hpp)
     if (projected==0.0 || frictionLimit==0.0f) return;
     if (bodyUpZ!=0.0f && projected<=static_cast<double>(frictionLimit)*std::fabs(bodyUpZ)) {
         // Preserve the ordinary finite float operation order. A wider

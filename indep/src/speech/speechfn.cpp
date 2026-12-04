@@ -116,7 +116,7 @@ WorldAudioMessagesResult worldAudioRaceFinishedSpeech(CarFramePlayerState* playe
             if (race->entryCount==2) {
                 words[1]=SpeechSingleOrPlayer(*player,parameters,8u,16u,32u);
                 lastPlace=true;
-            } else if (vectorDefaultRandomBounded(2)!=0) {
+            } else if (vectorPresentationRandomBounded(2)!=0) {
                 // FlipCoinNoReplay206900 uses bMath's one existing RNG.
                 words[1]=SpeechSingleOrPlayer(*player,parameters,1u,2u,4u);
                 lastPlace=true;
@@ -179,7 +179,7 @@ WorldAudioMessagesResult worldAudioPostGameTimeRecord(WorldAudioMessages* messag
 {
     if(SuppressRecordSpeech(parameters,event,result))return WORLD_AUDIO_MESSAGES_OK;
     const uint32_t value=record?SpeechResultPlayer(parameters,player,0x40,0x80,0x100):
-        vectorDefaultRandomBounded(2)?SpeechResultPlayer(parameters,player,1,2,4):
+        vectorPresentationRandomBounded(2)?SpeechResultPlayer(parameters,player,1,2,4):
         SpeechResultPlayer(parameters,player,8,0x10,0x20);
     return worldAudioMessagesEnqueue(messages,0xa6,&value,1);
 }
@@ -246,7 +246,7 @@ WorldAudioMessagesResult worldAudioRaceEventSpeech(WorldAudioMessages* messages,
 // not GameFlow pause state6. Finish and lap producers share this one predicate.
 static int32_t chooseVariant(void)
 {
-    return vectorDefaultRandomBounded(2) == 0;
+    return vectorPresentationRandomBounded(2) == 0;
 }
 
 int32_t raceCommentarySuppressed(const RaceCommentary* commentary, const Car* car)

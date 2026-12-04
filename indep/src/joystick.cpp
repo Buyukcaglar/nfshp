@@ -8,6 +8,7 @@
 #include <limits.h>
 #include "indep/inc/Replay.hpp"
 #include "indep/inc/DemoDisc.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "bware/inc/bWare.hpp"
 #include "bware/inc/bMath.hpp"
 
@@ -254,6 +255,8 @@ GameInputResult gameInputDispatch(GameInputRouter* router,int32_t device,int32_t
 #include "Car.hpp"
 #include "indep/inc/CarDriver.hpp"
 #include <cstring>
+#include <vector>
+#include "indep/inc/NetPlay.hpp"
 
 namespace {
 bool InputPort(const GameInputRouter* router,int32_t port)
@@ -1175,6 +1178,9 @@ GameInputResult joystickGenerateEvents(GameInputRouter& input,JoystickSystem& sa
     if (log.replaying) {
         const auto count=replayIntegerLogRead(&log,8,1);
         for (uint32_t i=0;i<count;++i)AddLoggedEvent(input,replayIntegerLogRead(&log,19,1));
+    } else if (replay && replay->fancyReplayInProgress && hp2::net::InRace()) {
+        // No pad scan during this replay, on both machines: the step still counts.
+        std::vector<uint32_t> none;hp2::net::ExchangeStep(none);
     } else if (!replay || !replay->fancyReplayInProgress) {
         // Native catch-up scans one logical step at a time. Reading the latest
         // physical source VBlank here made every overdue scan share the end of
@@ -1201,6 +1207,28 @@ GameInputResult joystickGenerateEvents(GameInputRouter& input,JoystickSystem& sa
                     current=&normal;previous=&input.nativeDebug.previousNormal;
                     debugCurrent=&tools;debugPrevious=&input.nativeDebug.previousTools;
                 }
+                // Test switch (NativeProfile.hpp, testRaceSeed): a seeded race gets the same input on
+                // every machine. Port 0 is neutral until world loop kTestEndLoop, except that Cross is
+                // held for three loops from kTestStartLoop (the pre-race screen starts the race). The
+                // pre-race cameras then run to the green light (loop ~960) undisturbed: a test script's
+                // presses, which arrive at a different loop each run, would skip them (run 140).
+                static JoystickControls testNeutral{},testCross{};
+                if(port==0 && hp2::testRaceSeed.load(std::memory_order_relaxed)!=0 && !hp2::net::InRace() &&
+                    !demo.IsAttractMode() && NativeDebugPlayer(input)) {
+                    constexpr std::int32_t kTestStartLoop=600,kTestEndLoop=1200;
+                    const auto loop=clock.worldLoopCounter;
+                    if(loop<kTestEndLoop) {
+                        hp2::platform::ControllerState pad{};pad.connected=true;
+                        testNeutral=hp2::platform::NativeScannerControls(pad);
+                        hp2::platform::SetButton(pad,hp2::platform::Ps2Button::Cross,true);
+                        testCross=hp2::platform::NativeScannerControls(pad);
+                        testNeutral.mappingProfile=testCross.mappingProfile=current->mappingProfile;
+                        const bool held=loop>=kTestStartLoop && loop<kTestStartLoop+3;
+                        const bool heldBefore=loop>kTestStartLoop && loop<=kTestStartLoop+3;
+                        current=held?&testCross:&testNeutral;
+                        previous=heldBefore?&testCross:&testNeutral;
+                    }
+                }
                 if (GenerateFromScanners(input,port,type,current,previous,replay,
                     static_cast<int32_t>(repeatTime),debugCurrent,debugPrevious))demo.NoteInputTime(clock.realTimer);
                 if(port==0) {
@@ -1209,6 +1237,16 @@ GameInputResult joystickGenerateEvents(GameInputRouter& input,JoystickSystem& sa
                 }
             }
             joystickAdvanceFrame(&samples);
+        }
+        // Network race (NetPlay.hpp): this machine's port-0 events for a later step go to the
+        // other machine; this step's events of both seats replace the queue, before the joylog
+        // and the replay record it.
+        if(hp2::net::InRace()) {
+            std::vector<uint32_t> events;
+            for (uint32_t i=0;i<input.queuedEventCount;++i)events.push_back(LoggedEvent(input.queuedEvents[i]));
+            hp2::net::ExchangeStep(events);
+            input.queuedEventCount=0;
+            for (const auto event:events)AddLoggedEvent(input,event);
         }
         const auto count=input.queuedEventCount;
         replayIntegerLogWrite(&log,count,8,1);

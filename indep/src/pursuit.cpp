@@ -29,6 +29,11 @@
 #include <cmath>
 #include <cstdlib>
 
+// Native: every random draw in this file only picks a radio line, so it uses the presentation
+// generator (bMath.hpp). Some of these calls depend on audio (a line finishing) or on a display
+// setting (mph/km/h); on the shared generator they changed the race's traffic and police later on
+// (PS3 against x86-64, runs 141-142).
+
 // PAL331C00 static initialization. Each actual pursuit ctor updates this
 // same cell; contexts borrow it rather than retaining independent copies.
 PursuitTimingTuning pursuitTimingTuning = {10.0f,10.0f};
@@ -167,7 +172,7 @@ WorldServicesResult pursuitManagerPossiblyCallSupervisor(PursuitManager* manager
         return manager->result=WORLD_SERVICES_OK;
     if(!group->target)return manager->result=WORLD_SERVICES_INVALID_BINDING;
     if(!group->target->bindings.player)return manager->result=WORLD_SERVICES_OK;
-    if(vectorDefaultRandomBounded(2)!=0)return manager->result=WORLD_SERVICES_OK;
+    if(vectorPresentationRandomBounded(2)!=0)return manager->result=WORLD_SERVICES_OK;
     int32_t channel;
     const auto read=pursuitGroupReadSpeaker(manager,group,&channel);
     if(read!=WORLD_SERVICES_OK)return read;
@@ -183,7 +188,7 @@ WorldServicesResult pursuitGroupBackOffSpeech(PursuitManager* manager,PursuitCol
     if(!groupBindings(manager,group))return WORLD_SERVICES_INVALID_BINDING;
     auto* speech=manager->collision->speech;
     const bool supervisor=std::fabs(manager->supervisorRemaining)<=0.0010000000474974513f;
-    if(!group->activeCount || (supervisor && vectorDefaultRandomBounded(4)!=0))
+    if(!group->activeCount || (supervisor && vectorPresentationRandomBounded(4)!=0))
         return groupSpeechResult(manager,worldSpeechRaiseSuperBackOff(speech));
     int32_t channel;
     const auto read=pursuitGroupReadSpeaker(manager,group,&channel);
@@ -322,7 +327,7 @@ WorldServicesResult pursuitGroupDeclareSpeech(PursuitManager* manager,PursuitCol
         if(result!=WORLD_SERVICES_OK)return manager->result=result;
         if(tickets>0){
             result=pursuitGroupSwitchState(manager,group,1);if(result!=WORLD_SERVICES_OK)return result;
-            const int32_t choice=vectorDefaultRandomBounded(10);
+            const int32_t choice=vectorPresentationRandomBounded(10);
             if(choice<8 && description!=-1){
                 int32_t channel,colour;
                 result=pursuitGroupReadSpeaker(manager,group,&channel);if(result!=WORLD_SERVICES_OK)return result;
@@ -340,13 +345,13 @@ WorldServicesResult pursuitGroupDeclareSpeech(PursuitManager* manager,PursuitCol
     }
     float speed;
     result=pursuitGroupDisplaySpeed(group,&speed);if(result!=WORLD_SERVICES_OK)return manager->result=result;
-    if(100.0f<speed && vectorDefaultRandomBounded(10)<7){
+    if(100.0f<speed && vectorPresentationRandomBounded(10)<7){
         int32_t channel;
         result=pursuitGroupReadSpeaker(manager,group,&channel);if(result!=WORLD_SERVICES_OK)return result;
         result=pursuitGroupDisplaySpeed(group,&speed);if(result!=WORLD_SERVICES_OK)return manager->result=result;
         return groupSpeechResult(manager,worldSpeechRaiseBeginPursuitSpeed(speech,static_cast<uint32_t>(channel),speed));
     }
-    const int32_t choice=vectorDefaultRandomBounded(2);
+    const int32_t choice=vectorPresentationRandomBounded(2);
     int32_t channel;
     result=pursuitGroupReadSpeaker(manager,group,&channel);if(result!=WORLD_SERVICES_OK)return result;
     return groupSpeechResult(manager,choice==0 ? worldSpeechRaiseBeginPursuitErratic(speech,static_cast<uint32_t>(channel)) :
@@ -615,7 +620,7 @@ WorldServicesResult pursuitGroupDeclarePursuitSpeech(PursuitManager* manager,Pur
         result=pursuitGroupReadColour(group,&colour);if(result!=WORLD_SERVICES_OK)return manager->result=result;
         return groupSpeechResult(manager,worldSpeechRaiseBeginPursuitIdGeneral(manager->collision->speech,speaker,1,colour));
     }
-    const uint32_t choice=vectorDefaultRandomBounded(40);
+    const uint32_t choice=vectorPresentationRandomBounded(40);
     int32_t speaker=0;
     result=pursuitGroupReadSpeaker(manager,group,&speaker);if(result!=WORLD_SERVICES_OK)return result;
     if(choice==0 || choice<26) {
@@ -814,7 +819,7 @@ WorldServicesResult pursuitGroupRoadBlockSettingSpeech(PursuitManager* manager,P
     uint32_t location=0;
     if(const auto* landmark=pursuitLandmarkFind(manager->simulation->pursuitServices->landmarks,
         group->reserved->groundPoint))location=landmark->tag;
-    const uint32_t choice=vectorDefaultRandomBounded(20);
+    const uint32_t choice=vectorPresentationRandomBounded(20);
     const bool supervisor=std::fabs(manager->supervisorRemaining)<=0.0010000000474974513f;
     const int32_t channel=group->reserved->radioChannel;
     WorldSpeechResult result;
@@ -875,7 +880,7 @@ WorldServicesResult pursuitGroupRoadBlockDefeatedSpeech(PursuitManager* manager,
     int32_t speaker=0;WorldServicesResult status;
     WorldSpeechResult result;
     if(group->requestFlags&0x10u) {
-        if(group->extendedTimeout==3 && vectorDefaultRandomBounded(3)==0) {
+        if(group->extendedTimeout==3 && vectorPresentationRandomBounded(3)==0) {
             status=pursuitGroupReadSpeaker(manager,group,&speaker);if(status!=WORLD_SERVICES_OK)return status;
             result=worldSpeechRaiseRotorSpikeFailed(manager->collision->speech,supervisor,speaker!=0);
         } else {
@@ -1170,7 +1175,7 @@ WorldServicesResult pursuitGroupAiTicketSpeech(PursuitManager* manager,PursuitCo
     int32_t description;
     auto result=pursuitGroupReadExactDescription(group,&description);
     if(result!=WORLD_SERVICES_OK)return manager->result=result;
-    if(vectorDefaultRandomBounded(3)==0 || description==-1)
+    if(vectorPresentationRandomBounded(3)==0 || description==-1)
         return groupSpeechResult(manager,worldSpeechRaiseRadioArrest(manager->collision->speech,channel));
     return groupSpeechResult(manager,worldSpeechRaiseCarStopped(manager->collision->speech,channel,description));
 }
@@ -1638,7 +1643,7 @@ void pursuitCollisionChangeRadio(PursuitCollisionContext* context, PursuitCollis
         return;
     }
     if (!event) queueRadio(context, 0x28u, previous, group->currentChannel);
-    else if (vectorDefaultRandomBounded(10) < 2) queueRadio(context, 0x26u, previous, group->currentChannel);
+    else if (vectorPresentationRandomBounded(10) < 2) queueRadio(context, 0x26u, previous, group->currentChannel);
     else queueRadio(context, 0x27u, previous, group->currentChannel);
 }
 

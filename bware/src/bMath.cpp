@@ -321,6 +321,11 @@ static const uint16_t fixedAtanLargeSamples[129] = {
 };
 
 uint32_t vectorDefaultRandomState = 0x12345678u;
+uint32_t vectorPresentationRandomState = 0x2468ace1u;
+uint32_t vectorPresentationRandomBounded(uint32_t bound)
+{
+    return vectorRandomBounded(bound, &vectorPresentationRandomState);
+}
 
 float rotationSineAngle(uint16_t angle)
 {
@@ -535,13 +540,28 @@ VectorPolar2* vectorPolarFromCartesian2(VectorPolar2* output, const float input[
     return output;
 }
 
+double vectorHypot(double a, double b)
+{
+    return sqrt(a * a + b * b);
+}
+
+void (*vectorDefaultRandomObserver)(const void* caller) = nullptr;
+#if defined(_MSC_VER) && !defined(__clang__)
+#  include <intrin.h>
+#  define HP2_RETURN_ADDRESS() _ReturnAddress()
+#else
+#  define HP2_RETURN_ADDRESS() __builtin_return_address(0)
+#endif
+
 uint32_t vectorDefaultRandomBounded(uint32_t bound)
 {
+    if (vectorDefaultRandomObserver) vectorDefaultRandomObserver(HP2_RETURN_ADDRESS());
     return vectorRandomBounded(bound, &vectorDefaultRandomState);
 }
 
 float vectorDefaultRandomFloat(float maximum)
 {
+    if (vectorDefaultRandomObserver) vectorDefaultRandomObserver(HP2_RETURN_ADDRESS());
     return vectorRandomFloat(&vectorDefaultRandomState, maximum);
 }
 

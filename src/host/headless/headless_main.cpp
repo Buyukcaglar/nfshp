@@ -4,6 +4,7 @@
 // the game's own no-device path, and one idle pad is connected.
 //   NFSHP2Headless <disc image> [seconds=60] [log file=nfshp2_headless.log] [save dir=headless_save]
 #include "indep/inc/Flags.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "bsound/include/bSound.h"
@@ -598,13 +599,13 @@ public:
         state.connected = true;
         state.sticks = {128, 128, 128, 128};
         for (const auto& step : script_)
-            if (frames_ >= step.first && frames_ < step.first + 6) {
+            if (scriptFrames_ >= step.first && scriptFrames_ < step.first + 6) {
                 hp2::platform::SetButton(state, step.second, true);
-                if (frames_ != loggedFrame_) {
-                    loggedFrame_ = frames_;
+                if (scriptFrames_ != loggedFrame_) {
+                    loggedFrame_ = scriptFrames_;
                     char detail[64]{};
                     std::snprintf(detail, sizeof(detail), "frame=%llu button=%d",
-                        static_cast<unsigned long long>(frames_), static_cast<int>(step.second));
+                        static_cast<unsigned long long>(scriptFrames_), static_cast<int>(step.second));
                     LogEvent("input.script", detail);
                 }
             }
@@ -648,6 +649,10 @@ public:
         audit_.Frame(frame, frames_ + 1);
         frame.MarkSubmitted();
         frame.Complete();
+        // HP2_INPUT_SCRIPT_NET=1: the script's frames count only once a network session is ready
+        // (tools/net/headless_pair.sh: the host's menus wait for the client).
+        if (!scriptWaitsForNet_ || hp2::net::CurrentPhase() == hp2::net::Phase::Ready || hp2::net::InRace())
+            ++scriptFrames_;
         if (virtualClock_) {
             virtualNow_ += std::chrono::microseconds(16667);
             ++frames_;
@@ -731,6 +736,8 @@ private:
     hp2::NativeFrameTiming::Clock::time_point nextFrame_{};
     bool menuInput_{};
     std::uint64_t frames_{};
+    std::uint64_t scriptFrames_{};
+    bool scriptWaitsForNet_{std::getenv("HP2_INPUT_SCRIPT_NET") != nullptr};
     DrawAudit audit_;
     bool softwareAudio_{};
     bool virtualClock_{};

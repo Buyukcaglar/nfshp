@@ -453,7 +453,7 @@ WorldSpeechResult worldSpeechRaiseBeginPursuitRacing(WorldSpeechManager* manager
     WorldSpeechContext* context = worldSpeechNextContext(manager);
     if (!context) return manager->result = WORLD_SPEECH_INVALID_BINDING;
     context->fromId = fromId;
-    const int32_t randomValue = vectorDefaultRandomBounded(2);
+    const int32_t randomValue = vectorPresentationRandomBounded(2);
     context->location = location;
     context->racingVariant = (randomValue == 0 ? 1 : 2);
     return worldSpeechPushEvent(manager, 11u);

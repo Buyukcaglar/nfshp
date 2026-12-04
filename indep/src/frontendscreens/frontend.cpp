@@ -15,6 +15,8 @@
 #include <cstring>
 #include <cstdio>
 #include <limits>
+#include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NetPlay.hpp"
 
 namespace hp2::frontend {
 
@@ -448,6 +450,12 @@ void FrontendDemoMode::StartDemoMode()
     screens->StopMovie();
     BuildDemoTrackList();
     Require(trackCount>0,"Demo track catalogue contains no actual eligible track");
+    // Test switch (NativeProfile.hpp): the same seed, the same demo cars on every machine.
+    if(const auto seed=hp2::testRaceSeed.load(std::memory_order_relaxed)) {
+        (void)vectorRandomSeed(seed,&vectorDefaultRandomState);
+        // SetupCarsForRace reseeds from this (the grid, the AI cars): drawn earlier otherwise.
+        raceSetup->parameters->eventRandomSeed=seed;
+    }
     const auto selected=trackSequence%trackCount;
     Require(selected>=0,"Demo track sequence wrapped into a negative source index");
     const auto next=static_cast<std::uint32_t>(trackSequence)+7u;
@@ -468,6 +476,8 @@ void FrontendDemoMode::ConsiderStartDemoMode(std::int32_t idleStartedTicks)
         static_cast<float>(elapsed)*0.0002500000118743628f;
     if (demoDisc->ActivationWord() && demoDisc->IsAttractMode())start=true;
     if (!start)return;
+    // Network session (NetPlay.hpp): the menus wait for the other machine, not for a demo.
+    if (hp2::net::CurrentPhase()!=hp2::net::Phase::Idle)return;
     auto& replay=*raceSetup->demoReplay;
     if (replay.IsLoadPending())return;
     if (!demoDisc->ActivationWord() && replay.forcedRecording<0) {

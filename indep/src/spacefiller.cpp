@@ -128,7 +128,7 @@ WorldServicesResult speakSpeed(PursuitManager* manager,PursuitCollisionGroup* gr
 }
 WorldServicesResult speakTactic(PursuitManager* manager,PursuitCollisionGroup* group)
 {
-    const uint32_t choice=vectorDefaultRandomBounded(2);
+    const uint32_t choice=vectorPresentationRandomBounded(2);
     int32_t speaker=0;const auto result=pursuitGroupReadSpeaker(manager,group,&speaker);
     if(result!=WORLD_SERVICES_OK)return result;
     return raised(manager,choice==0 ? worldSpeechRaiseTacticDivert(manager->collision->speech,speaker) :
@@ -177,7 +177,7 @@ WorldServicesResult pursuitTryFillerSpeech(PursuitManager* manager,PursuitCollis
     }
     *spoken=0;
     if(!total)return manager->result=WORLD_SERVICES_OK;
-    const uint32_t choice=vectorDefaultRandomBounded(total);uint32_t sum=0;
+    const uint32_t choice=vectorPresentationRandomBounded(total);uint32_t sum=0;
     for(size_t i=0;i<count;++i) {
         const Filler& filler=*eligible[i];sum+=filler.weight;
         if(choice<sum) {

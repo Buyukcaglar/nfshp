@@ -1780,7 +1780,9 @@ WorldServicesResult pursuitManagerSetNextSpeechGap(PursuitManager* manager)
 {
     if (!manager || !manager->parameters)
         return resetResult(manager, WORLD_SERVICES_INVALID_BINDING);
-    const float gap = vectorDefaultRandomFloat(3.0f) + 9.0f;
+    // Native: the presentation generator (bMath.hpp). This runs when a radio line has finished
+    // playing, which audio decides: on the shared generator it made each machine's race differ.
+    const float gap = vectorRandomFloat(&vectorPresentationRandomState, 3.0f) + 9.0f;
     manager->speechGap = gap;
     if (manager->parameters->specialPursuit) manager->speechGap = gap + 4.0f;
     return resetResult(manager, WORLD_SERVICES_OK);

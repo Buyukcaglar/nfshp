@@ -82,6 +82,13 @@
     <ClCompile Include="..\indep\src\stomper.cpp"><ObjectFileName>$(IntDir)indep_src_stomper.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\roadblock.cpp"><ObjectFileName>$(IntDir)indep_src_roadblock.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\spacefiller.cpp"><ObjectFileName>$(IntDir)indep_src_spacefiller.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\socket.cpp"><ObjectFileName>$(IntDir)indep_src_net_socket.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\netplay.cpp"><ObjectFileName>$(IntDir)indep_src_net_netplay.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\netrace.cpp"><ObjectFileName>$(IntDir)indep_src_net_netrace.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\online.cpp"><ObjectFileName>$(IntDir)indep_src_net_online.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\tcp.cpp"><ObjectFileName>$(IntDir)indep_src_net_tcp.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\net\tls.cpp"><ObjectFileName>$(IntDir)indep_src_net_tls.obj</ObjectFileName><PreprocessorDefinitions>MBEDTLS_USER_CONFIG_FILE="tls_config.h";%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\mbedtls\include;$(ProjectDir)..\indep\src\net;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories></ClCompile>
+    <ClCompile Include="..\third_party\mbedtls\library\*.c"><ObjectFileName>$(IntDir)mbedtls_%(Filename).obj</ObjectFileName><PreprocessorDefinitions>MBEDTLS_USER_CONFIG_FILE="tls_config.h";%(PreprocessorDefinitions)</PreprocessorDefinitions><AdditionalIncludeDirectories>$(ProjectDir)..\third_party\mbedtls\include;$(ProjectDir)..\indep\src\net;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories><WarningLevel>Level1</WarningLevel><TreatWarningAsError>false</TreatWarningAsError><SDLCheck>false</SDLCheck></ClCompile>
     <ClCompile Include="..\indep\src\ghostcar.cpp"><ObjectFileName>$(IntDir)indep_src_ghostcar.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\realcontroller.cpp"><ObjectFileName>$(IntDir)indep_src_realcontroller.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\bware\src\bMath.cpp"><ObjectFileName>$(IntDir)bware_src_bMath.obj</ObjectFileName></ClCompile>

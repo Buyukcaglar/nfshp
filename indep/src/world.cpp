@@ -29,6 +29,7 @@
 #include "indep/inc/TerrainEffects.hpp"
 #include "indep/inc/Scenery.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "indep/inc/CameraMover.hpp"
 #include "indep/inc/Chopper.hpp"
 #include "bware/inc/bWare.hpp"
@@ -899,6 +900,12 @@ World::World(const hp2::WorldConstructionBindings& b):World()
     frameCounter=1; // Final14CD28 initializes the canonical source+198 cell.
     for(auto& target:storage->debugTargets)driverCommandInitialize(&target);
     worldSetCurrent(this);gameTimeInitializeWorldTime(b.clock);
+    // Native test/network races: the shared generator starts every race world from the same
+    // state on every machine, whatever the menus and loading drew from it before.
+    if(const auto seed=hp2::net::RaceSeed())
+        (void)vectorRandomSeed(seed,&vectorDefaultRandomState);
+    else if(const auto testSeed=hp2::testRaceSeed.load(std::memory_order_relaxed))
+        (void)vectorRandomSeed(testSeed,&vectorDefaultRandomState);
     simulationRandomState=vectorDefaultRandomBounded(0x7fffffffu);
     worldResetTimeScale(&timing);
     auto& simulation=*b.simulation;

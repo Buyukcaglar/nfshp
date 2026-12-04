@@ -189,6 +189,7 @@ struct FlailerRenderManager {
     // caches until the frontend command consumer completes its frame.
     std::array<std::vector<FlailerStrip*>,29> layers;
     FlailerBitmapComposite bitmapComposite;
+    std::int8_t seatBand{}; // native network race: the band of the screen being rendered
     void BeginFrame(FlailerResources& resources,const LanguageManager* language,float textureTime);
     std::int32_t RenderObjectList(FlailerResources& resources,FlailerObjectChunk& list,
         const LanguageManager* language,float textureTime);

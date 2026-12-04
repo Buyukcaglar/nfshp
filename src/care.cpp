@@ -689,7 +689,7 @@ void carRenderConstruct(Car* car,CarAppearanceSelection& ride,CarAppearance& ren
     auto& resources=binding.resources->Models();
     render.info=binding.cars;render.textures=binding.resources;render.naming=binding.naming;render.bindings=&binding;
     render.selection=&ride;
-    render.randomPhase=vectorDefaultRandomBounded(8);
+    render.randomPhase=vectorPresentationRandomBounded(8); // native: presentation generator (bMath.hpp)
     const auto& selection=*render.selection;
     const auto& definition=binding.cars->Car(static_cast<std::size_t>(selection.modelCode));
     render.definition=&definition;

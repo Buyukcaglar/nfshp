@@ -1320,6 +1320,98 @@ console build: big-endian data handling and the tighter main-memory budget.
 - Split-screen, replays, memory-card flows, all languages and both disc regions verified.
 - Soak tests, load-time work, final packaging and install documentation.
 
+## Phase 5 - Owner's queue of 4 Dec 2026 (menus, cross-play)
+
+Owner, 2026-12-04: cross-play (PC, PS3, Vita when done), local like NFSSE/NFS3 and over the internet
+through nfs3.xyz (the owner has the operator's agreement). Order of work:
+
+1. In-race menus (pause, pause options, pre-race, end-of-race) on the centred 4:3 canvas; full-screen
+   layers still cover 16:9 (`EcstasyUiPlacement::MenuCanvas`, `flailerdb.cpp raceMenuScreen`).
+   PS3 run 135: the pause menu sits inside x 120..840 of 960 (the 4:3 canvas) over the 16:9 race.
+2. PS3 check of the original PS2 Options screens (consoles already take the PS2 path: `PcPage`
+   screens exist only with `services.pcHost`, which only Windows provides).
+   Done, run 151 (`build/ps3/runs/run151/o*.png`): Options, Audio (+ Help panel), Controller,
+   Configuration (layout E), Display, Player Options, Save/Load ("Memory Card (PS2)" box),
+   Player Names with the name keyboard, Credits: all PS2 screens, drawn correctly at 1080p.
+   Open question for a PS2 comparison: the Memory Card box shows over black, Credits over the
+   dimmed Options screen.
+3. Cross-platform determinism, no network. `sim.check` lines (main.cpp; with `HP2_RACE_SEED` /
+   `race_seed.txt`): once a second of world time, both generators and a hash of every car's
+   position bits; `HP2_SIM_CHECK_CARS` adds a line per car. `tools/simcheck_wsl.sh` runs the
+   attract demo headless, `tools/simcheck_compare.py` finds the first difference.
+   - Same x86-64 binary twice: the demo's grid differed. `SetupCarsForRace` reseeds from
+     `eventRandomSeed`, which the demo took from the shared generator at a time-dependent
+     moment; the test seed now sets it too. After that, 3 races x 2 minutes agree.
+   - The race world reseeds the shared generator from the test seed at creation (world.cpp).
+   - Cameras, speech, pursuit speech filler, driver animation and menu animation draw from
+     `vectorPresentationRandomState` (bMath): they run at a different cadence on each machine.
+     So do the speech conditions/actions, a car renderer's `randomPhase`, a marker model's
+     animation start and every draw in `pursuit.cpp` plus the speech gap in `copmgr.cpp` (radio
+     lines; the gap starts when a line finishes playing, and one draw depends on mph/km/h).
+   - x86-64 vs big-endian PowerPC (headless under QEMU, glibc): 2 full races of 7200 loops agree
+     bit for bit, every car.
+   - PS3 vs x86-64 (runs 135-144, quick race, autopilot, `race_seed.txt` 20261202): a seeded race
+     now gets the same input everywhere: port 0 is neutral until world loop 1200, with Cross
+     at loops 600-602 (joystick.cpp), so the pre-race cameras run undisturbed to the green light
+     at loop 962 on both (`camera.prerace` lines). Seeded runs also log every car every 10 loops
+     over loops 600-1200 (`sim.car`, `tools/simcar_compare.py`) and each shared-generator draw
+     over loops 3000-5200 with its caller (`rng.draw`, `vectorDefaultRandomObserver`), which found
+     the pursuit-speech draws. Per-step state hashes then showed a one-ULP velocity difference
+     from identical inputs (loop 3314): PSL1GHT's newlib `sqrtf`/`sqrt` are its "mathfp" Newton
+     versions, not correctly rounded. `src/host/ps3/ps3_math.c` replaces them with the PPE's
+     `fsqrts`/`fsqrt` (IEEE exact; GCC does not emit them for -mcpu=cell). `fp.env` logs a check
+     at start-up. `std::hypot` in the simulation became `vectorHypot` (sqrt(a*a+b*b) in double;
+     C libraries differ in hypot's last bit).
+   - Result (run 150): PS3 and x86-64 agree bit for bit on the whole race, 11307 sim.check lines
+     to loop 20520 and 10346 per-car lines. Done. (Vita: GCC emits ARM's vsqrt inline; check
+     when its port runs.)
+4. Network layer: input lockstep for 2 players (one per machine). The step's event list (the
+   19-bit `port<<16|code` values joylog and replays already record) is exchanged and fed through
+   `AddLoggedEvent` in seat order on both machines. UDP, broadcast discovery, input delay from
+   ping, `sim.check` exchanged as the desync check.
+   Done (2026-12-04): `indep/src/net/` socket (Winsock/BSD/PSL1GHT/SceNet), lobby + lockstep
+   (`netplay.cpp`), race setup transfer (`netrace.cpp`: the host's quick race or single-race
+   challenge becomes a 2-player race, seat 1 = the client's single-challenge car and settings).
+   Start: `HP2_NET=host` / `join` / `join:IP`. Each machine draws its own seat full screen
+   (layouts 5/6 in `ecstasyViewsApplyMode`), the other seat's HUD is hidden and its own HUD band
+   spread over the screen (`flailerdb.cpp`); unplugged-pad pauses are off in a network race.
+   `tools/net/headless_pair.sh`: two headless hosts, broadcast discovery, both steering
+   differently: 6960 steps at 60/s, no stalls, 15 ms round trip, all 117 sim.check lines agree.
+   PS3 start switch: `USRDIR/net.txt` (line 1 as HP2_NET, line 2 as HP2_NET_PEERS; removed by
+   `console.py cleanup`). PC tests: `HP2_SKIP_PROFILE_MENU` loads the default profile without
+   the PC profile chooser. Still to do: menu entries for host/join (now environment only).
+5. LAN tests PC-PC, then PC-PS3.
+   PC-PC done (2026-12-04, `tools/net/pc_pair.ps1`): Linux headless host in WSL (GCC) and the
+   Windows build (MSVC) joining it over UDP (WSL NAT, 17 ms round trip): 8879 steps, all 148
+   common sim.check lines agree. It found three bugs, fixed: (a) the client's ready message,
+   the only carrier of its car, sat on the shared send clock, which pings and pongs kept
+   resetting, so the host raced alone (lobby messages have their own clock now; the host logs
+   `net.solo` with the reason when it must race alone); (b) a due step waiting for the other
+   machine counted as catch-up, so the tick's capture loop spun without returning to Poll: both
+   machines froze as soon as one started the race before the other (`net::StepKnown`); (c) the
+   PC profile chooser held an unattended client before the menus (switch above).
+   PC-PS3 done (run 152): the PS3 hosts (`net.txt` = `host:NFSHP2`, menus driven by pad:
+   Hot Pursuit, Quick Race, 2-player grid OnurB/Player1), the WSL headless client joins it by
+   address through WSL's NAT (`tools/net/wsl_join.sh 192.168.1.200`); PS3 holds R2, the client
+   steers. 21377 steps, 30-46 ms round trip, no stalls at 27-40 fps on the PS3, all 357 common
+   sim.check lines agree (to loop 21360). Items 3-5 together: PS3, x86-64 Linux and Windows
+   race the same race.
+6. Internet play through nfs3.xyz (NFS3's `src/online/online.c` design: WebSocket lobby, binary
+   relay, build tag).
+   Built (2026-12-04), not yet tested end to end: `indep/src/net/online.cpp` (lobby client ported
+   from NFS3: rooms list, auto room "NFSHP2 PS3/Vita/PC port" or a room code, resume after a
+   drop), `tls.cpp` (mbedTLS 3.6.8 in `third_party/mbedtls`, TLS 1.2 client, Let's Encrypt roots),
+   `tcp.cpp` (non-blocking TCP: Winsock, BSD, PSL1GHT). While online, `SocketSend`/`SocketReceive`
+   use the relay instead of UDP: a member's 6-byte room id is its `Address`, a broadcast goes to
+   every member, so the lobby, setup and lockstep run unchanged. Lobby build tag
+   `nfshp2-port-1:nfshp2-lockstep-1`. Start: `HP2_ONLINE=auto` (or a room code) with `HP2_NET`;
+   `HP2_ONLINE_NAME`, `_PASSWORD`, `_SERVER`; PS3 `net.txt` line 3. Builds on Windows, Linux
+   and the PS3. The TLS handshake and HTTP exchange with nfs3.xyz work, but its lobby (`/net`)
+   answered 503 to every client that evening, NFS3's own included (confirmed by the NFS3 session:
+   down at the server). Test when it is back: `HP2_ONLINE=auto bash tools/net/headless_pair.sh`,
+   then PC-PS3.
+7. Vita, when its port is done.
+
 ## Standing risks
 
 - **Upstream fidelity.** The base is two weeks old and unproven; gameplay bugs found on the way

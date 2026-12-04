@@ -13,6 +13,7 @@
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/RaceCoordinator.hpp"
+#include "indep/inc/NetRace.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/Fred.hpp"
 #include "bware/inc/bWare.hpp"
@@ -692,6 +693,8 @@ void FrontendPlayerManager::StartRace(const FrontendRaceSetupBindings& bindings)
     auto& race=*bindings.parameters;
     auto& current=*bindings.currentEvent;
     auto& runtime=*bindings.runtimeSettings;
+    // Network race (NetRace.hpp): a connected client takes seat 1 of this race.
+    const bool networkRace=NetRaceHostBegin(*this,bindings);
     if(IsEventGame()) {
         // A continuing tournament can enter StartRace without reopening the
         // selector. Reapply the same authored admission before any live
@@ -784,6 +787,7 @@ void FrontendPlayerManager::StartRace(const FrontendRaceSetupBindings& bindings)
     for (std::int32_t model=0;model<64;++model)
         if (IsCarAnEventReward(*bindings.events,model) && EventTreeIsCarUnlocked(*bindings.events,model))
             ++race.unlockedRewardCarCount;
+    if(networkRace)NetRaceHostSend(*this,bindings);
     ChangeGameFlow(*bindings.flow,bindings.flow->currentState==3 ? 2 : 4,0);
     // PAL185528..185558: this is FRED+10728, the race-aborted result cell.
     // FRED+180 (pendingState) remains owned by menu/demo navigation.
