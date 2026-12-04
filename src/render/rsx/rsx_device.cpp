@@ -2345,6 +2345,9 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             traceFrame, control->get, control->put, 0);
     }
 
+    // The previous Render queued its frame after its own EnsureGpuIdle, so the GPU is not idle
+    // now: the live switches below (P drops textures, N rebinds tiles) must really wait.
+    gpuIdle = false;
     HP2_RENDER_DETAIL(1001);
     // A/B tests: rsx_debug.txt is read again every 300 frames (S still only at start-up).
     if (frameNumber % 300 == 0 && !shotStage) {
@@ -2422,8 +2425,8 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             static_cast<u32>(builder.Batches().size()), static_cast<u32>(builder.VertexCount()),
             static_cast<u32>(builder.IndexCount()));
 
-    // The geometry buffer, residents and texture memory are single-buffered: see EnsureGpuIdle.
-    gpuIdle = false;
+    // The geometry buffer, residents and texture memory are single-buffered: see EnsureGpuIdle
+    // (gpuIdle is cleared at the top of Render).
     if (Debug('W')) EnsureGpuIdle(); // A/B: wait for the GPU before retirement (old order)
     HP2_RENDER_DETAIL(1004);
     PrepareResidents(builder.Residents(), builder.MissingResidents());

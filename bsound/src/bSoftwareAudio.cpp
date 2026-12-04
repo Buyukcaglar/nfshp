@@ -14,6 +14,7 @@
 #include "bsound/include/NativeEnvelope.hpp"
 #include "bsound/include/NativeMixKernel.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativePerfTrace.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -47,6 +48,19 @@ uint32_t LittleWord(const uint8_t* bytes,size_t at) noexcept
 {
     return uint32_t{bytes[at]} | uint32_t{bytes[at+1]}<<8 | uint32_t{bytes[at+2]}<<16 | uint32_t{bytes[at+3]}<<24;
 }
+// A stream decode on the pump's thread (perf trace AudioDecode: source 0 music refill chunk,
+// 1 music open, 2 sound stream open; encoded bytes; request kind).
+struct AudioDecodeTrace {
+    uint64_t frame;
+    uint32_t source,bytes,kind;
+    AudioDecodeTrace(uint32_t source,uint64_t bytes,uint32_t kind) noexcept
+        : frame(hp2::perf::GameFrame()),source(source),
+          bytes(static_cast<uint32_t>(std::min<uint64_t>(bytes,0xffffffffu))),kind(kind)
+    { hp2::perf::Record(hp2::perf::Lane::Game,hp2::perf::Event::AudioDecodeBegin,frame,source,this->bytes,kind); }
+    ~AudioDecodeTrace() { hp2::perf::Record(hp2::perf::Lane::Game,hp2::perf::Event::AudioDecodeEnd,frame,source,bytes,kind); }
+    AudioDecodeTrace(const AudioDecodeTrace&)=delete;
+    AudioDecodeTrace& operator=(const AudioDecodeTrace&)=delete;
+};
 constexpr double kMaximumRatio=1024.0;
 // 16-bit PCM to float, bit for bit x*(1.0f/32768.0f), through tables (NativeMixKernel.hpp).
 constexpr const hp2::audio::MixSampleScale& kSampleScale=hp2::audio::kMixSampleScale;
@@ -561,7 +575,11 @@ struct bSound::SoftwareDevice {
     {
         // Decode happens here, outside the lock; the mixer only sees finished buffers.
         while (voice.fileStream && !voice.fileEnd && queuedCount(voice)<3) {
-            auto chunk=[&] { HP2_PROFILE(hp2::kProfileAudioDecode);return voice.fileStream->Read(); }();
+            auto chunk=[&] {
+                HP2_PROFILE(hp2::kProfileAudioDecode);
+                const AudioDecodeTrace trace(0,0,0);
+                return voice.fileStream->Read();
+            }();
             voice.fileEnd=chunk.last;
             submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
         }
@@ -757,6 +775,7 @@ struct bSound::SoftwareDevice {
                 // Music: a bounded file cursor, decoded chunk by chunk on this thread.
                 auto prepared=[&] {
                     HP2_PROFILE(hp2::kProfileAudioDecode);
+                    const AudioDecodeTrace trace(1,operation.streamSize,operation.kind);
                     return hp2::audio::PrepareJukeboxStream(hp2::audio::CaptureStreamDecodeRange(operation));
                 }();
                 auto& chunk=prepared.first;
@@ -768,6 +787,7 @@ struct bSound::SoftwareDevice {
             }
             auto pcm=[&] {
                 HP2_PROFILE(hp2::kProfileAudioDecode);
+                const AudioDecodeTrace trace(2,operation.streamSize,operation.kind);
                 return hp2::audio::DecodeSoundStreamRange(operation);
             }();
             Voice* voice=find(operation);

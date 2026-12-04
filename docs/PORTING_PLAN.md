@@ -1209,6 +1209,24 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       checksums there. Run 130 on the PS3: boot, menus and the attract race as before
       (`desynchronized=0`, 42-60 frames a second). This disc has no Demo recordings
       (`REPLAY\*` is never opened), so the attract mode drives live AI on every port.
+    - Audio pump stalls (run 131, 4 Dec; found in run 117's traces). While driving, the game
+      thread's `PumpAudio` sometimes takes 5-20 ms against a mean of 0.1-0.2 ms (ticket 4063 of
+      run 117: a 16.8 ms pump in a 66 ms frame with no RSX wait). Run 131 (same scenario 11,
+      car 37, seed 20261202, autopilot; three recorder captures) adds trace events 36/37
+      (`AudioDecodeBegin/End`: source 0 music refill, 1 music open, 2 sound stream open; encoded
+      bytes; request kind) around the pump's decodes. Every pump over 13 ms (9 of them, 13-20.5
+      ms) is speech chains (`OPEN_CHAIN`/`APPEND_CHAIN`, kinds 26/27) read whole from the disc
+      and decoded on the game thread by `DecodeSoundStreamRange`: 2-3 clips of 7-43 KB at
+      1.5-9 ms each, so mostly disc access. 13 of 69 pumps over 2 ms are explained that way; the
+      other 56, 2-9.4 ms, hold no decode and are not attributed yet. A fix would decode the
+      speech off the game thread (as the PC does for music), starting each clip up to a frame
+      later: not done, awaiting the owner.
+    - Live `P`/`N` switches (run 131): `gpuIdle` stayed true from the previous frame's wait
+      while that frame's commands were still queued, so a live `P` (drop textures) or `N`
+      (rebind tiles) could skip its wait for the RSX. It is now cleared at the top of `Render`
+      (normal frames unchanged: nothing else before the old reset reads it). Run 131 toggled
+      both mid-race: textures reloaded, tiles unbound and rebound (`result=0`), correct
+      screenshots, no errors.
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.

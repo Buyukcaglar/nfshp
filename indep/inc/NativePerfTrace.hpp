@@ -23,6 +23,7 @@ enum class Event : std::uint32_t {
     HostDiagnosticsBegin = 29, HostDiagnosticsEnd = 30,
     ScreenshotRequested = 31, FlowServiceBegin = 32, FlowServiceEnd = 33,
     ScenePosition = 34, SceneWorkload = 35,
+    AudioDecodeBegin = 36, AudioDecodeEnd = 37,
     RenderBegin = 100, RenderConfig = 101, RenderConfigHigh = 102,
     RenderBuilt = 103, RenderRetired = 104, RenderResourceBytes = 105,
     RenderGpuWaitBegin = 106, RenderGpuWaitEnd = 107, RenderCopyDone = 108,

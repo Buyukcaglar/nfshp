@@ -1,5 +1,10 @@
 # Prompt: continue the NFSHP2 PS3 performance investigation
 
+> **Status 4 Dec 2026:** superseded in part. Hardware captures were authorized and taken (runs
+> 110-131); results, including the 1080p switch, the slow-state classification (RSX fill),
+> recorder cost, audio-pump stalls and the live P/N wait fix, are in `docs/PORTING_PLAN.md`
+> under the PS3 section. Read that first; the text below is the original handoff.
+
 You are continuing an existing investigation in C:\Projects\nfshp2. Read this entire prompt, then verify the checkout and referenced sources before acting. Continue from the completed audit and instrumentation described here. Do not restart the project or implement optimizations.
 
 ## 1. User intent, authorization and immediate task
