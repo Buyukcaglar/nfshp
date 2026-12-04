@@ -1227,6 +1227,18 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       (normal frames unchanged: nothing else before the old reset reads it). Run 131 toggled
       both mid-race: textures reloaded, tiles unbound and rebound (`result=0`), correct
       screenshots, no errors.
+    - Bilinear texels for every texture (runs 132-134, 4 Dec; owner's decision). The sky showed
+      hard texel blocks 6-10 pixels wide at 1080p. Its texture is sampled nearest, as on the
+      PS2, and the GS level of detail (from depth) puts the far sky above level 0, so the
+      minification filter applies even where a texel covers several pixels: bilinear
+      magnification alone left it unchanged (run 133: identical frames with and without). Now
+      `BindTexture` filters texels linearly for minification and magnification, keeping each
+      texture's mip mode (nearest -> linear, nearest-mip-nearest -> linear-mip-nearest,
+      nearest-mip-linear -> linear-mip-linear), like the PC's bilinear/trilinear filters;
+      `rsx_debug` `9` keeps the authored GS MMIN/MMAG. Run 134, paused at the race start: the
+      sky's cloud edges are smooth, road and scenery textures (already authored linear) look
+      the same; 41.2 against 41.3 frames a second, opaque draws 12.9 against 12.8 ms. Run 132
+      (magnification only, dense pause): 19.7 frames a second either way.
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.

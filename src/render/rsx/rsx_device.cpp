@@ -2114,8 +2114,21 @@ RsxDevice::Impl::Texture* RsxDevice::Impl::ResolveTexture(const TextureInfo& tex
 void RsxDevice::Impl::BindTexture(const Texture& texture, bool interfaceFilter)
 {
     ++loopBinds;
-    const u8 minFilter = interfaceFilter ? GCM_TEXTURE_LINEAR : texture.minFilter;
-    EmitTexture(textureUnit, texture.gcm, minFilter, texture.magFilter, texture.wrapS, texture.wrapT);
+    // Texels are filtered bilinearly for every texture (owner's decision, 4 Dec), like the PC's
+    // bilinear/trilinear filters: the PS2's nearest-sampled textures show hard texel blocks at
+    // 1080p, about 2.4 times wider than on the PS2's screen. The sky is the visible case: the GS
+    // level of detail (from depth) puts it above level 0, so it takes the minification filter
+    // even where its texels cover several pixels (runs 132-133). Each texture keeps its authored
+    // mip mode (nearest or blended levels). rsx_debug 9 keeps the authored GS MMIN/MMAG.
+    const bool authored = Debug('9');
+    u8 minFilter = interfaceFilter ? GCM_TEXTURE_LINEAR : texture.minFilter;
+    if (!authored) {
+        if (minFilter == GCM_TEXTURE_NEAREST) minFilter = GCM_TEXTURE_LINEAR;
+        else if (minFilter == GCM_TEXTURE_NEAREST_MIPMAP_NEAREST) minFilter = GCM_TEXTURE_LINEAR_MIPMAP_NEAREST;
+        else if (minFilter == GCM_TEXTURE_NEAREST_MIPMAP_LINEAR) minFilter = GCM_TEXTURE_LINEAR_MIPMAP_LINEAR;
+    }
+    const u8 magFilter = authored ? texture.magFilter : GCM_TEXTURE_LINEAR;
+    EmitTexture(textureUnit, texture.gcm, minFilter, magFilter, texture.wrapS, texture.wrapT);
 }
 
 void RsxDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing)
