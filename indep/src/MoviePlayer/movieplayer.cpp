@@ -6,9 +6,11 @@
 #include "indep/inc/Texture.hpp"
 #include "indep/inc/Timer.hpp"
 #include "bware/inc/bWare.hpp"
+#include "indep/inc/NativeProfile.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -167,7 +169,26 @@ int MoviePlayer::InitFile(const char* filename) {
     auto& s=*storage_;
     if (!filename)return 0;
     const std::string requested(filename); // May alias this owner's saved name.
+    // Bring-up (run 129): how long each part of a movie's (re)start takes on the game thread.
+    const auto started=std::chrono::steady_clock::now();
+    auto mark=started;
+    double stages[4]{};
+    const auto stage=[&](int i) {
+        const auto now=std::chrono::steady_clock::now();
+        stages[i]=std::chrono::duration<double,std::milli>(now-mark).count();mark=now;
+    };
+    struct OpenLog {
+        const std::string& name;const double* stages;std::chrono::steady_clock::time_point started;
+        ~OpenLog() {
+            const double total=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-started).count();
+            char detail[320];
+            std::snprintf(detail,sizeof(detail),"file=\"%.200s\" close_ms=%.1f open_ms=%.1f header_ms=%.1f startup_ms=%.1f total_ms=%.1f",
+                name.c_str(),stages[0],stages[1],stages[2],stages[3],total);
+            ::hp2::platform::RecordSessionEvent("movie.open",detail);
+        }
+    } openLog{requested,stages,started};
     Close();
+    stage(0);
     s.closing=false;
     s.lastReadFrame=s.clock.realTimeFrames;
     s.currentTime=0.0f;s.currentFrame=0;
@@ -175,9 +196,11 @@ int MoviePlayer::InitFile(const char* filename) {
     const auto physical=s.resources.TryOpenPhysical(requested);
     if (!physical || physical->expanded)return 0;
     s.file=physical->range;
+    stage(1);
     if (s.file.Size()<4096)return 0;
     alignas(32) std::array<std::uint8_t,4096> header{};
     s.file.Read(0,header.data(),header.size());
+    stage(2);
     if (!ExtractVideoHeader(header.data(),header.size()))return 0;
     s.fps=static_cast<float>(static_cast<double>(s.video.rate)/static_cast<double>(s.video.scale));
     s.frameTime=frameInterval(s.fps);
@@ -196,6 +219,7 @@ int MoviePlayer::InitFile(const char* filename) {
     s.ring.Init(0x80000,s.withAudio);
     s.ring.StartupBuffer(s.file,s.junkSkip);
     s.ring.SetFrameLimit(s.video.length);
+    stage(3);
     s.firstUpdate=true;
     static constexpr const char* endings[]={"Y","UA","VA","US","VS"};
     for (std::size_t i=0;i<s.textures.size();++i) {
@@ -284,7 +308,10 @@ int MoviePlayer::Update(float elapsed,void* output,std::size_t outputBytes) {
         }
     if (s.firstUpdate)
         s.ring.SetAudioConsumerActive(s.withAudio && s.soundEnabled!=0);
-    s.ring.ReadData(s.file,0x18000);
+    {
+        HP2_PROFILE(kProfileMovieRead);
+        s.ring.ReadData(s.file,0x18000);
+    }
     const float displayRate=gameTimeGetVideoMode(&s.clock)==0 ? 50.0f : bitsFloat(0x426fc28fu);
     if (s.firstUpdate) {
         const bool playAudio=s.withAudio && s.soundEnabled!=0;
@@ -340,14 +367,22 @@ int MoviePlayer::Update(float elapsed,void* output,std::size_t outputBytes) {
         s.input.bmiHeader.biSizeImage=frame->videoBytes;
         s.request.lpSrc=frame->videoData;s.request.lpDst=static_cast<std::uint8_t*>(output);
         s.codec.ConvertImageToRGBA=s.fivePass==0;
-        s.codec.DecompressFrameEx(&s.request,s.ring.ReadableBytes(frame->videoData),outputBytes);
+        {
+            HP2_PROFILE(kProfileMovieDecode);
+            s.codec.DecompressFrameEx(&s.request,s.ring.ReadableBytes(frame->videoData),outputBytes);
+        }
+        HP2_COUNT(kCountMovieFrames,1);
+        if (decoded==1)HP2_COUNT(kCountMovieCatchUp,1);
         ++s.currentFrame;s.lastReadFrame=s.clock.realTimeFrames;
         s.validFrame=true;s.ring.ReleaseFrame();
         if (s.currentFrame>=targetFrame)break;
         // Release before refill: the parser may reuse this exact record's
         // allocation. Audio backpressure and asynchronous read readiness keep
         // their existing owner-thread contracts.
-        if (decoded+1<maximumCatchUpFrames)s.ring.ReadData(s.file,0x18000);
+        if (decoded+1<maximumCatchUpFrames) {
+            HP2_PROFILE(kProfileMovieRead);
+            s.ring.ReadData(s.file,0x18000);
+        }
     }
     const std::array<std::uint8_t*,5> planes{{s.planes.y,s.planes.u,s.planes.v,s.planes.u,s.planes.v}};
     for (std::size_t i=0;i<s.textures.size();++i)

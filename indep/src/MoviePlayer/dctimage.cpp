@@ -1,6 +1,7 @@
 #include "DCTImage.h"
 #include "MV3Codec.h"
 #include "Huffman2.h"
+#include "indep/inc/NativeProfile.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -56,11 +57,11 @@ std::int16_t scaledQuantizer(std::int16_t value, std::int16_t scale) {
 
 std::uint8_t moviePixel(std::int32_t value) {
     const auto& state = movieCodecShared;
-    const auto base = reinterpret_cast<std::uintptr_t>(state.clamp.data());
-    const auto address = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(state.clampZero)) + value;
-    if (address < static_cast<std::int64_t>(base) || address >= static_cast<std::int64_t>(base + state.clamp.size()))
+    const auto* base = state.clamp.data();
+    const auto index = (state.clampZero - base) + static_cast<std::ptrdiff_t>(value);
+    if (static_cast<std::size_t>(index) >= state.clamp.size())
         throw std::out_of_range("MV3 converted pixel exceeds shared clamp storage");
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(address));
+    return base[index];
 }
 
 // Actual source dependency2361D0: pack8x4 tiles in scan order. This is an
@@ -270,24 +271,44 @@ void DCTImage::ToImage32(std::uint8_t* output, std::uint32_t flags) const {
     const std::ptrdiff_t pitch = (flags & 1u) ? -static_cast<std::ptrdiff_t>(state.width) * 4 :
         static_cast<std::ptrdiff_t>(state.width) * 4;
     auto* firstRow = (flags & 1u) ? output + static_cast<std::ptrdiff_t>(state.height - 1) * state.width * 4 : output;
+    // Every index below is luma (0..255) plus a chroma term of at most 227 in magnitude
+    // (v * 359 / 256, (u * -88 - v * 183) / 256, u * 454 / 256 with u, v in -128..127): inside
+    // the clamp table whenever clampZero leaves 256 entries below and 512 from it, which is
+    // tested once per frame instead of per channel (PS3 run 128). Same entries, same bytes.
+    const auto* clampBase = movieCodecShared.clamp.data();
+    const auto zeroAt = movieCodecShared.clampZero - clampBase;
+    const bool tableHolds = zeroAt >= 256 && zeroAt + 512 <= static_cast<std::ptrdiff_t>(movieCodecShared.clamp.size());
+    const auto* clampZero = clampBase + zeroAt;
     std::size_t chroma = 0;
     for (std::int32_t y = 0; y < state.height; y += 2) {
         auto* top = firstRow;
+        const auto* luma = frame.y + static_cast<std::size_t>(y) * state.width;
         for (std::int32_t x = 0; x < state.width; x += 2, ++chroma) {
             const auto v = static_cast<std::int32_t>(frame.v[chroma]) - 128;
             const auto u = static_cast<std::int32_t>(frame.u[chroma]) - 128;
             const auto first = v * 359 / 256;
             const auto second = (u * -88 - v * 183) / 256;
             const auto third = u * 454 / 256;
-            const auto store = [&](std::uint8_t* pixel, std::uint8_t luma) {
-                pixel[3] = 255;
-                pixel[0] = moviePixel(static_cast<std::int32_t>(luma) + first);
-                pixel[1] = moviePixel(static_cast<std::int32_t>(luma) + second);
-                pixel[2] = moviePixel(static_cast<std::int32_t>(luma) + third);
-            };
-            const auto offset = static_cast<std::size_t>(y) * state.width + x;
-            store(top, frame.y[offset]); store(top + 4, frame.y[offset + 1]);
-            store(top + pitch, frame.y[offset + state.width]); store(top + pitch + 4, frame.y[offset + state.width + 1]);
+            if (tableHolds) {
+                const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
+                    const auto* at = clampZero + sample;
+                    pixel[0] = at[first];
+                    pixel[1] = at[second];
+                    pixel[2] = at[third];
+                    pixel[3] = 255;
+                };
+                store(top, luma[x]); store(top + 4, luma[x + 1]);
+                store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
+            } else {
+                const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
+                    pixel[3] = 255;
+                    pixel[0] = moviePixel(static_cast<std::int32_t>(sample) + first);
+                    pixel[1] = moviePixel(static_cast<std::int32_t>(sample) + second);
+                    pixel[2] = moviePixel(static_cast<std::int32_t>(sample) + third);
+                };
+                store(top, luma[x]); store(top + 4, luma[x + 1]);
+                store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
+            }
             top += 8;
         }
         firstRow += pitch * 2;
@@ -426,7 +447,10 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
     Huffman huffman;
     huffman.InitDecompress(state.encoded + huffmanAt, state.encodedBytes - huffmanAt);
     const auto frame = state.View(state.current);
-    if (!intra) huffman.Decompress(reinterpret_cast<std::int16_t*>(frame.blockData), static_cast<std::uint32_t>(motionCount * 2));
+    if (!intra) {
+        HP2_PROFILE(kProfileMovieHuffman);
+        huffman.Decompress(reinterpret_cast<std::int16_t*>(frame.blockData), static_cast<std::uint32_t>(motionCount * 2));
+    }
     std::size_t kindIndex = 0, frameBlock = 0, motionIndex = 0;
     const auto blockKind = [&](std::size_t index) {
         if (index / 4 >= kindBytes) throw std::out_of_range("MV3 block kind exceeds retained kind stream");
@@ -441,7 +465,11 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
         const auto codedBlocks = intra ? static_cast<std::uint32_t>(state.width / 16) : huffman.GetBits(8);
         if (coefficientCount > state.coefficientCount || codedBlocks > static_cast<std::uint32_t>(state.width / 16))
             throw std::out_of_range("MV3 Huffman row exceeds owned coefficient workspace");
-        huffman.Decompress(state.coefficients.get(), coefficientCount);
+        {
+            HP2_PROFILE(kProfileMovieHuffman);
+            huffman.Decompress(state.coefficients.get(), coefficientCount);
+        }
+        HP2_PROFILE(kProfileMovieBlocks);
         std::size_t coefficientAt = 0, predictionKind = kindIndex;
         std::array<std::int16_t, 3> predictor{};
         for (std::uint32_t block = 0; block < codedBlocks; ++block) for (unsigned planeBlock = 0; planeBlock < 6; ++planeBlock) {

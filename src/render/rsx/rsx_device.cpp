@@ -118,10 +118,23 @@ std::uint32_t ReadU32(const std::uint8_t* bytes)
         (static_cast<std::uint32_t>(bytes[2]) << 16) | (static_cast<std::uint32_t>(bytes[3]) << 24);
 }
 
+// A content hash for texture change detection (equal storage, equal hash; only ever compared
+// with an earlier value of itself). Eight bytes a step in four independent lanes: the bytewise
+// FNV-1a this replaces took about 2 ms for each movie frame on the PPU (run 128).
 std::uint64_t Fnv1a64(const std::uint8_t* bytes, std::size_t size, std::uint64_t hash)
 {
-    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
-    return hash;
+    constexpr std::uint64_t prime = 1099511628211ull;
+    std::uint64_t lane[4] = {hash, hash ^ 0x9e3779b97f4a7c15ull, hash ^ 0xc2b2ae3d27d4eb4full, hash ^ 0x165667b19e3779f9ull};
+    std::size_t i = 0;
+    for (; i + 32 <= size; i += 32)
+        for (int k = 0; k < 4; ++k) {
+            std::uint64_t word;
+            std::memcpy(&word, bytes + i + 8 * k, 8);
+            lane[k] = (lane[k] ^ word) * prime;
+        }
+    hash = ((lane[0] * prime ^ lane[1]) * prime ^ lane[2]) * prime ^ lane[3];
+    for (; i < size; ++i) hash = (hash ^ bytes[i]) * prime;
+    return (hash ^ size) * prime;
 }
 
 u16 GcmFactor(BlendFactor factor, BlendAlphaSource source)
@@ -398,6 +411,10 @@ struct RsxDevice::Impl {
         std::uint64_t contentHash{};
         bool immutable{};
         std::uint8_t* memory{};
+        // Textures whose content changes while in use (movies): a second block of the same
+        // size. Each new picture goes to the block the frame on the RSX does not read, so the
+        // upload need not wait for it (run 129). Freed with memory, counted in textureBytes.
+        std::uint8_t* spare{};
         unsigned bytes{};
         gcmTexture gcm{};
         u8 minFilter{GCM_TEXTURE_NEAREST}, magFilter{GCM_TEXTURE_NEAREST};
@@ -582,6 +599,8 @@ struct RsxDevice::Impl {
     DrawListBuilder builder{true}; // second PPU hardware thread builds half of each frame
     bool builderConfigured{};
     std::uint64_t frameNumber{};
+    unsigned plainChecks = 8;          // Upload: plain-path uploads still compared with the general path
+    std::uint32_t alternateUploads{}; // uploads into a texture's other block, without a GPU wait
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{},
         missingTextures{};
     double buildMs{}, uploadMs{}, submitMs{}, frameMs{}, waitMs{};
@@ -704,7 +723,8 @@ struct RsxDevice::Impl {
     std::array<Offscreen, 15> offscreen;
     bool EnsureOffscreen(int id, int targetWidth, int targetHeight);
     void Flip();
-    bool Upload(const TextureInfo& texture, Texture& entry);
+    bool Upload(const TextureInfo& texture, Texture& entry, bool alternate);
+    void FreeTexture(Texture& entry); // its blocks (memory and spare); the GPU must be idle
     void DropTextures();
     void Evict(unsigned needed);
     Texture* ResolveTexture(const TextureInfo& texture);
@@ -1403,8 +1423,7 @@ void RsxDevice::Impl::Shutdown()
         gcmSetWaitFlip(context);
         rsxFinish(context, 1);
     }
-    for (auto& entry : textures)
-        if (entry.second.memory) rsxFree(entry.second.memory);
+    for (auto& entry : textures) FreeTexture(entry.second);
     textures.clear();
     if (white.memory) rsxFree(white.memory);
     white.memory = nullptr;
@@ -1593,21 +1612,30 @@ void RsxDevice::Impl::Evict(unsigned needed)
     unsigned freed = 0;
     for (const auto& victim : order) {
         auto it = textures.find(victim.second);
-        if (traceOn) traceEvictedBytes += it->second.bytes;
-        rsxFree(it->second.memory);
-        textureBytes -= it->second.bytes;
-        freed += it->second.bytes;
+        const unsigned blocks = it->second.bytes * (it->second.spare ? 2u : 1u);
+        if (traceOn) traceEvictedBytes += blocks;
+        FreeTexture(it->second);
+        freed += blocks;
         textures.erase(it);
         ++evictionsThisPeriod;
         if (freed >= needed * 2) break;
     }
 }
 
+void RsxDevice::Impl::FreeTexture(Texture& entry)
+{
+    for (auto** block : {&entry.memory, &entry.spare})
+        if (*block) {
+            rsxFree(*block);
+            textureBytes -= entry.bytes;
+            *block = nullptr;
+        }
+}
+
 void RsxDevice::Impl::DropTextures()
 {
     EnsureGpuIdle();
-    for (auto& entry : textures)
-        if (entry.second.memory) rsxFree(entry.second.memory);
+    for (auto& entry : textures) FreeTexture(entry.second);
     textures.clear();
     textureBytes = 0;
 }
@@ -1808,9 +1836,8 @@ void RsxDevice::Impl::ReadGpuTiming()
     log("rsx.zpass", line);
 }
 
-bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
+bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry, bool alternate)
 {
-    EnsureGpuIdle(); // frees, evicts and writes texture memory
     const auto* wire = texture.descriptor->authoredRecord;
     const auto baseBytes = static_cast<std::size_t>(ReadU32(wire + 0x44));
     // The authored mip chain (descriptor 0x6E: levels - 1), as the PC renderer uploads it
@@ -1820,12 +1847,29 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     const unsigned authoredLevels = linearTextures ? 1u : std::min(static_cast<unsigned>(wire[0x6e]) + 1u, 7u);
     std::array<std::vector<std::uint8_t>, 7> rgba;
     std::uint32_t textureWidth{}, textureHeight{};
-    rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, textureWidth, textureHeight, true);
+    // Plain 32-bit textures of one level (PSMCT32/24: the menus' movie frame, uploaded again for
+    // each new movie picture, run 128) are converted straight into the upload layout below: the
+    // texels DecodeTextureMipRgba would return (its repeated padding included), without its
+    // per-texel division, the intermediate copy and the second pass. Anything else, or a
+    // descriptor that the general path would refuse, takes the general path.
+    const auto psm = wire[0x4a];
+    const std::uint32_t plainWidth = static_cast<std::uint32_t>(wire[0x24]) | (static_cast<std::uint32_t>(wire[0x25]) << 8);
+    const std::uint32_t plainHeight = static_cast<std::uint32_t>(wire[0x26]) | (static_cast<std::uint32_t>(wire[0x27]) << 8);
+    const bool plain = (psm == 0 || psm == 1) && authoredLevels == 1 && wire[0x48] <= 12 && wire[0x49] <= 12 &&
+        plainWidth && plainHeight && plainWidth <= (1u << wire[0x48]) && plainHeight <= (1u << wire[0x49]) &&
+        static_cast<std::size_t>(plainWidth) * plainHeight * 4 <= baseBytes && baseBytes <= texture.pixels.size &&
+        !Debug('7');
+    if (plain) {
+        textureWidth = 1u << wire[0x48];
+        textureHeight = 1u << wire[0x49];
+    } else {
+        rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, textureWidth, textureHeight, true);
+    }
     if (!textureWidth || !textureHeight || textureWidth > 4096 || textureHeight > 4096 ||
-        rgba[0].size() < static_cast<std::size_t>(textureWidth) * textureHeight * 4)
+        (!plain && rgba[0].size() < static_cast<std::size_t>(textureWidth) * textureHeight * 4))
         return false;
     unsigned levels = 1;
-    for (std::size_t sourceOffset = baseBytes; levels < authoredLevels; ++levels) {
+    for (std::size_t sourceOffset = baseBytes; !plain && levels < authoredLevels; ++levels) {
         const auto bytes = baseBytes >> (2u * levels);
         std::uint32_t w{}, h{};
         try {
@@ -1853,13 +1897,25 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
         levelOffset[level] = bytes; // swizzled levels follow each other unpadded
         bytes += swizzled ? (textureWidth >> level) * (textureHeight >> level) * 4u : pitch * textureHeight;
     }
+    // A texture whose content changes (alternate: not published read-only) and keeps its size
+    // takes its other block: the frame on the RSX reads only the block it was encoded with, and
+    // the frame before that one has finished (this thread waited for it before encoding the
+    // previous frame). Its first change allocates that block. rsx_debug 8: wait instead.
+    alternate = alternate && entry.memory && entry.bytes == bytes && !Debug('8');
+    if (alternate && !entry.spare && textureBytes + bytes <= kTextureBudget) {
+        entry.spare = static_cast<std::uint8_t*>(rsxMemalign(128, bytes));
+        CheckAllocation(entry.spare, bytes);
+        if (entry.spare) textureBytes += bytes;
+    }
+    if (alternate && entry.spare) {
+        std::swap(entry.memory, entry.spare);
+        ++alternateUploads;
+    } else {
+        EnsureGpuIdle(); // frees, evicts and writes texture memory
+    }
     if (entry.bytes != bytes || !entry.memory) {
-        if (entry.memory) {
-            rsxFree(entry.memory);
-            textureBytes -= entry.bytes;
-            entry.memory = nullptr;
-            entry.bytes = 0;
-        }
+        FreeTexture(entry);
+        entry.bytes = 0;
         if (textureBytes + bytes > kTextureBudget) Evict(bytes);
         entry.memory = static_cast<std::uint8_t*>(rsxMemalign(128, bytes));
         CheckAllocation(entry.memory, bytes);
@@ -1896,6 +1952,55 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
         }
         auto* base = textureStaging.data() + levelOffset[level];
         if (level == 0) entry.minAlpha = 255;
+        if (plain) {
+            static_assert(__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__, "texel words are stored as A, R, G, B bytes");
+            const auto* source = texture.pixels.Data();
+            const bool repeatS = plainWidth < w && (wire[0x4c] & 1u) != 0;
+            const bool repeatT = plainHeight < h && (wire[0x4c] & 2u) != 0;
+            const std::uint32_t opaque = psm == 1 ? 0x80000000u : 0u;
+            std::uint32_t minimum = 255;
+            std::size_t zero = 0;
+            for (std::uint32_t row = 0; row < h; ++row) {
+                const bool rowEmpty = row >= plainHeight && !repeatT;
+                const auto* in = source + static_cast<std::size_t>(row < plainHeight ? row : row % plainHeight) * plainWidth * 4;
+                for (std::uint32_t x = 0; x < w; ++x) {
+                    std::uint32_t texel = 0; // A, R, G, B
+                    if (!rowEmpty && (x < plainWidth || repeatS)) {
+                        std::uint32_t rgbaWord; // R, G, B, A
+                        std::memcpy(&rgbaWord, in + static_cast<std::size_t>(x < plainWidth ? x : x % plainWidth) * 4, 4);
+                        texel = psm == 1 ? (rgbaWord >> 8) | opaque : (rgbaWord >> 8) | (rgbaWord << 24);
+                    }
+                    const std::uint32_t alpha = texel >> 24;
+                    if (alpha < minimum) minimum = alpha;
+                    zero += alpha == 0;
+                    const auto at = swizzled ? static_cast<std::size_t>(swizzleX[x] | swizzleY[row]) * 4
+                                             : static_cast<std::size_t>(row) * pitch + x * 4;
+                    std::memcpy(base + at, &texel, 4);
+                }
+            }
+            entry.minAlpha = static_cast<u8>(minimum);
+            entry.zeroAlphaShare = static_cast<float>(zero) / (static_cast<float>(w) * h);
+            if (plainChecks) {
+                // Bring-up: the first uploads compare every texel with the general path's.
+                --plainChecks;
+                std::uint32_t checkWidth{}, checkHeight{};
+                const auto expected = DecodeTextureMipRgba(texture, 0, 0, baseBytes, checkWidth, checkHeight, true);
+                std::size_t differing = 0;
+                for (std::uint32_t row = 0; row < h && checkWidth == w && checkHeight == h; ++row)
+                    for (std::uint32_t x = 0; x < w; ++x) {
+                        const auto* in = expected.data() + (static_cast<std::size_t>(row) * w + x) * 4;
+                        const auto* out = base + (swizzled ? static_cast<std::size_t>(swizzleX[x] | swizzleY[row]) * 4
+                                                           : static_cast<std::size_t>(row) * pitch + x * 4);
+                        differing += out[0] != in[3] || out[1] != in[0] || out[2] != in[1] || out[3] != in[2];
+                    }
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), "texture=%p psm=%u size=%ux%u authored=%ux%u differing_texels=%zu shape=%d",
+                    static_cast<const void*>(&texture), psm, w, h, plainWidth, plainHeight, differing,
+                    checkWidth == w && checkHeight == h ? 1 : 0);
+                log("rsx.plain_check", detail);
+            }
+            continue;
+        }
         for (std::uint32_t row = 0; row < h; ++row) {
             const auto* in = rgba[level].data() + static_cast<std::size_t>(row) * w * 4;
             for (std::uint32_t x = 0; x < w; ++x, in += 4) {
@@ -1911,7 +2016,7 @@ bool RsxDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
         }
     }
     std::memcpy(entry.memory, textureStaging.data(), bytes);
-    {
+    if (!plain) {
         std::size_t zero = 0;
         for (std::size_t k = 3; k < static_cast<std::size_t>(textureWidth) * textureHeight * 4; k += 4) zero += rgba[0][k] == 0;
         entry.zeroAlphaShare = static_cast<float>(zero) / (static_cast<float>(textureWidth) * textureHeight);
@@ -1984,11 +2089,9 @@ RsxDevice::Impl::Texture* RsxDevice::Impl::ResolveTexture(const TextureInfo& tex
         log("rsx.reupload", detail);
     }
     if (!valid) {
-        if (!Upload(texture, entry)) {
-            if (entry.memory) {
-                rsxFree(entry.memory);
-                textureBytes -= entry.bytes;
-            }
+        if (!Upload(texture, entry, !immutable)) {
+            EnsureGpuIdle();
+            FreeTexture(entry);
             textures.erase(key);
             return nullptr;
         }
@@ -3702,7 +3805,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             "resident_drawn=%u resident_uploads=%u resident_resets=%u resident_kb=%u lit_vertices=%u reflection_vertices=%u "
             "resident_transforms=%u resident_lightings=%u resident_mergeable=%u bounds_checks=%u bounds_mismatches=%u "
             "resident_triangles=%u fragment_draws=%u/%u/%u/%u particle_draws=%u general_modes=%s shown=%u vblanks=%u "
-            "zcull=%u/%u fxaa=%u half_particles=%llu/%llu/%llu half_reject=%llu/%llu/%llu/%llu/%llu/%llu half_small=%llu alpha_noop=%llu alpha_keep=%llu/%llu/%llu/%llu/%llu/%llu prepass=%llu/%llu prepass_skip=%llu/%llu/%llu/%llu/%llu prepass_stop=%llu/%llu/%llu/%llu",
+            "zcull=%u/%u fxaa=%u half_particles=%llu/%llu/%llu half_reject=%llu/%llu/%llu/%llu/%llu/%llu half_small=%llu alpha_noop=%llu alpha_keep=%llu/%llu/%llu/%llu/%llu/%llu prepass=%llu/%llu prepass_skip=%llu/%llu/%llu/%llu/%llu prepass_stop=%llu/%llu/%llu/%llu alternate_uploads=%u",
             static_cast<unsigned long long>(frameNumber), frameMs / n, buildMs / n, uploadMs / n,
             submitMs / n, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
             skippedBlends, missingTextures, overflow, static_cast<unsigned>(textures.size()), mipmapped, textureBytes / 1024, uploadsThisPeriod,
@@ -3731,7 +3834,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
             static_cast<unsigned long long>(prepassSkips[2]), static_cast<unsigned long long>(prepassSkips[3]),
             static_cast<unsigned long long>(prepassSkips[4]), static_cast<unsigned long long>(prepassStops[0]),
             static_cast<unsigned long long>(prepassStops[1]), static_cast<unsigned long long>(prepassStops[2]),
-            static_cast<unsigned long long>(prepassStops[3]));
+            static_cast<unsigned long long>(prepassStops[3]), alternateUploads);
         periodFlips = flips;
         periodBlanks = blanks;
         log("rsx.stats", detail);
@@ -3768,6 +3871,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         buildMs = uploadMs = submitMs = frameMs = waitMs = 0;
         periodFrames = 0;
         periodStart = end;
+        alternateUploads = 0;
         uploadsThisPeriod = evictionsThisPeriod = skippedSamples = skippedBlends = missingTextures = overflow = 0;
         reuploadLogs = 8;
         residentDrawn = residentUploads = residentResets = residentMergeable = 0;

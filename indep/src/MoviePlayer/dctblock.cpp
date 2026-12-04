@@ -12,22 +12,26 @@ namespace {
 
 // R5900 integer butterflies wrap32-bit additions/products and perform signed
 // shifts. Express those operations directly without host signed-overflow UB.
-std::int32_t signedWord(std::uint32_t word) noexcept {
-    return word <= 0x7fffffffu ? static_cast<std::int32_t>(word) :
-        -1 - static_cast<std::int32_t>(~word);
+// GCC converts an out-of-range unsigned value to int32 modulo 2^32 and shifts negative values
+// arithmetically (documented implementation-defined behaviour), so the plain operations below
+// are the R5900's wrapped arithmetic exactly, without the branches the portable spellings
+// cost on the PPU (run 129). Checked here, in the compiler that builds every port.
+static_assert(static_cast<std::int32_t>(0xffffffffu) == -1 && (-5 >> 1) == -3 && (-1 >> 8) == -1,
+    "MV3 transforms need modular conversion and arithmetic shifts");
+inline std::int32_t signedWord(std::uint32_t word) noexcept {
+    return static_cast<std::int32_t>(word);
 }
-std::int32_t sum(std::int32_t left, std::int32_t right) noexcept {
+inline std::int32_t sum(std::int32_t left, std::int32_t right) noexcept {
     return signedWord(static_cast<std::uint32_t>(left) + static_cast<std::uint32_t>(right));
 }
-std::int32_t difference(std::int32_t left, std::int32_t right) noexcept {
+inline std::int32_t difference(std::int32_t left, std::int32_t right) noexcept {
     return signedWord(static_cast<std::uint32_t>(left) - static_cast<std::uint32_t>(right));
 }
-std::int32_t product(std::int32_t left, std::int32_t right) noexcept {
+inline std::int32_t product(std::int32_t left, std::int32_t right) noexcept {
     return signedWord(static_cast<std::uint32_t>(left) * static_cast<std::uint32_t>(right));
 }
-std::int32_t shifted(std::int32_t value, unsigned amount) noexcept {
-    return value >= 0 ? static_cast<std::int32_t>(static_cast<std::uint32_t>(value) >> amount) :
-        -1 - static_cast<std::int32_t>((~static_cast<std::uint32_t>(value)) >> amount);
+inline std::int32_t shifted(std::int32_t value, unsigned amount) noexcept {
+    return value >> amount;
 }
 
 // Exactly the two-frequency butterfly used in both passes of IDCT4/Add4.
@@ -46,15 +50,14 @@ std::array<std::int32_t, 8> twoFrequencies(std::int32_t dc, std::int32_t ac) noe
 std::uint8_t clipped(std::int32_t value, bool centered) {
     // Both pointers borrow the SAME actual768-byte Codec-owned clamp array.
     // This is an inlined source table lookup, not a second clipping owner.
+    // One unsigned index test replaces the 64-bit address arithmetic (PS3 run 128: the
+    // movie decode's per-pixel cost); the same entries are read, the same values thrown.
     const auto& state = movieCodecShared;
-    const auto base = reinterpret_cast<std::uintptr_t>(state.clamp.data());
-    const auto zero = reinterpret_cast<std::uintptr_t>(
-        centered ? state.dctClampZero : state.clampZero);
-    const auto address = static_cast<std::int64_t>(zero) + value;
-    if (address < static_cast<std::int64_t>(base) ||
-        address >= static_cast<std::int64_t>(base + state.clamp.size()))
+    const auto* base = state.clamp.data();
+    const auto index = ((centered ? state.dctClampZero : state.clampZero) - base) + static_cast<std::ptrdiff_t>(value);
+    if (static_cast<std::size_t>(index) >= state.clamp.size())
         throw std::out_of_range("MV3 IDCT sample exceeds authored clamp storage");
-    return *reinterpret_cast<const std::uint8_t*>(static_cast<std::uintptr_t>(address));
+    return base[index];
 }
 
 void requireBlock(const std::int16_t* coefficients, const std::int16_t* quantizer,

@@ -165,6 +165,10 @@ enum ProfileSection : int {
     kProfileReleaseLate,
     kProfileDrawListMerge,    // joining the draw list's two halves
     kProfileDrawListDigest,   // waiting for the SPUs after both halves (run 88)
+    kProfileMovieDecode,      // movie frames decoded (MV3), inside menus_cam
+    kProfileMovieRead,        // movie ring refills between decoded frames
+    kProfileMovieHuffman,     // MV3 coefficient and vector decode (inside mv_decode)
+    kProfileMovieBlocks,      // MV3 DC prediction, motion copies and inverse transforms (inside mv_decode)
     kProfileSectionCount
 };
 
@@ -179,6 +183,7 @@ inline const char* const kProfileSectionNames[kProfileSectionCount] = {
     "fx_jobs", "fx_attach", "model", "car_tex", "car_light", "car_flare", "car_shadow", "car_damage",
     "audio_decode", "audio_lock", "fx_spawn", "audio_refill", "audio_observe", "model_vis", "model_cap", "present",
     "scn_walk", "scn_prep", "scn_cap", "release", "model_pose", "release_late", "dl_merge", "dl_digest",
+    "mv_decode", "mv_read", "mv_huff", "mv_blocks",
 };
 
 // Per-frame event counts beside the sections (profile.counts: mean and largest per frame).
@@ -233,6 +238,8 @@ enum ProfileCount : int {
     kCountDigestTicksUi, kCountDigestTicksParticle, kCountDigestTicksWorldStrip, kCountDigestTicksWorldPolygon,
     kCountDigestTicksSolid, kCountDigestTicksOther,
     kCountDigestGeneralState, kCountDigestGeneralRaster, kCountDigestGeneralEmit, // the general path's parts
+    kCountMovieFrames,        // movie frames decoded
+    kCountMovieCatchUp,       // movie updates that decoded more than one frame
     kCountCount
 };
 
@@ -246,7 +253,7 @@ inline const char* const kProfileCountNames[kCountCount] = {
     "dgp_head", "dgp_size", "dgp_data", "dgp_wire", "dgp_tail", "dgp_strip", "dgp_particle", "dgp_polygon",
     "dg_state", "dg_raster", "dg_shared", "dg_emit", "dg_loop", "dg_general", "dg_gcmds", "dg_wait",
     "dgk_ui", "dgk_particle", "dgk_wstrip", "dgk_wpoly", "dgk_solid", "dgk_other",
-    "dgg_state", "dgg_raster", "dgg_emit",
+    "dgg_state", "dgg_raster", "dgg_emit", "mv_frames", "mv_catchup",
 };
 
 } // namespace hp2

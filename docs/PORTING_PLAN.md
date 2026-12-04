@@ -1156,6 +1156,31 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       step (compressed or 16-bit textures, fog folded into the draws, a lower resolution)
       would move. `tools/ps3/race.py` presses each menu button up to 10 times now: webMAN's
       virtual pad ignored Start for a minute after two launches (runs 120 and 123).
+    - Menu movies (runs 128-129, owner report of menus dipping to about 4 frames a second, 4 Dec).
+      The menu backgrounds are the authored movies (MV3 AVIs, 512x256 intros, 256x384 menu loops),
+      not real-time scenes. Run 128 (build 71108a2 plus timers): 9-15 frames a second in the
+      intro and 5-25 in the main menu, single frames up to 3.2 s. The decode took about 25 ms a
+      movie frame on the game thread (`mv_decode`/`mv_huff`/`mv_blocks` in profile.ms), so a
+      30 frames-a-second movie needed two decodes a displayed frame and fell further behind
+      (`mv_frames` up to 40 in one frame); the frame's RGBA copy then went through the general
+      texture decoder (a division per texel) and waited for the RSX before each upload (7 ms).
+      Changes, all with the same pixels: the clamp lookups test one unsigned index instead of
+      64-bit address bounds, the RGBA conversion checks the table's extent once per frame, the
+      transform's wrap/shift helpers are plain GCC operations (modular conversion, arithmetic
+      shift; static_assert), plain one-level 32-bit textures are converted straight into the
+      upload layout (`rsx_debug` `7`: the general path), the content hash takes eight bytes a
+      step, and a texture whose content changes gets a second block so a new picture goes to the
+      block the RSX is not reading (`rsx_debug` `8`: wait instead; `alternate_uploads=`).
+      Checks: a PC harness decoding every frame of the three movies (the intro, the logo, the main
+      menu loop; 3,505 frames) gives the same Y/U/V planes and RGBA bytes before and after
+      (hashes d5c8baaf.../7099e621.../f9dc966f...), 1.3-2.1 to 0.6-1.2 ms a frame on the PC; on
+      the console the first eight plain uploads are compared texel by texel with the general
+      path (`rsx.plain_check differing_texels=0`). Run 129: intro 59-60, main menu 60 (RSX frame
+      16.7 ms, `alternate_uploads=150` per 300 frames), Hot Pursuit, World Racing and Options
+      54-60, the starting grid 55-60, the help overlay 54-56 (the RSX's 29 blended UI draws, 16.9
+      ms at 1080p). A movie's loop restart takes 30-35 ms (`movie.open`: mostly the ring's first
+      504 KB read), one late frame. The game's FPS counter drops for a few seconds after each
+      test screenshot (the BMP write stalls the game about 1.5 s): not a game stall.
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.
