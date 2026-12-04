@@ -1,0 +1,8 @@
+{
+  "library": "Mbed TLS",
+  "version": "3.6.8",
+  "source": "https://github.com/Mbed-TLS/mbedtls/releases (the copy the NFS3 port fetches with tools/fetch_deps.py)",
+  "license": "Apache-2.0 OR GPL-2.0-or-later (LICENSE)",
+  "files_unmodified": true,
+  "subset": "include/ and library/ only; configured by indep/src/net/tls_config.h (TLS 1.2 client)"
+}
