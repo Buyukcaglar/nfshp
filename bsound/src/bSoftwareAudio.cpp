@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -60,6 +62,75 @@ struct AudioDecodeTrace {
     ~AudioDecodeTrace() { hp2::perf::Record(hp2::perf::Lane::Game,hp2::perf::Event::AudioDecodeEnd,frame,source,bytes,kind); }
     AudioDecodeTrace(const AudioDecodeTrace&)=delete;
     AudioDecodeTrace& operator=(const AudioDecodeTrace&)=delete;
+};
+// Speech chain clips (OPEN_CHAIN/APPEND_CHAIN) read and decoded off the game thread. Each
+// clip is read whole from the disc and decoded, 1.5-9 ms; two or three in one pump made the
+// 13-20 ms hitches of run 131. The pump captures the clip's immutable file range, the worker
+// decodes it, and a later pump applies the PCM; until then the request is Blocked, which
+// holds back only the requests of the same voice. A clip so starts a frame or two later.
+// The simulation never reads audio state (headless races, with audio off, agree with the
+// PS3's), so this changes nothing but the sound.
+// One worker for the device's life: on the PS3 a thread or future per clip takes kernel
+// objects that PSL1GHT never releases (see FileIoRuntime in bFile.cpp).
+class SpeechDecoder {
+public:
+    struct Job {
+        hp2::audio::NativeStreamDecodeRange range;
+        hp2::audio::PcmWave pcm;
+        std::exception_ptr failure;
+        bool done{}; // guarded by SpeechDecoder::mutex_
+    };
+    SpeechDecoder():worker_([this] {Run();}) {}
+    ~SpeechDecoder()
+    {
+        {std::lock_guard<std::mutex> guard(mutex_);stop_=true;}
+        work_.notify_all();
+        worker_.join();
+    }
+    SpeechDecoder(const SpeechDecoder&)=delete;
+    SpeechDecoder& operator=(const SpeechDecoder&)=delete;
+    // nullptr: no job for this request yet.
+    std::shared_ptr<Job> Find(uint64_t sequence)
+    {
+        const auto found=jobs_.find(sequence);
+        return found==jobs_.end()?nullptr:found->second;
+    }
+    void Start(uint64_t sequence,hp2::audio::NativeStreamDecodeRange range)
+    {
+        auto job=std::make_shared<Job>();job->range=std::move(range);
+        jobs_[sequence]=job;
+        {std::lock_guard<std::mutex> guard(mutex_);queue_.push_back(std::move(job));}
+        work_.notify_one();
+    }
+    bool Done(const Job& job)
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return job.done;
+    }
+    // The request is applied or cancelled: forget its job (a running decode finishes into it).
+    void Forget(uint64_t sequence) {jobs_.erase(sequence);}
+private:
+    void Run()
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            work_.wait(lock,[this] {return stop_ || !queue_.empty();});
+            if (stop_)return;
+            const auto job=std::move(queue_.front());queue_.pop_front();
+            lock.unlock();
+            hp2::audio::PcmWave pcm;std::exception_ptr failure;
+            try {pcm=hp2::audio::DecodeStreamRangeSnapshot(job->range);}
+            catch (...) {failure=std::current_exception();}
+            lock.lock();
+            job->pcm=std::move(pcm);job->failure=failure;job->done=true;
+        }
+    }
+    std::map<uint64_t,std::shared_ptr<Job>> jobs_; // pump thread only
+    std::mutex mutex_;
+    std::condition_variable work_;
+    std::deque<std::shared_ptr<Job>> queue_;       // guarded by mutex_
+    bool stop_{};                                  // guarded by mutex_
+    std::thread worker_;                           // last: starts after the fields above
 };
 constexpr double kMaximumRatio=1024.0;
 // 16-bit PCM to float, bit for bit x*(1.0f/32768.0f), through tables (NativeMixKernel.hpp).
@@ -206,6 +277,8 @@ struct bSound::SoftwareDevice {
     std::map<const WorldAudioBank*,hp2::audio::NativeSoundBankCache> banks;
     hp2::audio::NativeAudioCommandPump commands;
     DeviceLock lock; // guards every Voice mixer field and outputFrames
+    hp2::audio::PcmWave* decodedSpeech{}; // set while apply() takes a SpeechDecoder clip
+    SpeechDecoder speech;
 
     explicit SoftwareDevice(bSound& owner):library(owner),queue(*owner.Driver()),generation(queue.generation) {}
 
@@ -786,6 +859,7 @@ struct bSound::SoftwareDevice {
                 return;
             }
             auto pcm=[&] {
+                if (decodedSpeech)return std::move(*decodedSpeech); // SpeechDecoder
                 HP2_PROFILE(hp2::kProfileAudioDecode);
                 const AudioDecodeTrace trace(2,operation.streamSize,operation.kind);
                 return hp2::audio::DecodeSoundStreamRange(operation);
@@ -907,10 +981,25 @@ struct bSound::SoftwareDevice {
             const auto result=commands.Pump(queue,maximum,[&](const WorldAudioRequest& operation) {
                 HP2_COUNT(hp2::kCountAudioRequests,1);
                 using Applied=hp2::audio::NativeAudioApply;
-                if (operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP)
+                const bool chain=operation.kind==WORLD_AUDIO_OPEN_CHAIN || operation.kind==WORLD_AUDIO_APPEND_CHAIN;
+                if (operation.instance && operation.instance->retiring && operation.kind!=WORLD_AUDIO_STOP) {
+                    if (chain)speech.Forget(operation.sequence);
                     return Applied::Cancelled;
+                }
                 if (operation.kind==WORLD_AUDIO_OPEN_STREAM && operation.streamSource && operation.streamSource->movie) {
                     if (!openMovie(operation))return Applied::Blocked;
+                } else if (chain && operation.instance) {
+                    const auto job=speech.Find(operation.sequence);
+                    if (!job) {
+                        speech.Start(operation.sequence,hp2::audio::CaptureStreamDecodeRange(operation));
+                        return Applied::Blocked;
+                    }
+                    if (!speech.Done(*job))return Applied::Blocked;
+                    speech.Forget(operation.sequence);
+                    if (job->failure)std::rethrow_exception(job->failure);
+                    decodedSpeech=&job->pcm;
+                    struct Clear {hp2::audio::PcmWave*& pointer;~Clear(){pointer=nullptr;}} clear{decodedSpeech};
+                    apply(operation);
                 } else apply(operation);
                 return Applied::Applied;
             });

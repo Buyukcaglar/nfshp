@@ -1220,7 +1220,12 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       1.5-9 ms each, so mostly disc access. 13 of 69 pumps over 2 ms are explained that way; the
       other 56, 2-9.4 ms, hold no decode and are not attributed yet. A fix would decode the
       speech off the game thread (as the PC does for music), starting each clip up to a frame
-      later: not done, awaiting the owner.
+      later. Done 2026-12-05 (owner approved): `SpeechDecoder` in bSoftwareAudio.cpp, one worker
+      thread for the device's life (no thread or future per clip: PSL1GHT leaks their kernel
+      objects); the pump captures the clip's file range, returns Blocked (only that voice's
+      requests wait) and applies the PCM on a later pump. Run 157 (same scenario, three traces):
+      no game-thread speech decode left; worst pump 8.8-10.0 ms against 14.4-20.5 ms in run 131;
+      speech plays, no underruns. The remaining 2-10 ms pumps hold no decode (not attributed).
     - Live `P`/`N` switches (run 131): `gpuIdle` stayed true from the previous frame's wait
       while that frame's commands were still queued, so a live `P` (drop textures) or `N`
       (rebind tiles) could skip its wait for the RSX. It is now cleared at the top of `Render`
