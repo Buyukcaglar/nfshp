@@ -143,6 +143,7 @@
     <ClCompile Include="..\indep\src\MoviePlayer\movieplayer.cpp"><ObjectFileName>$(IntDir)indep_src_MoviePlayer_movieplayer.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\src\ecstasy\eenveffectse.cpp"><ObjectFileName>$(IntDir)src_ecstasy_eenveffectse.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\indep\src\frontendscreens\mainmenu.cpp"><ObjectFileName>$(IntDir)indep_src_frontendscreens_mainmenu.obj</ObjectFileName></ClCompile>
+    <ClCompile Include="..\indep\src\frontendscreens\networkscreens.cpp"><ObjectFileName>$(IntDir)indep_src_frontendscreens_networkscreens.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\cmn\SPCHlog.c"><ObjectFileName>$(IntDir)cmn_SPCHlog.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\cmn\SPCHrule.c"><ObjectFileName>$(IntDir)cmn_SPCHrule.obj</ObjectFileName></ClCompile>
     <ClCompile Include="..\cmn\SPCHsamp.c"><ObjectFileName>$(IntDir)cmn_SPCHsamp.obj</ObjectFileName></ClCompile>

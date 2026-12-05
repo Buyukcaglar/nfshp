@@ -270,6 +270,7 @@ struct ApplicationRuntime::Storage {
     std::unique_ptr<TrackRouteEditorResources> additionalPaintGeometry;
     CarTextureNamingPolicy carNaming;PositionMarkerRegistry positionMarkers{};
     GameInputRouter input{};std::array<GameInputRegistration,256> registrations{};
+    std::array<std::uint8_t,2> netLocalPadTypes{{255,255}}; // pad types outside a network race (BeginRace)
     JoystickSystem samples{};RealDriverTuning driverTuning{};
     WorldAudioRequestQueue audioQueue{};std::array<WorldAudioRequest,4096> audioRequests{};
     bSound sound;CarSoundBindings soundBindings{};
@@ -718,6 +719,7 @@ struct ApplicationRuntime::Storage {
             };
             for(auto& configuration:NativeOptionsScreenConfigurations())RegisterScreen(configuration);
         }
+        for(auto& configuration:NetworkScreenConfigurations())RegisterScreen(configuration);
         trackSelection.ui=&ui;trackSelection.screens=&screens;trackSelection.frontend=&profilesOwner;
         trackSelection.tracks=tracks.get();trackSelection.resources=&files;trackSelection.raceSetup=&setup;
         trackSelection.cameras=&cameras;trackSelection.frame=&frontendFrame;BindTrackSelectScreen(trackSelection);
@@ -1303,8 +1305,21 @@ bool ApplicationRuntime::Tick()
             // Network race: the lockstep starts with the race world, on both machines at its
             // first step, and ends with it.
             if(simulation!=previousSimulation) {
-                if(previousSimulation && hp2::net::InRace()) {hp2::net::EndRace();frontend::NetRaceEnded(s.profilesOwner);}
-                if(simulation)hp2::net::BeginRace();
+                if(previousSimulation && hp2::net::InRace()) {
+                    hp2::net::EndRace();frontend::NetRaceEnded(s.profilesOwner);
+                    for(int32_t port=0;port<2;++port)s.input.monitoredTypes[port]=s.netLocalPadTypes[port];
+                }
+                if(simulation) {
+                    hp2::net::BeginRace();
+                    // Each machine knows only its own pad: the other seat's port reads unplugged
+                    // (type 255), which refuses Resume in the pause menu and differs between the two
+                    // machines. Both ports start as the same connected pad on both; a later change of
+                    // either pad is a type event and goes through the lockstep like any other.
+                    if(hp2::net::InRace())for(int32_t port=0;port<2;++port) {
+                        s.netLocalPadTypes[port]=s.input.monitoredTypes[port];
+                        s.input.monitoredTypes[port]=0x73;
+                    }
+                }
             }
             s.RecordLifecycle(simulation,session);
             HP2_STAGE(468);

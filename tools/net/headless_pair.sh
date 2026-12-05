@@ -23,6 +23,8 @@ fi
 HOST_SCRIPT="300=Start,420=Start"
 for f in $(seq 540 120 2400); do HOST_SCRIPT="$HOST_SCRIPT,$f=Cross"; done
 for f in $(seq 2500 37 9000); do HOST_SCRIPT="$HOST_SCRIPT,$f=Cross,$((f+12))=Left"; done
+# HP2_PAIR_HOST_EXTRA: more host presses, e.g. "4000=Start" (pause; the next Cross resumes).
+[ -n "$HP2_PAIR_HOST_EXTRA" ] && HOST_SCRIPT="$HOST_SCRIPT,$HP2_PAIR_HOST_EXTRA"
 CLIENT_SCRIPT=""
 for f in $(seq 1500 53 12000); do CLIENT_SCRIPT="$CLIENT_SCRIPT$f=Left,$((f+20))=Right,"; done
 (cd "$OUT/client" && HP2_NET=join HP2_INPUT_SCRIPT_NET=1 HP2_INPUT_SCRIPT="$CLIENT_SCRIPT"     timeout 900 $CLIENT_RUN "$ISO" "$SECONDS_TO_RUN" headless.log save > stdout.txt 2>&1) &

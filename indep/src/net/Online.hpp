@@ -17,8 +17,11 @@ struct OnlineSettings {
     std::string server="nfs3.xyz";
 };
 void OnlineStart(const OnlineSettings& settings); // connects in the background (Poll drives it)
+void OnlineStop();                  // leaves the lobby: network races go back to the local network
 bool OnlineActive();                // started: the relay replaces UDP, even while connecting
 bool OnlineUp();                    // in a room now
+int OnlineMembers();                // other members of the room
+bool OnlineConnecting();            // started and not in a room yet
 void OnlinePump();                  // keep the link going (SocketReceive calls it)
 bool OnlineSend(const Address* to,const void* data,int size); // to==nullptr: every member
 int OnlineReceive(void* data,int max,Address& from);          // bytes, or -1: nothing waiting

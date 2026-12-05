@@ -378,7 +378,17 @@ void OnlineStart(const OnlineSettings& settings)
     Logf("connecting to %s, room %s",state.settings.server.c_str(),state.settings.room.c_str());
     BeginConnect();
 }
+void OnlineStop()
+{
+    if (!state.started) return;
+    if (state.tls) TlsClose(state.tls);
+    else if (state.handle>=0) TcpClose(state.handle);
+    state=State{};
+    Log("left the lobby");
+}
 bool OnlineActive() { return state.started; }
+int OnlineMembers() { return static_cast<int>(state.members.size()); }
+bool OnlineConnecting() { return state.started && !(state.link==Link::Open && state.room==Room::In); }
 bool OnlineUp() { return state.link==Link::Open && state.room==Room::In; }
 void OnlinePump() { if (state.started) Advance(); }
 

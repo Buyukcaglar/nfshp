@@ -44,6 +44,7 @@ void Host(const std::string& name,const std::vector<std::uint8_t>& setup);
 void Search();
 void Join(const Address& host,const std::string& name);
 const std::vector<LobbyGame>& Games();
+const std::string& PeerName();     // the other machine's player name, when known
 void Leave();                      // back to Idle, tells the other machine
 void Poll();                       // every application tick: receive, resend, time out
 Phase CurrentPhase();

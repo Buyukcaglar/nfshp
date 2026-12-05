@@ -167,7 +167,7 @@ target_sources(NFSHP2Engine PRIVATE
     indep/src/MoviePlayer/mv3codecdecomp.cpp
     indep/src/MoviePlayer/movieplayer.cpp
     src/ecstasy/eenveffectse.cpp
-    indep/src/frontendscreens/mainmenu.cpp
+    indep/src/frontendscreens/mainmenu.cpp indep/src/frontendscreens/networkscreens.cpp
     cmn/SPCHlog.c
     cmn/SPCHrule.c
     cmn/SPCHsamp.c

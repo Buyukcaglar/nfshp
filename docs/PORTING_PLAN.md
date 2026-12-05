@@ -1379,7 +1379,19 @@ through nfs3.xyz (the owner has the operator's agreement). Order of work:
    differently: 6960 steps at 60/s, no stalls, 15 ms round trip, all 117 sim.check lines agree.
    PS3 start switch: `USRDIR/net.txt` (line 1 as HP2_NET, line 2 as HP2_NET_PEERS; removed by
    `console.py cleanup`). PC tests: `HP2_SKIP_PROFILE_MENU` loads the default profile without
-   the PC profile chooser. Still to do: menu entries for host/join (now environment only).
+   the PC profile chooser.
+   Menus (2026-12-05, option A of the owner's choice): a native "Network" row on the Main Menu
+   between World Racing and Options (`NativeMainMenuRow`, mainmenu.cpp; Options moves one row
+   down; the Exit text names XMB / LiveArea / Windows per platform). It opens two pages cloned
+   from the Options layout on every platform (networkscreens.cpp): Network (Host Game, Join Game,
+   Host Online, Join Online, Leave Session; the value column shows Waiting... / NAME joined) and
+   Network Games (games found, LAN or Online; then "Waiting for the host"). The Main Menu blurb
+   shows the session state. PS3 run 154: host from the menu, WSL client joins, Quick Race, pause
+   and Resume, 191 checks agree. Fixed there: a network race started with the other seat's pad
+   unplugged (type 255) on each machine, which refused Resume; both ports now start as the same
+   connected pad (main.cpp at BeginRace). PS3 run 155: Join Game finds a WSL host (beacons sent
+   to the PS3 with HP2_NET_PEERS, since WSL sits behind NAT), joins, waits, and the host's race
+   starts by itself; 97 checks agree.
 5. LAN tests PC-PC, then PC-PS3.
    PC-PC done (2026-12-04, `tools/net/pc_pair.ps1`): Linux headless host in WSL (GCC) and the
    Windows build (MSVC) joining it over UDP (WSL NAT, 17 ms round trip): 8879 steps, all 148

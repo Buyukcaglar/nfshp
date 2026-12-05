@@ -690,6 +690,11 @@ struct FlailerScreenConfig {
 };
 std::array<FlailerScreenConfig,11>& NativeOptionsScreenConfigurations();
 void OpenStartupProfileMenu(MainMenuScreenServices& services);
+// Network race menus (networkscreens.cpp), every platform.
+std::array<FlailerScreenConfig,2>& NetworkScreenConfigurations();
+void OpenNetworkMenu(MainMenuScreenServices& services);
+void OpenNetworkGames(MainMenuScreenServices& services);
+const char* NetworkMenuStatus(const MainMenuScreenServices& services); // nullptr: no session
 constexpr std::int32_t NativeMenuExitResult=1000;
 bool RequestNativeMenuExit(MainMenuScreenServices& services);
 

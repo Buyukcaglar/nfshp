@@ -56,7 +56,7 @@ struct State {
     Phase phase=Phase::Idle;
     int seat=0;
     std::uint32_t session=0;
-    std::string name;
+    std::string name,peerName; // peerName: the other machine's player (host: from its join; client: from the game list)
     Address peer{};bool havePeer=false;
     std::vector<std::uint8_t> setup;
     std::vector<LobbyGame> games;
@@ -195,7 +195,7 @@ void Handle(const Address& from,const std::uint8_t* data,int size)
         if (const auto bytes=r.U16();!r.bad && r.at+static_cast<int>(bytes)<=r.size)
             state.peerInfo.assign(r.data+r.at,r.data+r.at+bytes);
         if (!state.havePeer) {
-            state.peer=from;state.havePeer=true;state.lastHeardMs=now;
+            state.peer=from;state.havePeer=true;state.lastHeardMs=now;state.peerName=name;
             std::snprintf(detail,sizeof(detail),"client=%s name=%s",FormatAddress(from).c_str(),name.c_str());
             Log("net.joined",detail);
         }
@@ -296,15 +296,17 @@ void Join(const Address& hostAddress,const std::string& name)
 {
     if (!SocketOpen()) return;
     const Address host=hostAddress; // may point into the game list that Leave clears
-    std::uint32_t session=0;
-    for (const auto& game:state.games) if (game.address.ip==host.ip && game.address.port==host.port) session=game.session;
+    std::uint32_t session=0;std::string hostName;
+    for (const auto& game:state.games)
+        if (game.address.ip==host.ip && game.address.port==host.port) {session=game.session;hostName=game.name;}
     Leave();
-    state.phase=Phase::Joining;state.seat=1;state.name=name;state.peer=host;state.havePeer=true;
+    state.phase=Phase::Joining;state.seat=1;state.name=name;state.peer=host;state.havePeer=true;state.peerName=hostName;
     state.session=session;state.lastHeardMs=NowMs();
     Log("net.join",FormatAddress(host).c_str());
 }
 
 const std::vector<LobbyGame>& Games() { return state.games; }
+const std::string& PeerName() { return state.peerName; }
 
 void Leave()
 {

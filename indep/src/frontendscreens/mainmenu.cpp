@@ -1,4 +1,6 @@
 #include "FMenus.hpp"
+#include <array>
+#include <vector>
 #include "FEAnim.hpp"
 #include "Fred.hpp"
 #include "Language.hpp"
@@ -49,40 +51,52 @@ float MainMenuLeft(FlailerUiState& ui,std::uint32_t screen)
     return x;
 }
 
-// FRONTB contains three authored rows. This native fourth row belongs to
-// the active main menu: real Flailer text/geometry plus a real menu node, all
-// retired before its borrowed resource bundle. Authored objects stay intact.
-class NativeMainMenuExit final {
+// FRONTB contains three authored rows (Hot Pursuit, World Racing, Options). The port adds two
+// native rows to the active main menu: Network in Options' place (Options moves one row down) and
+// Exit below it. Each is real Flailer text/geometry plus a real menu node, all retired before its
+// borrowed resource bundle; the authored Options row gets its position back.
+struct NativeRowText {
+    std::array<const char*,6> label,description;
+    const char* russianLabel;      // the custom FE_ENGLISH byte font (IsPublishedRussian)
+    const char* russianDescription;
+};
+class NativeMainMenuRow final {
 public:
-    NativeMainMenuExit(MainMenuScreenServices& services,std::uint32_t screen)
-        :ui_(*services.ui)
+    NativeMainMenuRow(MainMenuScreenServices& services,std::uint32_t screen,std::uint32_t key,std::uint32_t maskKey,
+        const char* groupName,const char* textName,const char* maskName,float offset,std::uint32_t ordinal,
+        std::uint32_t insertBeforeKey,const NativeRowText& text)
+        :ui_(*services.ui),text_(text)
     {
         resources_=ui_.resources->FindScreen(screen);
         auto* node=services.screens->FindScreen(static_cast<std::int32_t>(screen));
         screen_=node?node->FindFlailerScreen(static_cast<std::int32_t>(screen)):nullptr;
-        Require(resources_ && screen_ && screen_->menu,"Native Exit has no active main-menu owner");
+        Require(resources_ && screen_ && screen_->menu,"Native main-menu row has no active main-menu owner");
         menu_=screen_->menu;
         const auto* sourceText=static_cast<const FlailerTextChunk*>(ui_.resources->FindObject(screen,0x52e039f5u,1));
         const auto* sourceMask=static_cast<const FlailerBitmapChunk*>(ui_.resources->FindObject(screen,MainMenuItems[2],2));
-        Require(sourceText && sourceMask && !ui_.resources->FindObject(screen,0x52e039f6u),
-            "Native Exit requires the original three-row main menu");
-        text_=std::make_unique<FlailerTextChunk>(*sourceText);
+        Require(sourceText && sourceMask && !ui_.resources->FindObject(screen,key) && !ui_.resources->FindObject(screen,maskKey),
+            "Native main-menu rows require the original three-row main menu");
+        textObject_=std::make_unique<FlailerTextChunk>(*sourceText);
         mask_=std::make_unique<FlailerBitmapChunk>(*sourceMask);
-        const auto group=hashString("MENUITEM_4_GROUP");
-        PrepareObject(*text_,0x52e039f6u,group,"MENUITEM_4");
-        PrepareObject(*mask_,MainMenuItems[3],group,"MI_4_MASK");
-        if(text_->clipObjectKey==sourceMask->key)text_->clipObjectKey=mask_->key;
-        text_->textCapacity=64;text_->ownedText.assign(65,0);text_->text=text_->ownedText.data();
-        text_->languageId=0;text_->SetString(Label());
+        const auto group=hashString(groupName);
+        PrepareObject(*textObject_,key,group,textName,offset);
+        PrepareObject(*mask_,maskKey,group,maskName,offset);
+        if(textObject_->clipObjectKey==sourceMask->key)textObject_->clipObjectKey=mask_->key;
+        textObject_->textCapacity=64;textObject_->ownedText.assign(65,0);textObject_->text=textObject_->ownedText.data();
+        textObject_->languageId=0;textObject_->SetString(Label());
         // Allocate the node before publishing either object into live rings.
-        item_=std::make_unique<FlailerMenuItem>(menu_,text_->key,4);
-        item_->object=text_.get();
-        Append(*mask_);Append(*text_);++resources_->bitmapCount;++resources_->textCount;
+        item_=std::make_unique<FlailerMenuItem>(menu_,textObject_->key,ordinal);
+        item_->object=textObject_.get();
+        Append(*mask_);Append(*textObject_);++resources_->bitmapCount;++resources_->textCount;
         item_->ResetSavedParameters();
-        item_->previous=menu_->root.previous;item_->next=&menu_->root;
-        item_->previous->next=item_.get();menu_->root.previous=item_.get();
+        FlailerMenuItem* before=&menu_->root;
+        if(insertBeforeKey)
+            for(auto* item=menu_->root.next;item!=&menu_->root;item=item->next)
+                if(item->objectKey==insertBeforeKey) {before=item;break;}
+        item_->previous=before->previous;item_->next=before;
+        item_->previous->next=item_.get();before->previous=item_.get();
     }
-    ~NativeMainMenuExit()
+    ~NativeMainMenuRow()
     {
         // Normal FlailerScreen deactivation destroys its authored menu first
         // and clears screen.menu before this callback owner is retired. On a
@@ -92,18 +106,10 @@ public:
             item_->previous->next=item_->next;item_->next->previous=item_->previous;
         }
         item_.reset();
-        Remove(*text_);Remove(*mask_);--resources_->textCount;--resources_->bitmapCount;
+        Remove(*textObject_);Remove(*mask_);--resources_->textCount;--resources_->bitmapCount;
     }
-    void UpdateLanguage() {text_->SetString(Label());}
-    const char* Description() const
-    {
-        if(IsPublishedRussian())return "B\xD2XO\xC4 \xD1" "3 \xD1\xC8P\xD2";
-        constexpr const char* text[]{
-            "Exit the game and return to Windows.","Quitter le jeu et revenir a Windows.",
-            "Spiel beenden und zu Windows zurueckkehren.","Esci dal gioco e torna a Windows.",
-            "Salir del juego y volver a Windows.","Avsluta spelet och aterga till Windows."};
-        return text[Language()];
-    }
+    void UpdateLanguage() {textObject_->SetString(Label());}
+    const char* Description() const {return IsPublishedRussian()?text_.russianDescription:text_.description[Language()];}
 private:
     std::size_t Language() const
     {
@@ -118,18 +124,13 @@ private:
         const auto* label=ui_.language?ui_.language->GetString(10005):nullptr;
         return Language()==0 && label && std::strcmp(label,"O\xC9\xD9\xD1\xD1")==0;
     }
-    const char* Label() const
-    {
-        if(IsPublishedRussian())return "B\xD2XO\xC4";
-        constexpr const char* labels[]{"Exit","Quitter","Beenden","Esci","Salir","Avsluta"};
-        return labels[Language()];
-    }
-    static void PrepareObject(FlailerObjectChunk& object,std::uint32_t key,std::uint32_t group,const char* name)
+    const char* Label() const {return IsPublishedRussian()?text_.russianLabel:text_.label[Language()];}
+    static void PrepareObject(FlailerObjectChunk& object,std::uint32_t key,std::uint32_t group,const char* name,float offset)
     {
         object.next=nullptr;object.previous=nullptr;object.strip=nullptr;
         object.key=key;object.parentKey=group;object.name.fill(0);
         std::memcpy(object.name.data(),name,std::strlen(name));
-        object.topLeftY+=55.0f;object.visible=1;object.updateKind=10;
+        object.topLeftY+=offset;object.visible=1;object.updateKind=10;
     }
     void Append(FlailerObjectChunk& object)
     {
@@ -142,18 +143,76 @@ private:
         object.next=nullptr;object.previous=nullptr;
     }
     FlailerUiState& ui_;
+    const NativeRowText& text_;
     FlailerScreenResource* resources_{};
     FlailerScreen* screen_{};
     FlailerMenu* menu_{};
-    std::unique_ptr<FlailerTextChunk> text_;
+    std::unique_ptr<FlailerTextChunk> textObject_;
     std::unique_ptr<FlailerBitmapChunk> mask_;
     std::unique_ptr<FlailerMenuItem> item_;
 };
 
+// The authored Options row (its text, mask and any object of the same group) one row down while
+// the main menu is active; the original position comes back with the screen.
+class MovedMainMenuRow final {
+public:
+    MovedMainMenuRow(FlailerUiState& ui,std::uint32_t screen,float offset):offset_(offset)
+    {
+        auto* resources=ui.resources->FindScreen(screen);
+        const auto* text=ui.resources->FindObject(screen,0x52e039f5u,1);
+        Require(resources && text,"Main menu has no authored Options row");
+        const auto group=text->parentKey;
+        for(auto* object=resources->objects.next;object!=&resources->objects;object=object->next)
+            if(object->key==0x52e039f5u || object->key==MainMenuItems[2] || (group && object->parentKey==group))
+                moved_.push_back(object);
+        for(auto* object:moved_)object->SetTopLeftY(object->topLeftY+offset_);
+    }
+    ~MovedMainMenuRow() {for(auto* object:moved_)object->SetTopLeftY(object->topLeftY-offset_);}
+private:
+    float offset_;
+    std::vector<FlailerObjectChunk*> moved_;
+};
+
+constexpr float MainMenuRowStep=55.0f;
+constexpr std::uint32_t NetworkKey=0x52e039f7u,ExitKey=0x52e039f6u;
+const NativeRowText NetworkRowText{
+    {"Network","Reseau","Netzwerk","Rete","Red","Natverk"},
+    {"Race a friend on your network or online.","Affrontez un ami en reseau ou en ligne.",
+     "Gegen einen Freund im Netzwerk oder online fahren.","Sfida un amico in rete o online.",
+     "Compite con un amigo en red o en linea.","Tavla mot en van i natverket eller online."},
+    "Network","Race a friend on your network or online."};
+#if defined(__PPU__)
+const NativeRowText ExitRowText{
+    {"Exit","Quitter","Beenden","Esci","Salir","Avsluta"},
+    {"Exit the game and return to the XMB.","Quitter le jeu et revenir au XMB.",
+     "Spiel beenden und zum XMB zurueckkehren.","Esci dal gioco e torna all'XMB.",
+     "Salir del juego y volver al XMB.","Avsluta spelet och aterga till XMB."},
+    "B\xD2XO\xC4","B\xD2XO\xC4 \xD1" "3 \xD1\xC8P\xD2"};
+#elif defined(__vita__)
+const NativeRowText ExitRowText{
+    {"Exit","Quitter","Beenden","Esci","Salir","Avsluta"},
+    {"Exit the game and return to LiveArea.","Quitter le jeu et revenir a LiveArea.",
+     "Spiel beenden und zu LiveArea zurueckkehren.","Esci dal gioco e torna a LiveArea.",
+     "Salir del juego y volver a LiveArea.","Avsluta spelet och aterga till LiveArea."},
+    "B\xD2XO\xC4","B\xD2XO\xC4 \xD1" "3 \xD1\xC8P\xD2"};
+#else
+const NativeRowText ExitRowText{
+    {"Exit","Quitter","Beenden","Esci","Salir","Avsluta"},
+    {"Exit the game and return to Windows.","Quitter le jeu et revenir a Windows.",
+     "Spiel beenden und zu Windows zurueckkehren.","Esci dal gioco e torna a Windows.",
+     "Salir del juego y volver a Windows.","Avsluta spelet och aterga till Windows."},
+    "B\xD2XO\xC4","B\xD2XO\xC4 \xD1" "3 \xD1\xC8P\xD2"};
+#endif
+
 class NewMainMenu final {
 public:
     NewMainMenu(MainMenuScreenServices& services,std::uint32_t screen)
-        : services_(services),screenKey_(screen),exit_(services,screen),
+        : services_(services),screenKey_(screen),
+          network_(services,screen,NetworkKey,MainMenuItems[4],"MENUITEM_NET_GROUP","MENUITEM_NET","MI_NET_MASK",
+              0.0f,5,0x52e039f5u,NetworkRowText),
+          exit_(services,screen,ExitKey,MainMenuItems[3],"MENUITEM_4_GROUP","MENUITEM_4","MI_4_MASK",
+              2.0f*MainMenuRowStep,4,0,ExitRowText),
+          optionsRow_(*services.ui,screen,MainMenuRowStep),
           blurb_(*services.ui,screen,0x75980cf0u,0x75980cf0u,0x70a404ecu),
           highlight_(*services.ui,screen,0xab671c9au,services.ui->animationSettings.highlightColor),
           slide_(*services.ui,screen,MainMenuLeft(*services.ui,screen))
@@ -168,7 +227,7 @@ public:
         Require(soundJukeboxStart(*services_.sounds,*services_.frontend,*setup.parameters,
             *setup.flow,true)==WORLD_AUDIO_OK,"Main menu jukebox failed on its real audio owner");
         selection_.showOtherItems=1;
-        selection_.AddItems(*services_.ui->resources,screenKey_,MainMenuItems,4);
+        selection_.AddItems(*services_.ui->resources,screenKey_,MainMenuItems,5);
         services_.screens->StartMovie("MOVIES\\mainmenu_movie.AVI");
         Require(easterEggs.Activate()==GAME_INPUT_OK,"Main menu could not register actual EasterEgg input");
         services_.ui->resources->SetGroupVisibility(GlobalScreen,EasterEggGroup,0);
@@ -201,7 +260,9 @@ public:
                 services_.screens->ChangeToScreen("Cops Off Mode Select",true);
             } else if (data.key==0x52e039f5u) {
                 services_.screens->ChangeToScreen("Options",true);
-            } else if (data.key==0x52e039f6u) {
+            } else if (data.key==NetworkKey) {
+                OpenNetworkMenu(services_);
+            } else if (data.key==ExitKey) {
                 // The next native application tick exits through normal
                 // ApplicationRuntime::Shutdown and its actual owner cleanup.
                 RequestNativeMenuExit(services_);
@@ -218,7 +279,7 @@ public:
     {
         auto& ui=*services_.ui;
         auto& screens=*services_.screens;
-        exit_.UpdateLanguage();
+        exit_.UpdateLanguage();network_.UpdateLanguage();
         const auto now=ui.clock->realTimer;
         if (screens.help->IsActive()) {
             easterEggs.active=0;
@@ -277,7 +338,11 @@ public:
         case 0x52e039f3u:HighlightMenuItem(0x6e34e350u,10016);break;
         case 0x52e039f4u:HighlightMenuItem(0x708a0bf1u,10015);break;
         case 0x52e039f5u:HighlightMenuItem(0x72df3492u,10009);break;
-        case 0x52e039f6u:HighlightMenuItem(MainMenuItems[3],0,exit_.Description());break;
+        case ExitKey:HighlightMenuItem(MainMenuItems[3],0,exit_.Description());break;
+        case NetworkKey: {
+            const char* status=NetworkMenuStatus(services_);
+            HighlightMenuItem(MainMenuItems[4],0,status?status:network_.Description());break;
+        }
         default:break;
         }
     }
@@ -285,7 +350,8 @@ public:
 private:
     MainMenuScreenServices& services_;
     std::uint32_t screenKey_;
-    NativeMainMenuExit exit_;
+    NativeMainMenuRow network_,exit_;
+    MovedMainMenuRow optionsRow_;
     FlailerAnimatedBlurb blurb_;
     FlailerHighlightAnimation highlight_;
     FlailerSlideInAnimation slide_;
