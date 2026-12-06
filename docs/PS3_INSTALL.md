@@ -6,8 +6,10 @@ the port's program only. The game itself comes from your own PS2 disc, as a disc
 ## What you need
 
 - A PS3 that can install homebrew packages (custom firmware or HEN).
-- A disc image (`.iso`) of your own *Need for Speed: Hot Pursuit 2* PS2 disc: USA (SLUS-20362) or
-  Europe (SLES-50731).
+- A disc image (`.iso`) of your own *Need for Speed: Hot Pursuit 2* PS2 disc. Every release works:
+  USA (SLUS-20362), Europe v1.00 or v2.00 (SLES-50731), Asia (SLPM-65181) or Korea (SLPM-67527).
+  A compressed image (`.chd`) must be converted to `.iso` first (for example
+  `chdman extractcd -i game.chd -o game.cue -ob game.iso`).
 - `NFHP30001.pkg` from a release, or built yourself (see below).
 
 ## Install
@@ -18,7 +20,7 @@ the port's program only. The game itself comes from your own PS2 disc, as a disc
 3. Put the disc image where the game looks for it. Either:
    - copy it to `/dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso`, or
    - leave it in `/dev_hdd0/PS2ISO/` (where webMAN keeps PS2 images), named with
-     `Hot Pursuit 2` or its serial (`SLUS-20362`, `SLES-50731`).
+     `Hot Pursuit 2` or its serial (`SLUS-20362`, `SLES-50731`, `SLPM-65181`, `SLPM-67527`).
 4. Start the game. Without a disc image it shows a message saying where to put it.
 
 The image is read in place and never changed.

@@ -1453,6 +1453,31 @@ files avoid that.
 - Open: the European disc (SLES-50731) is not on the console, so that region is untested. The
   Save/Load box is titled "Memory Card (PS2)", as the disc's text has it.
 
+### PS2 releases (7 Dec)
+
+The owner supplied every retail release (`_references/ps2`, as CHD; converted to ISO with
+`chdman extractcd`). Each was compared with PAL v1.00 record by record (ZDIR hash ID, payload
+SHA-1) and run in the headless x64 host: boot, frontend, then 150 s of attract races with
+`HP2_RACE_SEED=20261202` and the virtual clock, comparing `sim.check` lines
+(`tools/simcheck_compare.py`).
+
+| Release | Serial | Boot ELF | Data vs PAL v1.00 | Headless result |
+| --- | --- | --- | --- | --- |
+| USA | SLUS-20362 | same as PAL v1.00 | identical, no `PAL.TAG` | reference NTSC run |
+| Europe v1.00 | SLES-50731 | 7335b8ed... | reference | reference PAL run |
+| Europe v2.00 | SLES-50731 | different build | 147 of 403 records rebuilt: every car model, language files, `CHARACTERSA.BIN`, the B halves of the frontend, global, in-game and track bundles; adds `HotChunk.Tag` | all 43 races agree with v1.00; same files load, no errors |
+| Asia | SLPM-65181 | different | 46 records rebuilt (the B bundles and the build stamp), no `PAL.TAG`, two developer save files absent | all 28 races agree with USA |
+| Korea | SLPM-67527 | different | identical to Asia | all 28 races agree with USA |
+
+All five are supported: the engine takes its region from `PAL.TAG`, and none needs code of its
+own. The two records only on USA and PAL v1.00 (`009f3bb9`, `eb6b5dbe`) are a developer's saved
+profiles ("WILLIAM") and are never loaded. Asia and Korea ship the English text and are NTSC.
+The PS3 host also finds a `PS2ISO` image by the Asia and Korea serials. A `.chd` must be
+converted to `.iso` first (the README says how). PAL v2.00's program changes are not in the
+engine (it follows the v1.00 executable, shared with USA); its data runs the same.
+
+The European image is now available, so the PS3 region check above can be done.
+
 ## Phase 5 - Owner's queue of 4 Dec 2026 (menus, cross-play)
 
 Owner, 2026-12-04: cross-play (PC, PS3, Vita when done), local like NFSSE/NFS3 and over the internet

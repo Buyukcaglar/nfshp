@@ -1070,9 +1070,11 @@ std::filesystem::path FindGameData()
         const auto name = entry.path().filename().string();
         const bool iso = name.size() > 4 && (name.compare(name.size() - 4, 4, ".iso") == 0 ||
                                              name.compare(name.size() - 4, 4, ".ISO") == 0);
-        const bool hp2 = name.find("Hot Pursuit 2") != std::string::npos || name.find("SLUS20362") != std::string::npos ||
-                         name.find("SLUS-20362") != std::string::npos || name.find("SLES50731") != std::string::npos ||
-                         name.find("SLES-50731") != std::string::npos;
+        // The supported releases (README.md): USA, Europe v1.00 and v2.00 (one serial), Asia, Korea.
+        bool hp2 = name.find("Hot Pursuit 2") != std::string::npos;
+        for (const char* serial : {"SLUS20362", "SLUS-20362", "SLES50731", "SLES-50731", "SLPM65181", "SLPM-65181",
+                                   "SLPM67527", "SLPM-67527"})
+            hp2 = hp2 || name.find(serial) != std::string::npos;
         if (iso && hp2 && IsFile(entry.path().string())) return entry.path();
     }
     return {};
@@ -1165,7 +1167,8 @@ void GameThread(void*)
         if (data.empty()) {
             ShowStartupMessage("The Need for Speed: Hot Pursuit 2 disc image was not found.\n\n"
                                "Copy your PS2 disc image to /dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso, or keep it in "
-                               "/dev_hdd0/PS2ISO/ with \"Hot Pursuit 2\" or its serial (SLUS-20362, SLES-50731) in "
+                               "/dev_hdd0/PS2ISO/ with \"Hot Pursuit 2\" or its serial (SLUS-20362, SLES-50731, SLPM-65181, "
+                               "SLPM-67527) in "
                                "its name, then start the game again.");
             throw std::runtime_error("Game data not found: copy the disc image to /dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso");
         }

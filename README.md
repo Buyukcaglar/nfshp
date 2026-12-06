@@ -6,6 +6,8 @@ Native Windows x64 port of the PlayStation 2 game engine (SLES_507.31 \ SLUS_203
 
 - Windows x64 and a hardware GPU with Vulkan 1.1+ drivers.
 - Complete original PS2 game data: an ISO, a matching `ZDIR.BIN` / `ZZDATA.BIN` pair, or fully extracted resources.
+  Every release is supported: USA (SLUS-20362), Europe v1.00 and v2.00 (SLES-50731), Asia (SLPM-65181) and
+  Korea (SLPM-67527). Convert a `.chd` image to `.iso` first (`chdman extractcd -i game.chd -o game.cue -ob game.iso`).
 - Complete PS2 PAL game data: an ISO, a `ZDIR.BIN` / `ZZDATA.BIN` pair, or fully extracted resources.
 - For building: Visual Studio 2022 with **Desktop development with C++**, MSVC v143 and a Windows SDK.
 
