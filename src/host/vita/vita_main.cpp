@@ -7,6 +7,7 @@
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "indep/inc/NativeProfile.hpp"
 #include "bsound/include/bSound.h"
 #include "bware/inc/bFile.hpp"
 #include "bware/inc/bWare.hpp"
@@ -22,14 +23,19 @@
 #include <psp2/power.h>
 
 #include <malloc.h>
+#include <sys/stat.h>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -46,11 +52,25 @@ namespace {
 constexpr const char* kDataDirectory = "ux0:data/nfshp2";
 constexpr const char* kLogFile = "ux0:data/nfshp2/nfshp2.log";
 constexpr const char* kErrorFile = "ux0:data/nfshp2/nfshp2_error.txt";
+// Test switches, as on the PS3 (tools/vita/console.py writes and removes them):
+// while autopilot.txt exists the AI drives the player's car from the next green light;
+// a number in race_seed.txt seeds the quick race's track and car picks (hp2::testRaceSeed);
+// while test_hold.txt exists game port 0 also holds the buttons and stick values it names,
+// e.g. "cross r1 lx=0" (Ps2Button names; rx=/ry=/lx=/ly= 0..255). Read every 30 frames
+// (the switches) and every 5 input polls (the held input).
+constexpr const char* kAutopilotFile = "ux0:data/nfshp2/autopilot.txt";
+constexpr const char* kRaceSeedFile = "ux0:data/nfshp2/race_seed.txt";
+constexpr const char* kTestHoldFile = "ux0:data/nfshp2/test_hold.txt";
+// Test switch: while this file exists, a stall of 5 s ends the process with a fault, so the
+// system writes a core dump with every thread's registers (tools/vita/coredump.py shows
+// where each one is).
+constexpr const char* kStallDumpFile = "ux0:data/nfshp2/stall_dump.txt";
 constexpr int kDisplayWidth = 960;
 constexpr int kDisplayHeight = 544;
 
 // ---------------------------------------------------------------- session log
-// Buffered, flushed at most once a second and at exit, so logging never stalls frames.
+// Buffered; the watchdog thread (main) flushes it four times a second, so logging never
+// stalls frames and a hang or a crash loses at most the last quarter second.
 class VitaLog final {
 public:
     VitaLog()
@@ -68,22 +88,26 @@ public:
         if (!file_) return;
         const auto now = std::chrono::steady_clock::now();
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - started_).count();
+        std::lock_guard<std::mutex> lock(mutex_);
         std::fprintf(file_, "%8lld %s %s\n", static_cast<long long>(ms), event ? event : "?", detail ? detail : "");
-        if (now - flushed_ > std::chrono::seconds(1)) Flush();
     }
     void Flush() noexcept
     {
         if (!file_) return;
+        std::lock_guard<std::mutex> lock(mutex_);
         std::fflush(file_);
-        flushed_ = std::chrono::steady_clock::now();
     }
 
 private:
     std::FILE* file_{};
-    std::chrono::steady_clock::time_point started_{}, flushed_{};
+    std::mutex mutex_;
+    std::chrono::steady_clock::time_point started_{};
 };
 
 VitaLog* g_log{};
+
+// Progress counters of the host's entry points, for the watchdog's stall report.
+std::atomic<std::uint64_t> g_frames{0}, g_inputPolls{0}, g_audioGrains{0};
 
 void LogEvent(const char* event, const char* detail) noexcept
 {
@@ -145,12 +169,21 @@ public:
     int32_t ReadInput(int32_t port, JoystickControls& destination) override
     {
         if (port != 0) return 0;
+        g_inputPolls.fetch_add(1, std::memory_order_relaxed);
+        if ((inputPolls_++ % 5) == 0) ReadTestHold();
         SceCtrlData pad{};
         if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0 && sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
         MapButtons(pad.buttons, state);
         state.sticks = {pad.rx, pad.ry, pad.lx, pad.ly};
+        if (testHoldActive_) {
+            for (unsigned button = 0; button < 16; ++button)
+                if (testHold_ & (1u << button))
+                    hp2::platform::SetButton(state, static_cast<hp2::platform::Ps2Button>(button), true);
+            for (std::size_t stick = 0; stick < 4; ++stick)
+                if (testSticks_[stick] >= 0) state.sticks[stick] = static_cast<std::uint8_t>(testSticks_[stick]);
+        }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
         destination.nativeMenuInput = menuInput_ ? 1 : 0;
@@ -171,6 +204,9 @@ public:
             sceDisplayWaitVblankStart();
         }
         ++frames_;
+        g_frames.store(frames_, std::memory_order_relaxed);
+        if ((frames_ % 30) == 0) ReadTestSwitches();
+        if ((frames_ % 300) == 0) LogProfile();
         if ((frames_ % 600) == 0) {
             LogMemory("frame");
             if (g_log) g_log->Flush();
@@ -201,6 +237,7 @@ public:
                 for (std::size_t i = 0; i < mixed.size(); ++i)
                     pcm[i] = static_cast<std::int16_t>(mixed[i] * 32767.0f);
                 sceAudioOutOutput(audioPort_, pcm.data());
+                g_audioGrains.fetch_add(1, std::memory_order_relaxed);
             }
         });
         LogEvent("audio.device", "operation=open result=0 route=sceAudioOut_48k_stereo");
@@ -238,6 +275,103 @@ public:
     void AttachRenderer(std::unique_ptr<hp2::render::gxm::GxmDevice> device) { device_ = std::move(device); }
 
 private:
+    static bool Exists(const char* path)
+    {
+        struct stat st{};
+        return ::stat(path, &st) == 0;
+    }
+
+    void ReadTestSwitches()
+    {
+        const bool autopilot = Exists(kAutopilotFile);
+        if (autopilot != hp2::testAutopilot.load(std::memory_order_relaxed)) {
+            hp2::testAutopilot.store(autopilot, std::memory_order_relaxed);
+            LogEvent("test.autopilot", autopilot ? "on" : "off");
+        }
+        std::uint32_t seed = 0;
+        if (std::FILE* file = std::fopen(kRaceSeedFile, "r")) {
+            char text[24]{};
+            if (std::fgets(text, sizeof(text), file)) seed = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 0));
+            std::fclose(file);
+        }
+        if (seed != hp2::testRaceSeed.load(std::memory_order_relaxed)) {
+            hp2::testRaceSeed.store(seed, std::memory_order_relaxed);
+            char detail[32];
+            std::snprintf(detail, sizeof(detail), "seed=%lu", static_cast<unsigned long>(seed));
+            LogEvent("test.race_seed", detail);
+        }
+    }
+
+    // kTestHoldFile: button names in Ps2Button order and rx=/ry=/lx=/ly= stick values.
+    void ReadTestHold()
+    {
+        char text[160]{};
+        bool present = false;
+        if (std::FILE* file = std::fopen(kTestHoldFile, "r")) {
+            present = true;
+            text[std::fread(text, 1, sizeof(text) - 1, file)] = 0;
+            std::fclose(file);
+        }
+        if (present == testHoldActive_ && std::strcmp(text, testHoldText_) == 0) return;
+        std::memcpy(testHoldText_, text, sizeof(text));
+        testHoldActive_ = present;
+        testHold_ = 0;
+        testSticks_ = {{-1, -1, -1, -1}};
+        static const char* const kButtons[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2",
+            "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+        static const char* const kSticks[4] = {"rx=", "ry=", "lx=", "ly="};
+        char* rest = text;
+        while (*rest) {
+            rest += std::strspn(rest, " ,\t\r\n");
+            const std::size_t length = std::strcspn(rest, " ,\t\r\n");
+            if (!length) break;
+            const std::string token(rest, length);
+            rest += length;
+            for (unsigned button = 0; button < 16; ++button)
+                if (token == kButtons[button]) testHold_ |= static_cast<std::uint16_t>(1u << button);
+            for (std::size_t stick = 0; stick < 4; ++stick)
+                if (token.compare(0, 3, kSticks[stick]) == 0) testSticks_[stick] = std::clamp(std::atoi(token.c_str() + 3), 0, 255);
+        }
+        char detail[200];
+        std::snprintf(detail, sizeof(detail), "active=%d buttons=%04x sticks=%d,%d,%d,%d text=\"%.110s\"", present ? 1 : 0,
+            testHold_, testSticks_[0], testSticks_[1], testSticks_[2], testSticks_[3], text);
+        for (char* c = detail; *c; ++c)
+            if (*c == '\n' || *c == '\r') *c = ' ';
+        LogEvent("test.hold", detail);
+    }
+
+    // profile.ms: each section's milliseconds per frame over the last window (NativeProfile.hpp;
+    // ticks are microseconds here); profile.counts: the counters' mean per frame / largest.
+    void LogProfile()
+    {
+        const auto frames = static_cast<double>(frames_ - profileFrames_);
+        profileFrames_ = frames_;
+        if (frames <= 0) return;
+        char line[2000];
+        int used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
+        double total = 0;
+        for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
+            const std::uint64_t now = hp2::hp2ProfileTicks[0][i].load(std::memory_order_relaxed);
+            const double ms = static_cast<double>(now - profileLast_[i]) / 1000.0 / frames;
+            profileLast_[i] = now;
+            total += ms;
+            if (ms >= 0.05 && used > 0 && used < static_cast<int>(sizeof(line)))
+                used += std::snprintf(line + used, sizeof(line) - used, " %s=%.2f", hp2::kProfileSectionNames[i], ms);
+        }
+        if (used > 0 && used < static_cast<int>(sizeof(line)))
+            std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
+        LogEvent("profile.ms", line);
+        used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
+        for (int i = 0; i < hp2::kCountCount; ++i) {
+            const std::uint64_t now = hp2::hp2ProfileCounts[i].load(std::memory_order_relaxed);
+            const double mean = static_cast<double>(now - countLast_[i]) / frames;
+            countLast_[i] = now;
+            if (mean > 0 && used > 0 && used < static_cast<int>(sizeof(line)))
+                used += std::snprintf(line + used, sizeof(line) - used, " %s=%.0f", hp2::kProfileCountNames[i], mean);
+        }
+        LogEvent("profile.counts", line);
+    }
+
     static constexpr int kAudioGrain = 256;
     std::unique_ptr<hp2::render::gxm::GxmDevice> device_;
     int audioPort_{-1};
@@ -246,6 +380,14 @@ private:
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     bool menuInput_{};
     std::uint64_t frames_{};
+    std::uint64_t inputPolls_{};
+    bool testHoldActive_{};
+    std::uint16_t testHold_{};
+    std::array<int, 4> testSticks_{{-1, -1, -1, -1}};
+    char testHoldText_[160]{};
+    std::uint64_t profileFrames_{};
+    std::uint64_t profileLast_[hp2::kProfileSectionCount]{};
+    std::uint64_t countLast_[hp2::kCountCount]{};
 };
 
 // ---------------------------------------------------------------- game data
@@ -273,6 +415,76 @@ void WriteErrorFile(const char* message)
 
 void SessionSink(const char* event, const char* detail) noexcept { LogEvent(event, detail); }
 
+// Flushes the log four times a second and reports a stall: no frame for 5 s (once per stall,
+// with the entry points' counters, so a hang shows where the game stopped calling the host).
+class Watchdog final {
+public:
+    Watchdog() { thread_ = std::thread([this] { Run(); }); }
+    ~Watchdog()
+    {
+        running_ = false;
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void Run()
+    {
+        std::uint64_t lastFrames = 0;
+        int still = 0;
+        bool reported = false;
+        while (running_) {
+            sceKernelDelayThread(250000);
+            if (g_log) g_log->Flush();
+            const auto frames = g_frames.load(std::memory_order_relaxed);
+            if (frames != lastFrames) {
+                if (reported) LogEvent("watchdog.resumed", "");
+                lastFrames = frames;
+                still = 0;
+                reported = false;
+                continue;
+            }
+            if (++still < 20 || reported) continue;
+            reported = true;
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "frames=%llu input_polls=%llu audio_grains=%llu still_ms=%d",
+                static_cast<unsigned long long>(frames),
+                static_cast<unsigned long long>(g_inputPolls.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(g_audioGrains.load(std::memory_order_relaxed)), still * 250);
+            LogEvent("watchdog.stall", detail);
+            struct stat st{};
+            if (::stat(kStallDumpFile, &st) == 0) {
+                LogEvent("watchdog.dump", "faulting for a core dump");
+                if (g_log) g_log->Flush();
+                sceKernelDelayThread(2000000);
+                *static_cast<volatile int*>(nullptr) = 0;
+            }
+        }
+    }
+    std::atomic<bool> running_{true};
+    std::thread thread_;
+};
+
+// An exception that leaves a thread, or anything else that ends in std::terminate,
+// otherwise ends the process with no dump and no log line.
+[[noreturn]] void Terminate() noexcept
+{
+    const char* what = "no active exception";
+    if (const auto current = std::current_exception()) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::exception& error) {
+            what = error.what();
+        } catch (...) {
+            what = "non-standard exception";
+        }
+    }
+    LogEvent("session.terminate", what);
+    if (g_log) g_log->Flush();
+    WriteErrorFile(what);
+    sceKernelExitProcess(2);
+    for (;;) {}
+}
+
 } // namespace
 
 int main()
@@ -288,6 +500,8 @@ int main()
     VitaLog log;
     g_log = &log;
     hp2::platform::BindSessionSink(SessionSink);
+    std::set_terminate(Terminate);
+    auto watchdog = std::make_unique<Watchdog>();
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");
 
@@ -324,6 +538,7 @@ int main()
         exitCode = 1;
     }
     LogMemory("end");
+    watchdog.reset();
     log.Flush();
     hp2::platform::BindSessionSink(nullptr);
     g_log = nullptr;

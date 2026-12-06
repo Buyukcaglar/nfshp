@@ -4,8 +4,9 @@
 // scopes nested in it, to that section's total. HP2_PROFILE_SWITCH(section) charges
 // the innermost open scope's time so far to its section and continues it as another,
 // which splits a long function into consecutive sections without new braces.
-// The PS3 host logs the totals as milliseconds per frame ("profile.ms"). On other
-// platforms it compiles to nothing.
+// The PS3 and PS Vita hosts log the totals as milliseconds per frame ("profile.ms"). On
+// other platforms it compiles to nothing. Ticks: the PPU timebase on the PS3, microseconds
+// of process time on the Vita (ProfileNow).
 #pragma once
 
 #include <atomic>
@@ -260,10 +261,22 @@ inline const char* const kProfileCountNames[kCountCount] = {
 
 } // namespace hp2
 
-#if defined(__PPU__)
+#if defined(__PPU__) || defined(__vita__)
 #include <atomic>
+#if defined(__vita__)
+#include <psp2/kernel/processmgr.h>
+#endif
 
 namespace hp2 {
+
+inline std::uint64_t ProfileNow() noexcept
+{
+#if defined(__PPU__)
+    return __builtin_ppc_get_timebase();
+#else
+    return static_cast<std::uint64_t>(sceKernelGetProcessTimeWide());
+#endif
+}
 
 // Per-frame A/B (see hp2AbAlternate). The variant this thread holds, -1: none (the frame the
 // game thread works on).
@@ -336,7 +349,7 @@ inline void AdvanceAbFrame() noexcept
 {
     static std::uint64_t last = 0;
     static unsigned frames = 0;
-    const std::uint64_t now = __builtin_ppc_get_timebase();
+    const std::uint64_t now = ProfileNow();
     const int bucket = hp2AbBucketGlobal.load(std::memory_order_relaxed);
     if (last && bucket < 2) {
         hp2AbFrames[bucket].fetch_add(1, std::memory_order_relaxed);
@@ -356,13 +369,13 @@ inline std::atomic<std::uint64_t> hp2ProfileCounts[kCountCount]{};
 
 class ProfileScope final {
 public:
-    explicit ProfileScope(int section) noexcept : parent_(Current()), section_(section), start_(__builtin_ppc_get_timebase())
+    explicit ProfileScope(int section) noexcept : parent_(Current()), section_(section), start_(ProfileNow())
     {
         Current() = this;
     }
     ~ProfileScope()
     {
-        const std::uint64_t total = __builtin_ppc_get_timebase() - start_;
+        const std::uint64_t total = ProfileNow() - start_;
         hp2ProfileTicks[ProfileBucket()][section_].fetch_add(total - children_, std::memory_order_relaxed);
         if (parent_) parent_->children_ += total;
         Current() = parent_;
@@ -371,7 +384,7 @@ public:
     {
         auto* scope = Current();
         if (!scope) return;
-        const std::uint64_t now = __builtin_ppc_get_timebase();
+        const std::uint64_t now = ProfileNow();
         hp2ProfileTicks[ProfileBucket()][scope->section_].fetch_add(now - scope->start_ - scope->children_,
             std::memory_order_relaxed);
         if (scope->parent_) scope->parent_->children_ += now - scope->start_;

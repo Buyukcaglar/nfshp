@@ -1,9 +1,9 @@
 # Install build/vita/NFSHP2Vita.vpk into Vita3K, run it for a while and print the game log.
 # The disc image must already be at %APPDATA%\Vita3K\Vita3K\ux0\data\nfshp2\nfshp2.iso.
-# Vita3K comes from the NFSSE project's tools (read-only use).
+# Vita3K: the owner's install in C:\Program Files\Vita3K (2026-12-07).
 param(
     [int]$Seconds = 90,
-    [string]$Vita3K = 'C:\Projects\NFSSE-Dev\build\vita3k\app\Vita3K.exe',
+    [string]$Vita3K = 'C:\Program Files\Vita3K\Vita3K.exe',
     [string]$EmulatorLog = "$env:TEMP\nfshp2_vita3k.log"
 )
 $ErrorActionPreference = 'Stop'
