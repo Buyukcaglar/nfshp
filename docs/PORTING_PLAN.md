@@ -1347,8 +1347,8 @@ console build: big-endian data handling and the tighter main-memory budget.
    writes `build/ps3/game/NFHP30001.pkg` with the port's own PARAM.SFO (`src/resources/ps3/sfo.xml`:
    1080p among the resolutions, version 01.00); the game reads the player's disc image from
    `USRDIR/nfshp2.iso` or `/dev_hdd0/PS2ISO/` and shows a system message when there is none.
-   Player documentation: `docs/PS3_INSTALL.md`. Open: `ICON0.PNG` is the original box art (EA's); a
-   port-made icon is needed before the package is shared.
+   Player documentation: `docs/PS3_INSTALL.md`. `ICON0.PNG` stays (AI-made derivative art; the owner's
+   decision, 6 Dec).
 
 ## Phase 4 - Finish
 
