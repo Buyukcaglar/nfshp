@@ -853,6 +853,17 @@ void ecstasyViewsApplyMode(CarCinematicServices* services)
     }
     default:break; // Source unsigned mode>=5 returns without layout writes.
     }
+    // Diagnostics: every change of the applied layout, with the two player views' rectangles.
+    static int loggedLayout=-1;
+    if(services->appliedPresentationLayout!=loggedLayout) {
+        loggedLayout=services->appliedPresentationLayout;
+        char detail[200];
+        std::snprintf(detail,sizeof(detail),"applied=%d computed=%d one=%d,%d,%d,%d,%d two=%d,%d,%d,%d,%d cams=%d,%d,%d",
+            loggedLayout,services->presentationLayout,first.left,first.top,first.width,first.height,first.enabled,
+            second.left,second.top,second.width,second.height,second.enabled,
+            one.last!=nullptr,two.last!=nullptr,mirror.last!=nullptr);
+        hp2::platform::RecordSessionEvent("view.layout",detail);
+    }
 }
 
 void ecstasyViewAttachCameraMover(CarCinematicServices* services,
@@ -3585,12 +3596,19 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // The car previews share the same centered design area as their menu.
         const auto& display=*views.screens[0].target;
         const auto fit=hp2::nativeFitAspect({display.width,display.height},{4,3});
+        // Two-player Select Car (layout 3): each player's preview keeps its own half of that
+        // area, player one's the top half, as the split layout gives them on the full screen.
+        const bool split=views.appliedPresentationLayout==3;
         for(std::size_t i=1;i<3;++i) {
             auto& view=views.screens[i];
             for(auto* target:{view.target,view.auxiliaryTarget}) {
                 if(!target || !target->enabled)continue;
                 target->left=(display.width-fit.first)/2;target->top=(display.height-fit.second)/2;
                 target->width=fit.first;target->height=fit.second;
+                if(split) {
+                    target->height=fit.second/2;
+                    if(i==2)target->top+=fit.second-target->height;
+                }
             }
         }
     }
