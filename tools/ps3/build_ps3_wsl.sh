@@ -29,7 +29,7 @@ powerpc64-ps3-elf-strip "$WORK/NFSHP2PS3.elf" -o "$OUT/NFSHP2PS3.stripped.elf"
 sprxlinker "$OUT/NFSHP2PS3.stripped.elf"
 make_self_npdrm "$OUT/NFSHP2PS3.stripped.elf" "$OUT/pkg/USRDIR/EBOOT.BIN" "$CONTENTID" > /dev/null
 cp "$REPO/src/resources/ps3/ICON0.PNG" "$OUT/pkg/ICON0.PNG"
-sfo --title "$TITLE" --appid "$APPID" -f "$PS3DEV/bin/sfo.xml" "$OUT/pkg/PARAM.SFO"
+sfo --title "$TITLE" --appid "$APPID" -f "$REPO/src/resources/ps3/sfo.xml" "$OUT/pkg/PARAM.SFO"
 pkg --contentid "$CONTENTID" "$OUT/pkg/" "$OUT/$APPID.pkg" > /dev/null
 package_finalize "$OUT/$APPID.pkg"
 ls -l "$OUT/$APPID.pkg"

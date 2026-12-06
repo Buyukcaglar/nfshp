@@ -8,7 +8,7 @@ Game data is never committed; `_references/` is excluded locally.
 
 | | PS Vita | PS3 |
 |---|---|---|
-| Output resolution | 960x544 native | 1920x1080 native, falling back to 720p and then 480p only where the display does not offer the mode (owner decision, 3 Dec 2026; the build still renders 1280x720 until the change is made with the performance audit's findings) |
+| Output resolution | 960x544 native | 1920x1080 native, falling back to 720p and then 480p only where the display does not offer the mode (owner decisions, 3 and 6 Dec 2026). Every PS3 test and benchmark runs at 1080p; nothing forces a lower mode. Frame rate is traded through Options > Display > Graphics (Quality / Performance), never through the resolution |
 | GPU path | GXM (SGX543MP4+), hardware shaders | RSX (GCM), hardware vertex/fragment programs |
 | CPU | ARM Cortex-A9, little-endian | Cell PPU, big-endian, 2 hardware threads |
 | Memory to design for | about 256 MB main, 128 MB video | about 200 MB main, 256 MB video |
@@ -1251,6 +1251,27 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     - Pause 2 of runs 113-114 (dense scenery, little smoke): the RSX takes 44-46 ms a frame,
       29 ms of it the screen pass's ~2,900 opaque solid strips. At 1080p that, not smoke, is
       the limit in the heaviest scenery.
+    - Graphics: Quality / Performance (runs 161-165, 6 Dec; owner's decisions: 1080p is the target and
+      every test and benchmark runs at it, so `video_mode.txt` and `console.py mode` are gone; frame
+      rate is the player's choice instead). Options > Display gets a tenth row, Graphics (a copy of
+      the Zone Cams row one step below Calibrate Display Offset, in the screen's menu and scrolling
+      list: `NativeDisplayValueRow`, options.cpp), on hosts with `HasGraphicsMode` (the PS3). The
+      choice lives in `USRDIR/save/graphics.txt`, not in the PS2 save layout, applies at once
+      (`hp2::nativeGraphicsPerformance`) and is logged (`graphics.mode`). The scroll arrows allow a
+      quarter row of slack (the copied value text sits a little below its label: run 161 showed a
+      stray down arrow on the last row). Performance draws the modulate draws with
+      `hp2_fast{0,1,2}_f.fcg`: as `hp2_mod*` but tex2D, so the RSX picks the mip level from the
+      screen derivatives instead of the GS rule (9-12 instructions and 2 registers against 16-19 and
+      3). `rsx_debug` `0` (with `X`: alternate blocks) turns it on for A/B runs. Run 164 (scenario 11,
+      car 37, seed 20261202, 1080p): paused in the dense forest the RSX takes 26.1 against 38.2 ms a
+      frame, 36.7 against 25.4 frames a second; driving, 16 alternated windows 22.8 against 25.7 ms a
+      frame, most in the heaviest (48.5 -> 31.4, 39.4 -> 27.3, 36.6 -> 23.8). Picture: the same frozen
+      frame differs by 0.7 levels on average, distant foliage a little softer; nothing else moves.
+      Rejected: the mirror's view every other frame. Run 165 (`XQ`: no mirror view at all) gives 22.5
+      against 25.5 ms, so half-rate would save about 1.5 ms for a visibly stepped mirror; players can
+      switch the mirror off (Display > Rearview Mirror). Runs 162-163 are void: `R`, the first letter
+      used, already selects the CPU resident-strip path (`debugFlags.find('R')`); every letter and
+      digit 1-9 is taken, so `0` was used.
   - Tools: `tools/ps3/console.py` (upload/select/press/shot/log/cleanup); `shot OUT FLAGS`
     renders one audited frame with rsx_debug-style flags (`u` untextured, `d` no depth test,
     `w` white textures, `f` no fog).
@@ -1319,8 +1340,15 @@ console build: big-endian data handling and the tighter main-memory budget.
 4. Renderer: `src/render/rsx/` - GCM command buffer backend, 1920x1080, vertex and fragment
    programs, DXT textures in video memory, swizzled where it pays.
 5. Memory: main budget is the tightest here; push textures and geometry into RSX memory.
-6. Performance target: locked 30 fps in race at 1080p, stretch 60 fps.
-7. Package as PKG with data on the internal HDD.
+6. Performance target: locked 30 fps in race at 1080p, stretch 60 fps. Dense scenery is still below it
+   in Quality; Options > Display > Graphics: Performance lifts the heaviest scenes by up to 44 %
+   (run 164, progress log).
+7. Package as PKG with data on the internal HDD. Done (6 Dec): `tools/ps3/build_ps3_wsl.sh [Release]`
+   writes `build/ps3/game/NFHP30001.pkg` with the port's own PARAM.SFO (`src/resources/ps3/sfo.xml`:
+   1080p among the resolutions, version 01.00); the game reads the player's disc image from
+   `USRDIR/nfshp2.iso` or `/dev_hdd0/PS2ISO/` and shows a system message when there is none.
+   Player documentation: `docs/PS3_INSTALL.md`. Open: `ICON0.PNG` is the original box art (EA's); a
+   port-made icon is needed before the package is shared.
 
 ## Phase 4 - Finish
 

@@ -37,6 +37,10 @@ public:
     // rsx_debug.txt-style switches applied to that one frame only (empty: none).
     void RequestScreenshot(const char* path, const char* flags = "");
 
+    // A black frame, for screens the game does not draw (the host's start-up message dialog,
+    // which the system draws over the application's flipped frames). Paced by the flip queue.
+    void PresentBlank();
+
     unsigned Width() const noexcept;
     unsigned Height() const noexcept;
     // rsx_debug.txt M (A/B tests): frames are sealed in draw order instead of being read

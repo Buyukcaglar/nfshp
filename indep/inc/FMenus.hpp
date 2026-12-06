@@ -309,7 +309,8 @@ struct MainMenuScreenServices {
     const FrontendRaceSetupBindings* raceSetup{};
     const ::CarSoundBindings* sounds{};
     FrontendDemoMode* demoMode{};
-    NativeApplicationHost* pcHost{};
+    NativeApplicationHost* pcHost{};    // the PC host only (its settings pages)
+    NativeApplicationHost* host{};      // every host
     MemcardScreens* profiles{};
     std::function<void(const NativePcSettings&)> applyPcDisplay{};
 };

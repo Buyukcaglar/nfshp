@@ -11,8 +11,6 @@
                                                    FLAGS: rsx_debug-style switches for that frame only
   python -I tools/ps3/console.py flags FLAGS       write rsx_debug.txt ("-": delete it); a running game reads it
                                                    every 300 frames (A/B tests within one race)
-  python -I tools/ps3/console.py mode 720|480|-    write video_mode.txt: start the next launch below 1080p
-                                                   ("-": delete it, back to 1080p first)
   python -I tools/ps3/console.py trace start|stop|dump  write perf_trace.trigger (the game reads it every 30
                                                    submissions; dump only after stop)
   python -I tools/ps3/console.py traces OUTDIR     fetch every nfshp2_perf_*.jsonl dump into OUTDIR and delete
@@ -214,14 +212,6 @@ if __name__ == '__main__':
         else:
             put(USR + '/rsx_debug.txt', arg.encode())
         print('rsx_debug.txt:', arg or '-')
-    elif cmd == 'mode':
-        if arg in ('720', '480'):
-            put(USR + '/video_mode.txt', arg.encode())
-        elif arg == '-':
-            delete(USR + '/video_mode.txt')
-        else:
-            raise SystemExit('mode 720, 480 or -')
-        print('video_mode.txt:', arg)
     elif cmd == 'trace':
         if arg not in ('start', 'stop', 'dump'):
             raise SystemExit('trace start, stop or dump')

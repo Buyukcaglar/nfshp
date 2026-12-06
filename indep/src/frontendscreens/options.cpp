@@ -1926,8 +1926,92 @@ public:
 
 namespace hp2::frontend {
 namespace {
+// Options > Display gets a tenth row on hosts with a graphics choice (PS3): "Graphics", Quality or
+// Performance (NativeApplicationHost::SetGraphicsMode). It is a copy of the Zone Cams row (label and
+// value) one row step below the last authored row, added to the screen's menu and its scrolling list,
+// so it scrolls, highlights and takes Left/Right like the authored rows. The setting lives in the
+// host, not in the PS2 save layout. Removed again with the screen.
+class NativeDisplayValueRow final {
+public:
+    static constexpr std::uint32_t LabelKey=0x52e039fcu; // MenuFirst63+9
+    static constexpr std::uint32_t ValueKey=0x52e039fdu;
+    NativeDisplayValueRow(MainMenuScreenServices& services,std::uint32_t screen):ui_(*services.ui)
+    {
+        auto& resources=*ui_.resources;
+        resources_=resources.FindScreen(screen);
+        auto* node=services.screens->FindScreen(static_cast<std::int32_t>(screen));
+        screen_=node?node->FindFlailerScreen(static_cast<std::int32_t>(screen)):nullptr;
+        Require(resources_ && screen_ && screen_->menu,"Display graphics row has no active Display menu");
+        menu_=screen_->menu;
+        const auto* label=static_cast<const FlailerTextChunk*>(resources.FindObject(screen,0x52e039f8u,1)); // Zone Cams
+        const auto* value=static_cast<const FlailerTextChunk*>(resources.FindObject(screen,0x8fe4086bu,1));
+        const auto* last=resources.FindObject(screen,0x52e039fbu);       // Calibrate display offset
+        const auto* beforeLast=resources.FindObject(screen,0x52e039fau);
+        Require(label && value && last && beforeLast && !resources.FindObject(screen,LabelKey) && !resources.FindObject(screen,ValueKey),
+            "Display graphics row requires the original nine-row Display page");
+        float x{},labelY{},lastY{},beforeLastY{};
+        resources.GetTopLeft(*label,x,labelY,ui_.language);
+        resources.GetTopLeft(*last,x,lastY,ui_.language);
+        resources.GetTopLeft(*beforeLast,x,beforeLastY,ui_.language);
+        const float offset=lastY+(lastY-beforeLastY)-labelY;
+        label_=Clone(*label,LabelKey,"GRAPHICS_LABEL",offset);
+        value_=Clone(*value,ValueKey,"GRAPHICS_VALUE",offset);
+        item_=std::make_unique<FlailerMenuItem>(menu_,LabelKey,9);
+        item_->object=label_.get();item_->ResetSavedParameters();
+        item_->previous=menu_->root.previous;item_->next=&menu_->root;
+        item_->previous->next=item_.get();menu_->root.previous=item_.get();
+    }
+    ~NativeDisplayValueRow()
+    {
+        // As NativeMainMenuRow: a normal deactivation has already destroyed the authored menu.
+        if(item_ && screen_->menu==menu_) {
+            if(menu_->current==item_.get())menu_->current=menu_->root.next==item_.get()?nullptr:menu_->root.next;
+            item_->previous->next=item_->next;item_->next->previous=item_->previous;
+        }
+        item_.reset();
+        for(auto* object:{label_.get(),value_.get()}) {
+            object->DeleteFlailerStrip();object->previous->next=object->next;object->next->previous=object->previous;
+            --resources_->textCount;
+        }
+    }
+    void SetTexts(const char* label,const char* value) {label_->SetString(label);value_->SetString(value);}
+private:
+    std::unique_ptr<FlailerTextChunk> Clone(const FlailerTextChunk& source,std::uint32_t key,const char* name,float offset)
+    {
+        auto object=std::make_unique<FlailerTextChunk>(source);
+        object->next=nullptr;object->previous=nullptr;object->strip=nullptr;
+        object->key=key;object->name.fill(0);std::memcpy(object->name.data(),name,std::strlen(name));
+        object->topLeftY+=offset;object->visible=1;object->updateKind=10;
+        object->textCapacity=64;object->ownedText.assign(65,0);object->text=object->ownedText.data();object->languageId=0;
+        object->previous=resources_->objects.previous;object->next=&resources_->objects;
+        object->previous->next=object.get();resources_->objects.previous=object.get();
+        ++resources_->textCount;
+        return object;
+    }
+    FlailerUiState& ui_;
+    FlailerScreenResource* resources_{};
+    FlailerScreen* screen_{};
+    FlailerMenu* menu_{};
+    std::unique_ptr<FlailerTextChunk> label_,value_;
+    std::unique_ptr<FlailerMenuItem> item_;
+};
+
+using GraphicsTranslation=std::array<const char*,6>;
+constexpr GraphicsTranslation GraphicsLabel{"Graphics","Graphismes","Grafik","Grafica","Graficos","Grafik"};
+constexpr GraphicsTranslation GraphicsQuality{"Quality","Qualite","Qualitaet","Qualita","Calidad","Kvalitet"};
+constexpr GraphicsTranslation GraphicsPerformance{"Performance","Performance","Leistung","Prestazioni","Rendimiento","Prestanda"};
+constexpr GraphicsTranslation GraphicsHint{
+    "Quality shows every detail. Performance favours a steady frame rate.",
+    "Qualite : tous les details. Performance : une image plus fluide.",
+    "Qualitaet zeigt jedes Detail. Leistung bevorzugt eine stabile Bildrate.",
+    "Qualita mostra ogni dettaglio. Prestazioni privilegia la fluidita.",
+    "Calidad muestra cada detalle. Rendimiento prioriza la fluidez.",
+    "Kvalitet visar varje detalj. Prestanda ger jamnare bildfrekvens."};
+
 class DisplayOptionsScreen final:public OptionsScreenBase {
     GlobalDisplaySettings editing_;
+    NativeApplicationHost* host_{};
+    std::unique_ptr<NativeDisplayValueRow> graphics_; // before scrolling_: it must outlive the list
     FlailerScrollingMenuList scrolling_;
     FlailerLeftRightArrowScroll arrows_;
     FlailerAnimatedBlurb blurb_;
@@ -1936,6 +2020,8 @@ class DisplayOptionsScreen final:public OptionsScreenBase {
 public:
     DisplayOptionsScreen(MainMenuScreenServices& services,std::uint32_t screen)
         :OptionsScreenBase(services,screen),editing_(services.frontend->displaySettings),
+         host_(services.host && services.host->HasGraphicsMode()?services.host:nullptr),
+         graphics_(host_?std::make_unique<NativeDisplayValueRow>(services,screen):nullptr),
          scrolling_(*services.ui,screen,MenuFirst63,MenuFirst63+6,0xedf2e4eeu,0x20d73d01u,0xc67cfb4au),
          arrows_(*services.ui,screen,0xd1cda594u,0x9345e4a7u),
          blurb_(*services.ui,screen,0x75980cf0u,0x75980cf0u,0x70a404ecu)
@@ -1945,6 +2031,11 @@ public:
             0x52e039f6u,0x52e039f7u,0x52e039f8u,0x52e039f9u,0x52e039fau,0x52e039fbu,
             0x55cb09f2u,0x2e931f1bu,0x03d90172u,0x5610f2f4u,0x8fe4086bu,0x422313cbu};
         scrolling_.AddObjects(objects,std::size(objects));scrolling_.SetItemCount(9);
+        if(graphics_) {
+            constexpr std::uint32_t added[]={NativeDisplayValueRow::LabelKey,NativeDisplayValueRow::ValueKey};
+            scrolling_.AddObjects(added,std::size(added));scrolling_.SetItemCount(10);
+            RedrawGraphics();
+        }
         // Final1F354C/1F3564 set the same real clipping polygon on both arrows.
         for(const auto key:{0xd1cda594u,0x9345e4a7u}) {
             auto* object=services.ui->resources->FindObject(screen,key);
@@ -1953,6 +2044,17 @@ public:
         }
     }
     void HandleHighlight(ScreenMessage,ScreenCallbackData&,std::uint32_t) override {}
+    std::size_t Language() const
+    {
+        return static_cast<std::size_t>(std::clamp(state_->services.ui->language->currentLanguage,0,5));
+    }
+    void RedrawGraphics()
+    {
+        const auto language=Language();
+        const bool performance=host_->GraphicsMode()==NativeGraphicsMode::Performance;
+        graphics_->SetTexts(GraphicsLabel[language],(performance?GraphicsPerformance:GraphicsQuality)[language]);
+    }
+    std::uint32_t LastKey() const {return MenuFirst63+(graphics_?9u:8u);}
     void Redraw(std::size_t index)
     {
         std::uint32_t language{};
@@ -2003,18 +2105,24 @@ public:
                 else if(index==4)editing_.authoredOption6=editing_.authoredOption6==0;
                 else editing_.authoredOption7=editing_.authoredOption7==0;
                 Redraw(index);data.sound=index>=4?1:(direction<0?1:2);
+            } else if(graphics_ && data.key==NativeDisplayValueRow::LabelKey) {
+                host_->SetGraphicsMode(host_->GraphicsMode()==NativeGraphicsMode::Quality?
+                    NativeGraphicsMode::Performance:NativeGraphicsMode::Quality);
+                RedrawGraphics();data.sound=1;
             }
             state.selectionChange.ForceStart();
         } else if(message==ScreenMessage::Highlight) {
             constexpr std::int32_t blurbs[]={0x24cac,0x24cad,0x24cae,0x24caf,0x24cb1,0x24cb2,0x24cb3,0x24cb4,0x24cb5};
             const auto index=data.key-MenuFirst63;
-            const auto value=index<Values.size()?Values[index]:0;
-            if(index>=6)state.selectionChange.SetCurrentMenuItem(0);
-            blurb_.NewText(index<std::size(blurbs)?blurbs[index]:0);
+            const bool graphics=graphics_ && data.key==NativeDisplayValueRow::LabelKey;
+            const auto value=graphics?NativeDisplayValueRow::ValueKey:index<Values.size()?Values[index]:0;
+            if(index>=6 && !graphics)state.selectionChange.SetCurrentMenuItem(0);
+            if(graphics)blurb_.NewText(GraphicsHint[Language()]);
+            else blurb_.NewText(index<std::size(blurbs)?blurbs[index]:0);
             state.selectionChange.SetCurrentMenuItem(value);arrows_.SetCurrentItem(value);
             OptionsScreenBase::HandleHighlight(message,data,scrolling_.GetCurrentMenuMask());
         } else if((message==ScreenMessage::Previous && data.key==MenuFirst63) ||
-                  (message==ScreenMessage::Next && data.key==MenuFirst63+8))data.value=1;
+                  (message==ScreenMessage::Next && data.key==LastKey()))data.value=1;
         else if(message==ScreenMessage::Select) {
             const char* destination=nullptr;
             if(data.key==MenuFirst63+6)destination="Customize P1 HUD";

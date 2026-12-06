@@ -284,6 +284,10 @@ private:
 int runNativeWindowsApplication(int argc,const wchar_t* const* argv);
 #endif
 enum class NativeMenuTextKey : char { Left=1,Right,Home,End,Delete };
+// The player's Graphics choice on hosts that offer one (PS3: Options > Display > Graphics).
+// Quality keeps the full picture; Performance trades parts of it for frame rate, never the
+// output resolution.
+enum class NativeGraphicsMode : std::uint8_t { Quality,Performance };
 class NativeApplicationHost {
 public:
     virtual ~NativeApplicationHost()=default;
@@ -334,6 +338,9 @@ public:
     virtual void SetDrivingTriggers(std::int32_t,std::uint32_t,std::uint32_t) noexcept {}
     virtual const NativePcSettings* PcSettings() const noexcept {return nullptr;}
     virtual bool SavePcSettings(const NativePcSettings&,std::string&) {return false;}
+    virtual bool HasGraphicsMode() const noexcept {return false;}
+    virtual NativeGraphicsMode GraphicsMode() const noexcept {return NativeGraphicsMode::Quality;}
+    virtual void SetGraphicsMode(NativeGraphicsMode) {} // applies at once and is kept for the next start
     virtual void PreviewDualSenseVolume(std::int32_t,std::optional<std::int32_t>) noexcept {}
     virtual void PreviewMasterVolume(std::optional<std::int32_t>) noexcept {}
     virtual std::string InputDeviceName(std::int32_t) const {return {};}

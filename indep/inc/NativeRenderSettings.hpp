@@ -62,6 +62,11 @@ inline std::atomic<bool> nativeParticleCenterCull{true};
 #else
 inline std::atomic<bool> nativeParticleCenterCull{false};
 #endif
+// The player's Graphics choice (NativeGraphicsMode::Performance), published by hosts that offer one
+// (PS3: Options > Display > Graphics). Read by the renderer and the scene code each frame; it changes
+// parts of the picture for frame rate, never the output resolution. Atomic: the menu sets it on the
+// game thread, the PS3 renderer reads it on its own.
+inline std::atomic<bool> nativeGraphicsPerformance{false};
 // Host A/B switch (PS3 rsx_debug j): the scene jobs run on the calling thread only
 // (NativeSceneEffectiveHardwareConcurrency reports one processor). Atomic: the PS3
 // renderer sets it from its own thread.

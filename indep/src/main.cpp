@@ -698,6 +698,7 @@ struct ApplicationRuntime::Storage {
         demoMode.screens=&screens;demoMode.frontend=&profilesOwner;demoMode.raceSetup=&setup;
         demoMode.demoDisc=&demo;demoMode.files=&files;
         menus={&ui,&screens,&profilesOwner,&setup,&soundBindings,&demoMode};
+        menus.host=&host;
         startup={&menus,&joylog,dynamicTextures.get()};
         menusBound=true;
         BindFrontendStartup(startup);

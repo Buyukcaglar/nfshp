@@ -618,8 +618,12 @@ struct FlailerScrollingMenuList::Storage {
     }
     bool Show(bool upwards) const {
         if(count<8)return false;
+        // A quarter of a row's step: an object of the top or bottom row that sits a little off its
+        // label (Display's added Graphics value text) is still on that row. The authored rows lie
+        // whole steps apart, so they are unaffected.
+        const float slack=(bottom-top)/24.0f;
         for(const auto& entry:elements)
-            if(upwards ? entry->position.desiredValue<top : bottom<entry->position.desiredValue)return true;
+            if(upwards ? entry->position.desiredValue<top-slack : bottom+slack<entry->position.desiredValue)return true;
         return false;
     }
 };

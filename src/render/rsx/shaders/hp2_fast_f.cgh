@@ -1,0 +1,24 @@
+// RSX fragment program for the common draw in Graphics: Performance (NativeGraphicsMode): as
+// hp2_mod_f.cgh (modulate, textured, no premultiply, no bring-up view), but the RSX picks the
+// mip level from the texture coordinates' screen derivatives (tex2D) instead of the GS rule
+// LOD = (log2(1/|Q|) << L) + K per pixel: no log2, no per-pixel level arithmetic. The picture
+// differs only in which mip level a pixel samples. HP2_ALPHA_TEST as in hp2_mod_f.cgh. The rules
+// of hp2_f.fcg still hold: inputs read once with an ADD, no branches or comparisons
+// (`cgc -profile fp40` must list "0 H-regs").
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColorIn : TEXCOORD1, float4 vModeIn : TEXCOORD2,
+    float4 vExtra : TEXCOORD3, uniform sampler2D uTexture) : COLOR
+{
+    const float4 zero = vExtra.zzzz;
+    const float4 extra = vExtra + zero;
+    const float4 colourIn = vColorIn + zero;
+    const float4 texcoord = vTexcoord + zero;
+    float4 s = tex2D(uTexture, texcoord.xy / texcoord.z);
+    s.a = s.a * (255.0 / 128.0);
+    const float4 r = s * float4(colourIn.rgb, extra.x);
+#if HP2_ALPHA_TEST == 1
+    clip(r.a - 1.0 / 65536.0);
+#elif HP2_ALPHA_TEST == 2
+    clip(r.a - 49.0 / 128.0);
+#endif
+    return r;
+}

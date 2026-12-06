@@ -449,6 +449,7 @@ if(PS3)
     set(HP2_RSX_SHADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/rsx_shaders)
     set(HP2_RSX_SHADER_HEADERS)
     foreach(shader hp2_v.vcg hp2_f.fcg hp2_fog_f.fcg hp2_lean_f.fcg hp2_mod0_f.fcg hp2_mod1_f.fcg hp2_mod2_f.fcg
+            hp2_fast0_f.fcg hp2_fast1_f.fcg hp2_fast2_f.fcg
             hp2_part0_f.fcg hp2_part1_f.fcg hp2_part2_f.fcg hp2_fxaa_f.fcg hp2_copy_f.fcg hp2_depth_f.fcg)
         get_filename_component(stem ${shader} NAME_WE)
         get_filename_component(extension ${shader} EXT)
@@ -466,6 +467,7 @@ if(PS3)
                 ${blob} ${HP2_RSX_SHADER_DIR}/${stem}_program.h ${stem}_program
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/${shader}
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/hp2_mod_f.cgh
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/hp2_fast_f.cgh
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/render/rsx/shaders/hp2_part_f.cgh tools/ps3/bin2header.py
             VERBATIM)
         list(APPEND HP2_RSX_SHADER_HEADERS ${HP2_RSX_SHADER_DIR}/${stem}_program.h)

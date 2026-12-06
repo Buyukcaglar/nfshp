@@ -24,6 +24,7 @@
 #include <sys/systime.h>
 #include <sys/thread.h>
 #include <sysutil/sysutil.h>
+#include <sysutil/msg.h>
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -68,6 +69,8 @@ namespace {
 
 constexpr const char* kDataDirectory = "/dev_hdd0/game/NFHP30001/USRDIR";
 constexpr const char* kSaveDirectory = "/dev_hdd0/game/NFHP30001/USRDIR/save";
+// The player's Options > Display > Graphics choice: "quality" or "performance" (Ps3Host::SetGraphicsMode).
+constexpr const char* kGraphicsFile = "/dev_hdd0/game/NFHP30001/USRDIR/save/graphics.txt";
 constexpr const char* kLogFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2.log";
 constexpr const char* kErrorFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_error.txt";
 constexpr const char* kShotTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_shot.trigger";
@@ -516,7 +519,32 @@ private:
 // ---------------------------------------------------------------- host
 class Ps3Host final : public hp2::NativeApplicationHost {
 public:
-    Ps3Host() { nextFrame_ = hp2::NativeFrameTiming::Clock::now(); }
+    Ps3Host()
+    {
+        nextFrame_ = hp2::NativeFrameTiming::Clock::now();
+        if (std::FILE* file = std::fopen(kGraphicsFile, "r")) {
+            char word[32]{};
+            if (std::fscanf(file, "%31s", word) == 1 && std::strcmp(word, "performance") == 0)
+                graphicsMode_ = hp2::NativeGraphicsMode::Performance;
+            std::fclose(file);
+        }
+        hp2::nativeGraphicsPerformance.store(graphicsMode_ == hp2::NativeGraphicsMode::Performance);
+        LogEvent("graphics.mode", graphicsMode_ == hp2::NativeGraphicsMode::Performance ? "performance" : "quality");
+    }
+
+    bool HasGraphicsMode() const noexcept override { return true; }
+    hp2::NativeGraphicsMode GraphicsMode() const noexcept override { return graphicsMode_; }
+    void SetGraphicsMode(hp2::NativeGraphicsMode mode) override
+    {
+        graphicsMode_ = mode;
+        const bool performance = mode == hp2::NativeGraphicsMode::Performance;
+        hp2::nativeGraphicsPerformance.store(performance);
+        if (std::FILE* file = std::fopen(kGraphicsFile, "w")) {
+            std::fputs(performance ? "performance\n" : "quality\n", file);
+            std::fclose(file);
+        }
+        LogEvent("graphics.mode", performance ? "performance" : "quality");
+    }
 
     bool RuntimePublishesVideoBlanks() const noexcept override { return true; }
     bool PollEvents() override
@@ -987,6 +1015,7 @@ public:
 
 private:
     std::unique_ptr<hp2::render::rsx::RsxDevice> device_;
+    hp2::NativeGraphicsMode graphicsMode_{hp2::NativeGraphicsMode::Quality};
     Ps3AudioOut audio_;
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     hp2::NativeFrameTiming::Clock::time_point lastAudioStats_{};
@@ -1047,6 +1076,30 @@ void WriteErrorFile(const char* message)
 
 void SessionSink(const char* event, const char* detail) noexcept { LogEvent(event, detail); }
 
+// A system message on screen before the game itself runs (no game data): the renderer flips black
+// frames under the dialog until the player confirms it or quits from the XMB.
+void ShowStartupMessage(const char* text)
+{
+    try {
+        auto device = hp2::render::rsx::RsxDevice::Create(SessionSink);
+        static std::atomic<bool> closed;
+        closed = false;
+        const auto type = static_cast<msgType>(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON);
+        if (msgDialogOpen2(type, text, [](msgButton, void*) { closed = true; }, nullptr, nullptr) != 0) return;
+        while (!closed && !g_quitRequested) {
+            sysUtilCheckCallback();
+            device->PresentBlank();
+        }
+        if (!closed) msgDialogAbort();
+        for (int frame = 0; frame < 30; ++frame) { // let the dialog's closing animation finish
+            sysUtilCheckCallback();
+            device->PresentBlank();
+        }
+    } catch (const std::exception& error) {
+        LogEvent("startup.message_failed", error.what());
+    }
+}
+
 // ---------------------------------------------------------------- game thread
 // The game runs on its own thread with a large stack: the frame builder keeps big scratch
 // arrays on the stack (64 KB in EcstasyFrame::AttachSolidPolys alone) and the primary
@@ -1084,8 +1137,13 @@ void GameThread(void*)
     }
     try {
         const auto data = FindGameData();
-        if (data.empty())
+        if (data.empty()) {
+            ShowStartupMessage("The Need for Speed: Hot Pursuit 2 disc image was not found.\n\n"
+                               "Copy your PS2 disc image to /dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso, or keep it in "
+                               "/dev_hdd0/PS2ISO/ with \"Hot Pursuit 2\" or its serial (SLUS-20362, SLES-50731) in "
+                               "its name, then start the game again.");
             throw std::runtime_error("Game data not found: copy the disc image to /dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso");
+        }
         LogEvent("launch.resources", data.string().c_str());
 
         auto files = std::make_unique<hp2::GameResources>(data);

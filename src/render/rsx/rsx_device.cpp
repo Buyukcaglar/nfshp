@@ -14,6 +14,9 @@
 #include "hp2_copy_f_program.h"
 #include "hp2_depth_f_program.h"
 #include "hp2_fxaa_f_program.h"
+#include "hp2_fast0_f_program.h"
+#include "hp2_fast1_f_program.h"
+#include "hp2_fast2_f_program.h"
 #include "hp2_lean_f_program.h"
 #include "hp2_mod0_f_program.h"
 #include "hp2_mod1_f_program.h"
@@ -378,6 +381,11 @@ struct RsxDevice::Impl {
     };
     ExtraFragment leanFragment;
     std::array<ExtraFragment, 3> modulateFragments;
+    // Graphics: Performance (hp2::GraphicsPerformance: the player's choice, or rsx_debug 0 for
+    // an A/B in one race): those draws use hp2_fast{0,1,2}_f.fcg, where the RSX picks the mip level from the
+    // screen derivatives instead of the GS rule (9 to 12 instructions and 2 registers against
+    // 16 to 19 and 3).
+    std::array<ExtraFragment, 3> fastFragments;
     // Particle draws with such a mode use hp2_part{0,1,2}_f.fcg instead (rsx_debug p: the
     // modulate ones): the same result without the level-of-detail arithmetic, since every
     // particle quad has w = 1 and q = 1.
@@ -563,6 +571,7 @@ struct RsxDevice::Impl {
         hp2::hp2TestModes[hp2::kTestDrawDigestCheck].store(mode('l'), std::memory_order_relaxed);
         hp2::hp2TestModes[hp2::kTestPpuParticleStep].store(mode('S'), std::memory_order_relaxed);
         hp2::hp2TestModes[hp2::kTestParticleStepCheck].store(mode('s'), std::memory_order_relaxed);
+        hp2::hp2TestModes[hp2::kTestPerformance].store(mode('0'), std::memory_order_relaxed);
     }
     bool Debug(char flag) const
     {
@@ -759,20 +768,13 @@ struct RsxDevice::Impl {
 void RsxDevice::Impl::ConfigureVideo()
 {
     // 1080p is the target; 720p and then 480p are taken only where the display does not offer
-    // the mode before them. USRDIR/video_mode.txt ("720" or "480") starts the list lower, for
-    // measurements against the earlier 720p runs (console.py cleanup removes it).
+    // the mode before them (owner's rule: no test or benchmark starts below 1080p).
     struct Mode {
         u8 id;
         unsigned lines;
     };
     static const Mode modes[] = {{static_cast<u8>(VIDEO_RESOLUTION_1080), 1080},
         {static_cast<u8>(VIDEO_RESOLUTION_720), 720}, {static_cast<u8>(VIDEO_RESOLUTION_480), 480}};
-    unsigned limit = 1080;
-    if (std::FILE* file = std::fopen("/dev_hdd0/game/NFHP30001/USRDIR/video_mode.txt", "r")) {
-        unsigned asked = 0;
-        if (std::fscanf(file, "%u", &asked) == 1 && (asked == 720 || asked == 480)) limit = asked;
-        std::fclose(file);
-    }
     videoResolution resolution{};
     u8 chosen = 0;
     char offered[96]{};
@@ -782,7 +784,7 @@ void RsxDevice::Impl::ConfigureVideo()
         if (length < static_cast<int>(sizeof(offered)))
             length += std::snprintf(offered + length, sizeof(offered) - static_cast<std::size_t>(length), "%s%u=%d",
                 length ? " " : "", mode.lines, available);
-        if (chosen || mode.lines > limit || available != 1) continue;
+        if (chosen || available != 1) continue;
         if (videoGetResolution(mode.id, &resolution) == 0) chosen = mode.id;
     }
     if (!chosen) throw std::runtime_error("No usable video resolution (1080p, 720p or 480p)");
@@ -799,8 +801,8 @@ void RsxDevice::Impl::ConfigureVideo()
     width = resolution.width;
     height = resolution.height;
     char detail[200];
-    std::snprintf(detail, sizeof(detail), "width=%u height=%u pitch=%u limit=%u offered: %s",
-        static_cast<unsigned>(width), static_cast<unsigned>(height), static_cast<unsigned>(colorPitch), limit, offered);
+    std::snprintf(detail, sizeof(detail), "width=%u height=%u pitch=%u offered: %s",
+        static_cast<unsigned>(width), static_cast<unsigned>(height), static_cast<unsigned>(colorPitch), offered);
     log("rsx.video_mode", detail);
 }
 
@@ -1028,6 +1030,9 @@ void RsxDevice::Impl::Initialize()
     LoadExtraFragment(hp2_mod0_f_program, modulateFragments[0], "hp2_mod0_f");
     LoadExtraFragment(hp2_mod1_f_program, modulateFragments[1], "hp2_mod1_f");
     LoadExtraFragment(hp2_mod2_f_program, modulateFragments[2], "hp2_mod2_f");
+    LoadExtraFragment(hp2_fast0_f_program, fastFragments[0], "hp2_fast0_f");
+    LoadExtraFragment(hp2_fast1_f_program, fastFragments[1], "hp2_fast1_f");
+    LoadExtraFragment(hp2_fast2_f_program, fastFragments[2], "hp2_fast2_f");
     LoadExtraFragment(hp2_part0_f_program, particleFragments[0], "hp2_part0_f");
     LoadExtraFragment(hp2_part1_f_program, particleFragments[1], "hp2_part1_f");
     LoadExtraFragment(hp2_part2_f_program, particleFragments[2], "hp2_part2_f");
@@ -1315,7 +1320,8 @@ void RsxDevice::Impl::CheckInlineCommands()
                 }
     // Fragment program loads: every program the batch loop uses, at two offsets.
     const rsxFragmentProgram* programs[] = {fragmentProgram, fogProgram, leanFragment.program, modulateFragments[0].program,
-        modulateFragments[1].program, modulateFragments[2].program, particleFragments[0].program,
+        modulateFragments[1].program, modulateFragments[2].program, fastFragments[0].program,
+        fastFragments[1].program, fastFragments[2].program, particleFragments[0].program,
         particleFragments[1].program, particleFragments[2].program, fxaaFragment.program, copyFragment.program,
         depthFragment.program};
     unsigned loads = 0, loadDiffer = 0;
@@ -1434,6 +1440,7 @@ void RsxDevice::Impl::Shutdown()
     if (fogUcode) rsxFree(fogUcode);
     fogUcode = nullptr;
     for (auto* extra : {&leanFragment, &modulateFragments[0], &modulateFragments[1], &modulateFragments[2],
+             &fastFragments[0], &fastFragments[1], &fastFragments[2],
              &particleFragments[0], &particleFragments[1], &particleFragments[2], &fxaaFragment, &copyFragment, &depthFragment}) {
         if (extra->ucode) rsxFree(extra->ucode);
         *extra = {};
@@ -2771,6 +2778,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
         // GPU cost experiments: q draws with hp2_lean_f.fcg; k cuts every draw's scissor to 8x8
         // pixels, which leaves the vertex, set-up and state work and almost no pixels.
         const bool leanOnly = Debug('q') && leanFragment.ucode;
+        const bool fastPrograms = hp2::GraphicsPerformance();
         const bool generalOnly = Debug('G');
         const bool tinyScissor = Debug('k');
         // The alpha test a batch needs (on by default; rsx_debug 6 keeps every test): test 1 discards a pixel whose alpha is 0,
@@ -2842,6 +2850,9 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
                 if (particle && particlePrograms && particleFragments[test].ucode) {
                     chosen = &particleFragments[test];
                     counter = 4;
+                } else if (fastPrograms && fastFragments[test].ucode) {
+                    chosen = &fastFragments[test];
+                    counter = test;
                 } else if (modulateFragments[test].ucode) {
                     chosen = &modulateFragments[test];
                     counter = test;
@@ -4045,6 +4056,15 @@ void RsxDevice::RequestScreenshot(const char* path, const char* flags)
     impl_->shotFlags = flags ? flags : "";
     impl_->shotStage = 1;
 }
+void RsxDevice::PresentBlank()
+{
+    auto& impl = *impl_;
+    impl.SetRenderTarget(impl.currentBuffer);
+    rsxSetClearColor(impl.context, 0xff000000u);
+    rsxClearSurface(impl.context, GCM_CLEAR_R | GCM_CLEAR_G | GCM_CLEAR_B | GCM_CLEAR_A);
+    impl.Flip();
+}
+
 unsigned RsxDevice::Width() const noexcept { return impl_->width; }
 unsigned RsxDevice::Height() const noexcept { return impl_->height; }
 bool RsxDevice::MaterializesDrawOrder() const noexcept

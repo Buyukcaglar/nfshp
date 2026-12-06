@@ -1,0 +1,19 @@
+<?xml version="1.0" ?>
+<!-- PARAM.SFO of the PS3 package (tools/ps3/build_ps3_wsl.sh). sfo --title/--appid set TITLE and
+     TITLE_ID. RESOLUTION 63: 480, 576, 720 and 1080 lines plus the wide 480/576 modes; the game
+     renders 1080p and falls back only where the display lacks it. SOUND_FORMAT 279: LPCM 2/5.1/7.1,
+     Dolby Digital, DTS. -->
+<sfo>
+	<value name="APP_VER" type="string">01.00</value>
+	<value name="ATTRIBUTE" type="integer">0</value>
+	<value name="BOOTABLE" type="integer">1</value>
+	<value name="CATEGORY" type="string">HG</value>
+	<value name="LICENSE" type="string">Native PS3 port of Need for Speed: Hot Pursuit 2 (PS2), GPL-3.0, built with the open PSL1GHT SDK. It needs the player's own disc image. Not affiliated with Electronic Arts or Sony Interactive Entertainment.</value>
+	<value name="PARENTAL_LEVEL" type="integer">0</value>
+	<value name="PS3_SYSTEM_VER" type="string">01.8000</value>
+	<value name="RESOLUTION" type="integer">63</value>
+	<value name="SOUND_FORMAT" type="integer">279</value>
+	<value name="TITLE" type="string">NFS Hot Pursuit 2</value>
+	<value name="TITLE_ID" type="string">NFHP30001</value>
+	<value name="VERSION" type="string">01.00</value>
+</sfo>

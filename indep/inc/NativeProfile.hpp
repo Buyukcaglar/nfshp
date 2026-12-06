@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include "indep/inc/NativeRenderSettings.hpp"
 
 namespace hp2 {
 
@@ -68,6 +69,7 @@ enum TestSwitch : int {
     kTestDrawDigestCheck, // l: the draw list built with and without the SPUs' digests, compared (the latter is drawn)
     kTestPpuParticleStep, // S: the particle step on the PPU, as before run 107
     kTestParticleStepCheck, // s: the particle step on the SPUs and on the PPU, compared bit for bit (the PPU's is kept)
+    kTestPerformance, // 0: Graphics: Performance whatever the player chose (GraphicsPerformance)
     kTestSwitchCount
 };
 inline std::atomic<int> hp2TestModes[kTestSwitchCount]{};
@@ -316,6 +318,12 @@ inline bool TestActive(TestSwitch which) noexcept
     const int mode = hp2TestModes[which].load(std::memory_order_relaxed);
     return mode == 1 || (mode == 2 && AbVariant() == 1);
 }
+// Graphics: Performance (NativeGraphicsMode, nativeGraphicsPerformance in NativeRenderSettings.hpp):
+// the player's choice, or the 0 test switch for A/B runs.
+inline bool GraphicsPerformance() noexcept
+{
+    return nativeGraphicsPerformance.load(std::memory_order_relaxed) || TestActive(kTestPerformance);
+}
 // Each variant's counted frames and their time (from one hand-off to the next).
 inline std::atomic<std::uint64_t> hp2AbFrames[2]{}, hp2AbFrameTicks[2]{};
 // The game thread, after each frame's hand-off: that frame counts for its bucket's variant, and
@@ -403,6 +411,10 @@ inline void ProfileSupersededCapture(bool) noexcept {}
 inline bool TestActive(TestSwitch which) noexcept
 {
     return hp2TestModes[which].load(std::memory_order_relaxed) == 1;
+}
+inline bool GraphicsPerformance() noexcept
+{
+    return nativeGraphicsPerformance.load(std::memory_order_relaxed) || TestActive(kTestPerformance);
 }
 } // namespace hp2
 #define HP2_PROFILE(section) ((void)0)
