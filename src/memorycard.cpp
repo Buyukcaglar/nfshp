@@ -62,9 +62,15 @@ cMC::cMC(const char* directory)
     if(ec)throw std::system_error(ec,"Resolve native save directory");
 }
 
+// lv2 (PS3) and SceIo (PS Vita) renames never replace an existing file, neither has hard
+// links, and neither can open a directory as a file to sync it.
+#if defined(__PPU__) || defined(__vita__)
+#define HP2_SAVE_RENAME_NO_REPLACE 1
+#endif
+
 namespace {
-#if defined(__PPU__)
-// PS3 only: where MCWrite keeps the previous save while it publishes a new one.
+#if defined(HP2_SAVE_RENAME_NO_REPLACE)
+// PS3 and Vita: where MCWrite keeps the previous save while it publishes a new one.
 // A leading dot keeps it out of the save list, like the pending transfer files.
 std::filesystem::path PreviousSavePath(const std::filesystem::path& target)
 {
@@ -75,7 +81,7 @@ std::filesystem::path PreviousSavePath(const std::filesystem::path& target)
 // previous one: put it back before the save is looked up.
 void RecoverPreviousSave([[maybe_unused]] const std::filesystem::path& target) noexcept
 {
-#if defined(__PPU__)
+#if defined(HP2_SAVE_RENAME_NO_REPLACE)
     std::error_code ec;
     const auto previous=PreviousSavePath(target);
     if(!std::filesystem::exists(target,ec) && std::filesystem::exists(previous,ec))
@@ -272,9 +278,9 @@ cMC::Result cMC::MCWrite(const char* name,const void* source,std::size_t bytes,b
         if(!failure && fsync(file))failure=errno;
         if(close(file) && !failure)failure=errno;
         if(!failure) {
-#if defined(__PPU__)
-            // lv2 has no hard links and its rename never replaces an existing file
-            // (EEXIST: "Cannot write the native profile ... File exists"). Move the old
+#if defined(HP2_SAVE_RENAME_NO_REPLACE)
+            // lv2 and SceIo have no hard links and their rename never replaces an existing
+            // file (PS3 EEXIST, Vita EACCES: "Cannot write the native profile"). Move the old
             // save aside, publish the new one, then drop the old one; a failure puts the
             // old save back, and RecoverPreviousSave restores it after an interruption.
             const auto previous=PreviousSavePath(target);
@@ -302,8 +308,8 @@ cMC::Result cMC::MCWrite(const char* name,const void* source,std::size_t bytes,b
             }
 #endif
         }
-#if !defined(__PPU__)
-        // lv2 cannot open a directory as a file (EISDIR) and persists the rename itself.
+#if !defined(HP2_SAVE_RENAME_NO_REPLACE)
+        // lv2 and SceIo cannot open a directory as a file and persist the rename themselves.
         if(!failure) {
             const int directory=open(root_.c_str(),O_RDONLY|O_DIRECTORY);
             if(directory<0)failure=errno;

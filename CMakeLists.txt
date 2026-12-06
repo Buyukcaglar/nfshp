@@ -403,7 +403,7 @@ if(VITA)
     include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
     set(HP2_VITA_TITLE_ID "NFHP20001")
     set(HP2_VITA_VERSION "00.01")
-    add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp)
+    add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp src/host/newlib_printf.c)
     target_compile_options(NFSHP2Vita PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(NFSHP2Vita PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
@@ -412,6 +412,10 @@ if(VITA)
         # libstdc++ decides whether threads exist from weak pthread symbols;
         # a static link must pull the whole library in for std::thread to work.
         -Wl,--whole-archive pthread -Wl,--no-whole-archive m)
+    # VitaSDK's newlib lacks C99 %zu/%td/%jd too (src/host/newlib_printf.c).
+    target_link_options(NFSHP2Vita PRIVATE
+        -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
+        -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf)
     vita_create_self(eboot.bin NFSHP2Vita UNSAFE)
     # GXM shaders compiled on a real Vita (ux0:data/nfshp2/shaders) and copied into
     # the repository ship in the package, so the renderer also runs where the console's
@@ -490,7 +494,7 @@ if(PS3)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/host/ps3/spu/particle_job.h tools/ps3/bin2header.py
         VERBATIM)
     add_executable(NFSHP2PS3 src/host/ps3/ps3_main.cpp src/host/ps3/ps3_sbrk.c src/host/ps3/ps3_large_alloc.c src/host/ps3/ps3_math.c
-        src/host/ps3/ps3_printf.c src/host/ps3/ps3_trace.cpp src/host/ps3/ps3_spu_particles.cpp
+        src/host/newlib_printf.c src/host/ps3/ps3_trace.cpp src/host/ps3/ps3_spu_particles.cpp
         src/host/ps3/ps3_perf_trace.cpp
         src/render/rsx/rsx_device.cpp ${HP2_RSX_SHADER_HEADERS} ${HP2_RSX_SHADER_DIR}/particle_spu_program.h)
     # Capture provenance is informational; a dirty tree is not a reproducible
@@ -507,7 +511,7 @@ if(PS3)
     set_source_files_properties(src/host/ps3/ps3_perf_trace.cpp PROPERTIES
         COMPILE_DEFINITIONS "HP2_PERF_SOURCE_REV=\"${HP2_PERF_REV}\"")
     target_include_directories(NFSHP2PS3 PRIVATE ${HP2_RSX_SHADER_DIR})
-    # newlib lacks C99 %zu/%td/%jd; src/host/ps3/ps3_printf.c rewrites them for every caller.
+    # newlib lacks C99 %zu/%td/%jd; src/host/newlib_printf.c rewrites them for every caller.
     target_link_options(NFSHP2PS3 PRIVATE
         -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
         -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
@@ -518,7 +522,7 @@ if(PS3)
     if(HP2_PS3_LTO)
         set_property(TARGET NFSHP2Core NFSHP2Engine NFSHP2PS3 PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         # The --wrap implementations (malloc and printf families) and sbrk stay ordinary objects.
-        set_source_files_properties(src/host/ps3/ps3_large_alloc.c src/host/ps3/ps3_printf.c
+        set_source_files_properties(src/host/ps3/ps3_large_alloc.c src/host/newlib_printf.c
             src/host/ps3/ps3_sbrk.c PROPERTIES COMPILE_OPTIONS -fno-lto)
         # Code is generated at the link: the per-object TOC (see -mminimal-toc above) and the
         # contraction rule must hold there too.
