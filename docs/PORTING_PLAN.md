@@ -1328,6 +1328,75 @@ console build: big-endian data handling and the tighter main-memory budget.
 5. Performance target: locked 30 fps in race at native resolution, 60 fps in menus.
 6. Package as VPK with LiveArea assets made for this port (no EA artwork).
 
+Owner, 2026-12-07: finish the Vita port without stopping, fidelity first. The same rules as the
+PS3 apply: nothing the player sees, hears or plays may be reduced. A player-selectable Graphics
+option, like the PS3's, may trade a little picture quality for speed at native resolution.
+elmnt22/vita-nfshp2 (another Vita port) may be used for its techniques, never for its compromises.
+
+### Vita status (7 Dec)
+
+- First boot on hardware (vwagent on the shared Vita, `tools/vita/console.py`). Two fixes so far:
+  - VitaSDK's newlib lacks C99 printf formats, so `%zu` crashed. Fixed by
+    `src/host/newlib_printf.c`, now shared with the PS3.
+  - SceIo's rename cannot replace a file, so saving failed with EACCES. Fixed by taking the PS3's
+    save path in `src/memorycard.cpp`.
+- After the first fix the frontend runs on hardware at about 30 ms a frame. Twice the game has
+  stopped producing frames without a crash dump: once at the "cannot be saved" dialog, once on
+  a black screen about 5 s in. The host now has a stall watchdog. With `stall_dump.txt`
+  present, a stall forces a core dump, read with `tools/vita/coredump.py`.
+- Vita3K (owner's install, `tools/vita/v3k_race.py`) runs boot, intro movies, menus and a 60 s
+  autopilot quick race with no errors. The heap peaks at 134 MB of 224 MB. Emulator timings are
+  not hardware timings.
+- vwagent caveat: its state and screenshots can show the home screen with a stale image while
+  the game is in front. Judge a stuck state with a fresh screenshot plus the log, and ask the
+  owner if they disagree.
+
+### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
+
+It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,
+GXM submit + audio) run on the three cores, with LTO and optional PGO and strict FP. Its own
+notes still record dips below 30 fps in pursuits.
+
+Reusable, picture unchanged (in expected-gain order):
+1. Submit pipeline on three cores: game capture, draw-list gather, GXM submit, with packets
+   double-buffered (late flips 40 to 7).
+2. Lean GXM draw loop: state set only on change, a fragment program cached per
+   (shader, blend), instanced draws, a ring of three vertex/index streams.
+3. No `sceGxmFinish` or readback inside a frame (intervals over 42 ms: 354 to 35).
+4. LTO with strict FP (`-ffp-contract=off -fno-fast-math`), PGO later, and inlining of the
+   engine's small maths helpers (physics substep -30%).
+5. Exact parallelism: AI and traffic mover steps, collision capture and particle preparation
+   on helper threads, committed in the original order and checked with state hashes.
+6. Exact GPU work cuts:
+   - drop the alpha test where every sampled texel passes;
+   - affine UVs only where every vertex has q == 1;
+   - a 32 MB parameter buffer, so no partial renders;
+   - skip the scissor for full-target rectangles.
+7. Memory:
+   - kernel memory blocks for allocations of 1 MB or more (fragmentation);
+   - `ATTRIBUTE2=12` (extended user memory);
+   - one shared copy of each decoded resource;
+   - reuse of per-frame scratch buffers.
+8. Texture and geometry prewarm behind the loading screen; music decoding on a worker whose
+   priority is raised while it holds shared locks; a cheap clock.
+
+Rejected (they change what the player sees or plays):
+- half- or quarter-resolution smoke and dust;
+- particle near-fade;
+- no particles in the rear-view mirror;
+- the dynamic scenery LOD cut;
+- reduced AI car detail (no LOD0, no driver, no road shadow);
+- the speed-trap "settle" change to the parked cop's behaviour.
+
+To check, not to adopt blindly:
+- their specular pow fallback (instead of the PS2 table);
+- uploading mip level 0 only;
+- the output peak limiter.
+
+Their printf workaround is a per-format `HP2_ZU` macro; ours (`newlib_printf.c`) is more general.
+Their shaders compile at run time (players need `libshacccg.suprx`). Our precompiled `.gxp`
+files avoid that.
+
 ## Phase 3 - PS3
 
 1. Toolchain: ps3toolchain + PSL1GHT, RPCS3 for iteration, real hardware for sign-off.

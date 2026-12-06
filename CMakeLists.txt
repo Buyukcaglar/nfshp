@@ -403,7 +403,8 @@ if(VITA)
     include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
     set(HP2_VITA_TITLE_ID "NFHP20001")
     set(HP2_VITA_VERSION "00.01")
-    add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp src/host/newlib_printf.c)
+    add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp src/host/newlib_printf.c
+        src/host/vita/vita_threads.c)
     target_compile_options(NFSHP2Vita PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(NFSHP2Vita PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
@@ -415,7 +416,9 @@ if(VITA)
     # VitaSDK's newlib lacks C99 %zu/%td/%jd too (src/host/newlib_printf.c).
     target_link_options(NFSHP2Vita PRIVATE
         -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
-        -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf)
+        -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
+        # Threads created without attributes get a 1 MB stack (src/host/vita/vita_threads.c).
+        -Wl,--wrap=pthread_create)
     vita_create_self(eboot.bin NFSHP2Vita UNSAFE)
     # GXM shaders compiled on a real Vita (ux0:data/nfshp2/shaders) and copied into
     # the repository ship in the package, so the renderer also runs where the console's

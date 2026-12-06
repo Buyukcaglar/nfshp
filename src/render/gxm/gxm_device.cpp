@@ -1,4 +1,16 @@
 // PS Vita GXM renderer. See gxm_device.hpp.
+//
+// One frame is drawn as a sequence of GXM scenes, in the PS3 renderer's pass order: the
+// environment-map faces (targets 8..13), the environment image (14), the rear-view mirror (7),
+// then the screen (0). Each offscreen target has its own colour and depth surfaces; later
+// passes sample its colour as a texture. The screen pass is split at each fog batch
+// (depth-palette pass): the scene before it stores its depth, the fog program reads that depth
+// through a DF32M texture, and the next scene loads the depth back and continues.
+//
+// Frames are pipelined: up to kFramesInFlight frames are queued on the GPU. Each has its own
+// slot of geometry memory (vertices, indices, fog palettes) and a notification that the GPU
+// writes when the frame's last scene is done; a slot is reused only after its notification.
+// Texture memory a queued frame may still read is released only once that frame is done.
 #include "src/render/gxm/gxm_device.hpp"
 
 #include "src/render/common/draw_list.hpp"
@@ -14,10 +26,13 @@
 #include <psp2/shacccg.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -32,32 +47,41 @@ namespace {
 constexpr unsigned kWidth = 960;
 constexpr unsigned kHeight = 544;
 constexpr unsigned kStride = 960;
-constexpr unsigned kBufferCount = 2;
-constexpr unsigned kGeometryBytes = 16u * 1024u * 1024u;   // vertices + indices of one frame
+// Shown, waiting for its flip, being drawn: the GPU never waits for the display to start the
+// next frame (as the PS3's three buffers).
+constexpr unsigned kBufferCount = 3;
+constexpr unsigned kFramesInFlight = 2;
+constexpr unsigned kGeometryBytes = 12u * 1024u * 1024u;   // per frame slot: vertices, indices, palettes
+constexpr unsigned kMaxPalettes = 16;                       // fog palettes per frame
 constexpr unsigned kTexturePoolBytes = 72u * 1024u * 1024u; // CDRAM for textures
+constexpr unsigned kMaxMipLevels = 7;
 constexpr const char* kShaderCache = "ux0:data/nfshp2/shaders";
 
 // ------------------------------------------------------------------ shaders
-// Pass-through vertex program: the draw list is already in clip space.
+// Pass-through vertex program: the draw list is already in clip space. vTexcoord.w carries
+// the clip w for the fragment program's level of detail.
 constexpr char kVertexSource[] = R"cg(
 void main(float4 aPosition, float3 aTexcoord, float4 aColor,
-    out float4 vPosition : POSITION, out float3 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1)
+    out float4 vPosition : POSITION, out float4 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1)
 {
     vPosition = aPosition;
-    vTexcoord = aTexcoord;
+    vTexcoord = float4(aTexcoord, aPosition.w);
     vColor = aColor;
 }
 )cg";
 
-// PS2 texture functions in the engine's 128 = 1.0 colour units (the Vulkan fragment
-// shader's general path). uMode: x = TFX 0..3, y = alpha test 0/1/2, z = untextured,
-// w = Select Car env-map premultiply. uBlend: x > 0.5 writes uBlend.y as alpha so that
-// a GS "FIX" blend can use the SRC_ALPHA factor (GXM has no constant blend factor).
+// PS2 texture functions in the engine's 128 = 1.0 colour units (the same rules as the PS3
+// and Vulkan shaders). uMode: x = TFX 0..3, y = alpha test 0/1/2, z = untextured,
+// w = Select Car env-map premultiply. uBlend: x > 0.5 writes uBlend.y as alpha so that a GS
+// "FIX" blend can use the SRC_ALPHA factor (GXM has no constant blend factor). uLod: the GS
+// level of detail, LOD = x * log2|w| + y * log2|q| + z (DrawBatch::lodScale/lodK/textureQScale,
+// the PS3 rule), with w the clip w and q the texture q; LOD <= 0 magnifies.
 constexpr char kFragmentSource[] = R"cg(
-float4 main(float3 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1,
-    uniform sampler2D uTexture : TEXUNIT0, uniform float4 uMode, uniform float4 uBlend) : COLOR
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1,
+    uniform sampler2D uTexture : TEXUNIT0, uniform float4 uMode, uniform float4 uBlend, uniform float4 uLod) : COLOR
 {
-    float4 s = tex2D(uTexture, vTexcoord.xy / vTexcoord.z);
+    float lod = uLod.x * log2(abs(vTexcoord.w)) + uLod.y * log2(abs(vTexcoord.z)) + uLod.z;
+    float4 s = tex2Dlod(uTexture, float4(vTexcoord.xy / vTexcoord.z, 0.0, lod));
     s.a = s.a * (255.0 / 128.0);
     float4 r;
     if (uMode.z > 0.5) r = float4(vColor.rgb * (128.0 / 255.0), vColor.a);
@@ -73,6 +97,25 @@ float4 main(float3 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1,
     }
     if (uBlend.x > 0.5) r.a = uBlend.y;
     return r;
+}
+)cg";
+
+// PS2 depth-palette pass (fog, TFX 5), the PS3 rule (hp2_fog_f.fcg): the colour of each
+// pixel is the palette entry indexed by its depth, index = min(round((1 - depth) * S) >> 8,
+// 255). uDepth is the screen's depth (DF32M) of the scene before; uPalette the pass palette,
+// 256x1 RGBA with the engine's raw alpha (128 = 1.0). vTexcoord.xy addresses the depth texel
+// (the pass quad has w = 1 and q = 1). uFog.x is S.
+constexpr char kFogSource[] = R"cg(
+float4 main(float4 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1,
+    uniform sampler2D uDepth : TEXUNIT0, uniform sampler2D uPalette : TEXUNIT1, uniform float4 uFog) : COLOR
+{
+    float depth = tex2D(uDepth, vTexcoord.xy / vTexcoord.z).x;
+    float source = floor((1.0 - depth) * uFog.x + 0.5);
+    float index = min(floor(source / 256.0), 255.0);
+    float4 p = tex2D(uPalette, float2((index + 0.5) / 256.0, 0.5));
+    p.a = p.a * (255.0 / 128.0);
+    if (uFog.y > 0.5) p.a = uFog.z;
+    return p;
 }
 )cg";
 
@@ -265,7 +308,7 @@ void FreeUsse(MemoryBlock& block, bool fragment)
     block = {};
 }
 
-// First-fit allocator over one CDRAM block, for textures.
+// First-fit allocator over one CDRAM block, for textures and offscreen targets.
 class PoolAllocator {
 public:
     void Reset(unsigned size)
@@ -359,19 +402,31 @@ struct GxmDevice::Impl {
     SceGxmShaderPatcher* patcher{};
     void* contextHost{};
     MemoryBlock vdmRing, vertexRing, fragmentRing, fragmentUsseRing, patcherBuffer, patcherVertexUsse,
-        patcherFragmentUsse, display[kBufferCount], depth, geometry, texturePool;
+        patcherFragmentUsse, display[kBufferCount], depth, geometry[kFramesInFlight], clearGeometry, texturePool;
     unsigned fragmentUsseRingOffset{}, patcherVertexUsseOffset{}, patcherFragmentUsseOffset{};
     SceGxmColorSurface colorSurface[kBufferCount]{};
     SceGxmSyncObject* displaySync[kBufferCount]{};
-    SceGxmDepthStencilSurface depthSurface{};
+    // The screen's depth: plain (cleared at scene start, not stored), store (the scene before a
+    // fog pass), load (the scenes after one: its depth back, stored again for a later fog pass).
+    SceGxmDepthStencilSurface depthSurface{}, depthStore{}, depthLoad{};
+    SceGxmTexture depthTexture{};
     unsigned backBuffer{}, frontBuffer{kBufferCount - 1};
     bool gxmInitialized{};
 
-    std::vector<std::uint8_t> vertexGxp, fragmentGxp;
-    SceGxmShaderPatcherId vertexId{}, fragmentId{};
+    // One notification per frame slot: the GPU writes the frame's number when its last scene
+    // is done; the slot is reused only after that.
+    volatile unsigned int* notifications{};
+    std::uint64_t slotFrame[kFramesInFlight]{};
+    std::uint64_t completedFrame{};
+
+    enum ProgramKind : std::uint32_t { kMainProgram = 0, kFogProgram = 1 };
+    std::vector<std::uint8_t> vertexGxp, fragmentGxp, fogGxp;
+    SceGxmShaderPatcherId vertexId{}, fragmentId{}, fogId{};
     SceGxmVertexProgram* vertexProgram{};
     const SceGxmProgramParameter* modeParameter{};
     const SceGxmProgramParameter* blendParameter{};
+    const SceGxmProgramParameter* lodParameter{};
+    const SceGxmProgramParameter* fogParameter{};
     std::unordered_map<std::uint32_t, SceGxmFragmentProgram*> fragmentPrograms;
 
     struct Texture {
@@ -388,21 +443,42 @@ struct GxmDevice::Impl {
     std::unordered_map<const TextureInfo*, Texture> textures;
     PoolAllocator pool;
     unsigned poolUsed{};
+    // Pool blocks a queued frame may still read: released once completedFrame reaches .first.
+    std::deque<std::pair<std::uint64_t, std::pair<unsigned, unsigned>>> pendingReleases;
     SceGxmTexture whiteTexture{};
     unsigned whiteOffset{};
+
+    // Offscreen targets 7..14: colour (sampled as a texture by later passes) and depth.
+    struct Offscreen {
+        unsigned width{}, height{};
+        SceGxmRenderTarget* renderTarget{};
+        MemoryBlock depth;
+        unsigned colorOffset{}, colorBytes{};
+        SceGxmColorSurface surface{};
+        SceGxmDepthStencilSurface depthSurface{};
+        SceGxmTexture texture{};
+        bool initialized{};
+    };
+    std::array<Offscreen, 15> offscreen{};
 
     DrawListBuilder builder{true}; // a second core builds half of each frame
     std::uint64_t frameNumber{};
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{};
-    double buildMs{}, uploadMs{}, drawMs{}, frameMs{};
+    std::uint32_t scenesThisPeriod{}, fogSplitsThisPeriod{}, waitsThisPeriod{}, offscreenThisPeriod{};
+    double buildMs{}, uploadMs{}, drawMs{}, frameMs{}, waitMs{};
     std::chrono::steady_clock::time_point lastFrame{};
 
     void Initialize();
     void Shutdown();
-    SceGxmFragmentProgram* FragmentProgram(const DrawBatch& batch, bool& constantAlpha);
+    void CreateFragmentProgram(std::uint32_t key, const BlendState& blend, bool enabled);
+    SceGxmFragmentProgram* FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha);
     SceGxmTexture* ResolveTexture(const TextureInfo& texture);
     bool Upload(const TextureInfo& texture, Texture& entry);
+    void ReleaseLater(unsigned offset, unsigned bytes);
+    void RetireReleases();
     void Evict(unsigned needed);
+    bool EnsureOffscreen(int id, int width, int height);
+    void WaitForSlot(unsigned slot);
     void Render(EcstasyFrame& frame);
 };
 
@@ -413,9 +489,12 @@ void GxmDevice::Impl::Initialize()
     init.displayQueueMaxPendingCount = kBufferCount - 1;
     init.displayQueueCallback = DisplayCallback;
     init.displayQueueCallbackDataSize = sizeof(DisplayData);
-    init.parameterBufferSize = SCE_GXM_DEFAULT_PARAMETER_BUFFER_SIZE;
+    // 32 MB: a race frame's scenes fit without partial renders (vita-nfshp2 measured the same).
+    init.parameterBufferSize = 32u * 1024u * 1024u;
     if (sceGxmInitialize(&init) < 0) throw std::runtime_error("sceGxmInitialize failed");
     gxmInitialized = true;
+    notifications = sceGxmGetNotificationRegion();
+    for (unsigned i = 0; i < kFramesInFlight; ++i) notifications[i] = 0;
 
     const unsigned rw = SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE;
     vdmRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
@@ -445,7 +524,7 @@ void GxmDevice::Impl::Initialize()
     targetParams.flags = 0;
     targetParams.width = kWidth;
     targetParams.height = kHeight;
-    targetParams.scenesPerFrame = 1;
+    targetParams.scenesPerFrame = 8; // the screen pass splits at each fog batch
     targetParams.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
     targetParams.multisampleLocations = 0;
     targetParams.driverMemBlock = -1;
@@ -462,14 +541,22 @@ void GxmDevice::Impl::Initialize()
         if (sceGxmSyncObjectCreate(&displaySync[i]) < 0) throw std::runtime_error("sceGxmSyncObjectCreate failed");
     }
 
-    // 32-bit float depth like the Vulkan backend's D32; cleared to 1.0 at scene start.
+    // 32-bit float depth (DF32M: readable as a DF32M texture by the fog pass), cleared to 1.0.
     const unsigned depthWidth = AlignUp(kWidth, SCE_GXM_TILE_SIZEX);
     const unsigned depthHeight = AlignUp(kHeight, SCE_GXM_TILE_SIZEY);
     depth = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4 * depthWidth * depthHeight, rw, "gxm_depth");
-    if (sceGxmDepthStencilSurfaceInit(&depthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+    if (sceGxmDepthStencilSurfaceInit(&depthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M, SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
             depthWidth, depth.base, nullptr) < 0)
         throw std::runtime_error("sceGxmDepthStencilSurfaceInit failed");
     sceGxmDepthStencilSurfaceSetBackgroundDepth(&depthSurface, 1.0f);
+    depthStore = depthSurface;
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&depthStore, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
+    depthLoad = depthStore;
+    sceGxmDepthStencilSurfaceSetForceLoadMode(&depthLoad, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
+    if (sceGxmTextureInitTiled(&depthTexture, depth.base, SCE_GXM_TEXTURE_FORMAT_DF32M, depthWidth, depthHeight, 0) < 0)
+        throw std::runtime_error("sceGxmTextureInitTiled (depth) failed");
+    sceGxmTextureSetMinFilter(&depthTexture, SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMagFilter(&depthTexture, SCE_GXM_TEXTURE_FILTER_POINT);
 
     // Shader patcher.
     const unsigned patcherBufferSize = 64 * 1024, patcherUsseSize = 64 * 1024;
@@ -491,12 +578,15 @@ void GxmDevice::Impl::Initialize()
     if (sceGxmShaderPatcherCreate(&patcherParams, &patcher) < 0) throw std::runtime_error("sceGxmShaderPatcherCreate failed");
 
     if (!AcquireShader("hp2_v", kVertexSource, false, vertexGxp, log) ||
-        !AcquireShader("hp2_f", kFragmentSource, true, fragmentGxp, log))
+        !AcquireShader("hp2_f", kFragmentSource, true, fragmentGxp, log) ||
+        !AcquireShader("hp2_fog_f", kFogSource, true, fogGxp, log))
         throw std::runtime_error("GXM shaders unavailable");
     const auto* vertexProgramGxp = reinterpret_cast<const SceGxmProgram*>(vertexGxp.data());
     const auto* fragmentProgramGxp = reinterpret_cast<const SceGxmProgram*>(fragmentGxp.data());
+    const auto* fogProgramGxp = reinterpret_cast<const SceGxmProgram*>(fogGxp.data());
     if (sceGxmShaderPatcherRegisterProgram(patcher, vertexProgramGxp, &vertexId) < 0 ||
-        sceGxmShaderPatcherRegisterProgram(patcher, fragmentProgramGxp, &fragmentId) < 0)
+        sceGxmShaderPatcherRegisterProgram(patcher, fragmentProgramGxp, &fragmentId) < 0 ||
+        sceGxmShaderPatcherRegisterProgram(patcher, fogProgramGxp, &fogId) < 0)
         throw std::runtime_error("sceGxmShaderPatcherRegisterProgram failed");
 
     const char* names[] = {"aPosition", "aTexcoord", "aColor"};
@@ -519,10 +609,22 @@ void GxmDevice::Impl::Initialize()
         throw std::runtime_error("sceGxmShaderPatcherCreateVertexProgram failed");
     modeParameter = sceGxmProgramFindParameterByName(fragmentProgramGxp, "uMode");
     blendParameter = sceGxmProgramFindParameterByName(fragmentProgramGxp, "uBlend");
-    if (!modeParameter || !blendParameter) throw std::runtime_error("Fragment shader lacks its uniforms");
+    lodParameter = sceGxmProgramFindParameterByName(fragmentProgramGxp, "uLod");
+    fogParameter = sceGxmProgramFindParameterByName(fogProgramGxp, "uFog");
+    if (!modeParameter || !blendParameter || !lodParameter || !fogParameter)
+        throw std::runtime_error("Fragment shaders lack their uniforms");
 
-    geometry = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kGeometryBytes, SCE_GXM_MEMORY_ATTRIB_READ,
-        "gxm_geometry");
+    for (unsigned i = 0; i < kFramesInFlight; ++i)
+        geometry[i] = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kGeometryBytes, SCE_GXM_MEMORY_ATTRIB_READ,
+            "gxm_geometry");
+    // The clear quad: 4 vertices and 6 indices, drawn from their own block.
+    clearGeometry = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4096, SCE_GXM_MEMORY_ATTRIB_READ, "gxm_clear");
+    const DrawVertex clear[4] = {{{-1, -1, 1, 1}, {0, 0, 1}, {0, 0, 0, 1}}, {{1, -1, 1, 1}, {1, 0, 1}, {0, 0, 0, 1}},
+        {{1, 1, 1, 1}, {1, 1, 1}, {0, 0, 0, 1}}, {{-1, 1, 1, 1}, {0, 1, 1}, {0, 0, 0, 1}}};
+    std::memcpy(clearGeometry.base, clear, sizeof(clear));
+    const std::uint32_t clearIndices[6] = {0, 1, 2, 0, 2, 3};
+    std::memcpy(static_cast<std::uint8_t*>(clearGeometry.base) + 256, clearIndices, sizeof(clearIndices));
+
     texturePool = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW, kTexturePoolBytes, rw, "gxm_textures");
     pool.Reset(texturePool.size);
 
@@ -534,8 +636,8 @@ void GxmDevice::Impl::Initialize()
     poolUsed = 256;
 
     char detail[200];
-    std::snprintf(detail, sizeof(detail), "width=%u height=%u buffers=%u texture_pool_kb=%u geometry_kb=%u", kWidth,
-        kHeight, kBufferCount, kTexturePoolBytes / 1024, kGeometryBytes / 1024);
+    std::snprintf(detail, sizeof(detail), "width=%u height=%u buffers=%u frames_in_flight=%u texture_pool_kb=%u geometry_kb=%u",
+        kWidth, kHeight, kBufferCount, kFramesInFlight, kTexturePoolBytes / 1024, kGeometryBytes / 1024);
     log("gxm.ready", detail);
 }
 
@@ -549,11 +651,18 @@ void GxmDevice::Impl::Shutdown()
         if (vertexProgram) sceGxmShaderPatcherReleaseVertexProgram(patcher, vertexProgram);
         if (vertexId) sceGxmShaderPatcherUnregisterProgram(patcher, vertexId);
         if (fragmentId) sceGxmShaderPatcherUnregisterProgram(patcher, fragmentId);
+        if (fogId) sceGxmShaderPatcherUnregisterProgram(patcher, fogId);
         sceGxmShaderPatcherDestroy(patcher);
         patcher = nullptr;
     }
+    for (auto& target : offscreen) {
+        if (target.renderTarget) sceGxmDestroyRenderTarget(target.renderTarget);
+        FreeGpu(target.depth);
+        target = Offscreen{};
+    }
     FreeGpu(texturePool);
-    FreeGpu(geometry);
+    FreeGpu(clearGeometry);
+    for (auto& slot : geometry) FreeGpu(slot);
     FreeUsse(patcherFragmentUsse, true);
     FreeUsse(patcherVertexUsse, false);
     FreeGpu(patcherBuffer);
@@ -577,8 +686,8 @@ void GxmDevice::Impl::Shutdown()
     gxmInitialized = false;
 }
 
-// One fragment program per blend state (GXM bakes blending into the program).
-SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(const DrawBatch& batch, bool& constantAlpha)
+// One fragment program per (program, blend state): GXM bakes blending into the program.
+SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha)
 {
     BlendState blend;
     constantAlpha = false;
@@ -592,10 +701,10 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(const DrawBatch& batch, 
     constantAlpha = blend.enabled && blend.factor == BlendAlphaSource::Constant &&
         (blend.source == BlendFactor::Factor || blend.source == BlendFactor::InverseFactor ||
             blend.destination == BlendFactor::Factor || blend.destination == BlendFactor::InverseFactor);
-    const std::uint32_t key = blend.enabled
-        ? 1u | (static_cast<std::uint32_t>(blend.source) << 1) | (static_cast<std::uint32_t>(blend.destination) << 3) |
-            (static_cast<std::uint32_t>(blend.operation) << 5) | (static_cast<std::uint32_t>(blend.factor) << 7)
-        : 0u;
+    const std::uint32_t key = (static_cast<std::uint32_t>(kind) << 16) |
+        (blend.enabled ? 1u | (static_cast<std::uint32_t>(blend.source) << 1) | (static_cast<std::uint32_t>(blend.destination) << 3) |
+                (static_cast<std::uint32_t>(blend.operation) << 5) | (static_cast<std::uint32_t>(blend.factor) << 7)
+                       : 0u);
     const auto found = fragmentPrograms.find(key);
     if (found != fragmentPrograms.end()) return found->second;
 
@@ -612,20 +721,48 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(const DrawBatch& batch, 
     info.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
     info.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram* program{};
-    if (sceGxmShaderPatcherCreateFragmentProgram(patcher, fragmentId, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-            SCE_GXM_MULTISAMPLE_NONE, blend.enabled ? &info : nullptr,
+    if (sceGxmShaderPatcherCreateFragmentProgram(patcher, kind == kFogProgram ? fogId : fragmentId,
+            SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, blend.enabled ? &info : nullptr,
             reinterpret_cast<const SceGxmProgram*>(vertexGxp.data()), &program) < 0)
         throw std::runtime_error("sceGxmShaderPatcherCreateFragmentProgram failed");
     fragmentPrograms.emplace(key, program);
     return program;
 }
 
+// A frame slot is reused only after the GPU finished the frame that used it last.
+void GxmDevice::Impl::WaitForSlot(unsigned slot)
+{
+    const auto frame = slotFrame[slot];
+    if (!frame) return;
+    if (notifications[slot] != static_cast<unsigned int>(frame)) {
+        ++waitsThisPeriod;
+        SceGxmNotification notification{&notifications[slot], static_cast<unsigned int>(frame)};
+        sceGxmNotificationWait(&notification);
+    }
+    completedFrame = std::max(completedFrame, frame);
+}
+
+void GxmDevice::Impl::ReleaseLater(unsigned offset, unsigned bytes)
+{
+    pendingReleases.emplace_back(frameNumber, std::make_pair(offset, bytes));
+}
+
+void GxmDevice::Impl::RetireReleases()
+{
+    while (!pendingReleases.empty() && pendingReleases.front().first <= completedFrame) {
+        const auto block = pendingReleases.front().second;
+        pool.Release(block.first, block.second);
+        poolUsed -= AlignUp(block.second, 256);
+        pendingReleases.pop_front();
+    }
+}
+
 void GxmDevice::Impl::Evict(unsigned needed)
 {
-    // Least recently used first; never a texture used in the current frame.
+    // Least recently used first; never a texture a queued frame may still sample.
     std::vector<std::pair<std::uint64_t, const TextureInfo*>> order;
     for (const auto& entry : textures)
-        if (entry.second.bytes && entry.second.usedFrame < frameNumber) order.emplace_back(entry.second.usedFrame, entry.first);
+        if (entry.second.bytes && entry.second.usedFrame <= completedFrame) order.emplace_back(entry.second.usedFrame, entry.first);
     std::sort(order.begin(), order.end());
     unsigned freed = 0;
     for (const auto& victim : order) {
@@ -639,39 +776,68 @@ void GxmDevice::Impl::Evict(unsigned needed)
     }
 }
 
+// The authored mip chain (descriptor 0x6E: levels - 1), as the PS3 and PC renderers upload it:
+// each level follows the previous one in the source, a quarter of its size. GXM linear
+// textures keep their levels one after another, each row padded to 8 texels.
 bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
 {
     const auto* wire = texture.descriptor->authoredRecord;
     const auto baseBytes = static_cast<std::size_t>(ReadU32(wire + 0x44));
+    const unsigned authoredLevels = std::min(static_cast<unsigned>(wire[0x6e]) + 1u, kMaxMipLevels);
+    std::array<std::vector<std::uint8_t>, kMaxMipLevels> rgba;
     std::uint32_t width{}, height{};
-    const auto rgba = DecodeTextureMipRgba(texture, 0, 0, baseBytes, width, height, true);
-    if (!width || !height || rgba.size() < static_cast<std::size_t>(width) * height * 4) return false;
-    const unsigned stride = AlignUp(width, 8);
-    const unsigned bytes = stride * height * 4;
-    if (entry.bytes != bytes) {
-        if (entry.bytes) {
-            pool.Release(entry.offset, entry.bytes);
-            poolUsed -= AlignUp(entry.bytes, 256);
-            entry.bytes = 0;
+    rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, width, height, true);
+    if (!width || !height || width > 4096 || height > 4096 || rgba[0].size() < static_cast<std::size_t>(width) * height * 4)
+        return false;
+    unsigned levels = 1;
+    for (std::size_t sourceOffset = baseBytes; levels < authoredLevels; ++levels) {
+        const auto bytes = baseBytes >> (2u * levels);
+        std::uint32_t w{}, h{};
+        try {
+            rgba[levels] = DecodeTextureMipRgba(texture, levels, sourceOffset, bytes, w, h, true);
+        } catch (const std::exception&) {
+            break;
         }
-        unsigned offset{};
-        if (!pool.Allocate(bytes, offset)) {
-            Evict(bytes);
-            if (!pool.Allocate(bytes, offset)) return false;
-        }
-        entry.offset = offset;
-        entry.bytes = bytes;
-        poolUsed += AlignUp(bytes, 256);
+        if (w != (width >> levels) || h != (height >> levels) || !w || !h || rgba[levels].size() < static_cast<std::size_t>(w) * h * 4)
+            break;
+        sourceOffset += bytes;
     }
-    auto* destination = static_cast<std::uint8_t*>(texturePool.base) + entry.offset;
-    for (std::uint32_t row = 0; row < height; ++row)
-        std::memcpy(destination + static_cast<std::size_t>(row) * stride * 4, rgba.data() + static_cast<std::size_t>(row) * width * 4,
-            static_cast<std::size_t>(width) * 4);
-    sceGxmTextureInitLinear(&entry.gxm, destination, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, 0);
+    std::array<unsigned, kMaxMipLevels> levelOffset{};
+    unsigned bytes = 0;
+    for (unsigned level = 0; level < levels; ++level) {
+        levelOffset[level] = bytes;
+        bytes += AlignUp(width >> level, 8) * (height >> level) * 4;
+    }
+    // A changed texture takes a new block: a queued frame may still read the old one.
+    if (entry.bytes) {
+        ReleaseLater(entry.offset, entry.bytes);
+        entry.bytes = 0;
+    }
+    unsigned offset{};
+    if (!pool.Allocate(bytes, offset)) {
+        RetireReleases();
+        Evict(bytes);
+        if (!pool.Allocate(bytes, offset)) return false;
+    }
+    entry.offset = offset;
+    entry.bytes = bytes;
+    poolUsed += AlignUp(bytes, 256);
+    auto* base = static_cast<std::uint8_t*>(texturePool.base) + entry.offset;
+    for (unsigned level = 0; level < levels; ++level) {
+        const unsigned w = width >> level, h = height >> level, stride = AlignUp(w, 8) * 4;
+        for (unsigned row = 0; row < h; ++row)
+            std::memcpy(base + levelOffset[level] + row * stride, rgba[level].data() + static_cast<std::size_t>(row) * w * 4,
+                static_cast<std::size_t>(w) * 4);
+    }
+    sceGxmTextureInitLinear(&entry.gxm, base, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, width, height, levels);
+    // Texels are filtered bilinearly for every texture (owner's decision of 4 Dec for the PS3:
+    // the PS2's nearest-sampled textures show hard texel blocks on a larger screen); each keeps
+    // its authored mip mode (GS MMIN 2..5: nearest or blended levels).
     const auto minification = wire[0x70];
-    const bool linearMin = minification == 1 || minification >= 4;
-    sceGxmTextureSetMinFilter(&entry.gxm, linearMin ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
-    sceGxmTextureSetMagFilter(&entry.gxm, wire[0x6f] ? SCE_GXM_TEXTURE_FILTER_LINEAR : SCE_GXM_TEXTURE_FILTER_POINT);
+    sceGxmTextureSetMinFilter(&entry.gxm, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMagFilter(&entry.gxm, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMipFilter(&entry.gxm, levels > 1 && (minification == 3 || minification == 5)
+        ? SCE_GXM_TEXTURE_MIP_FILTER_ENABLED : SCE_GXM_TEXTURE_MIP_FILTER_DISABLED);
     sceGxmTextureSetUAddrMode(&entry.gxm, (wire[0x4c] & 1u) ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetVAddrMode(&entry.gxm, (wire[0x4c] & 2u) ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
     ++uploadsThisPeriod;
@@ -706,6 +872,7 @@ SceGxmTexture* GxmDevice::Impl::ResolveTexture(const TextureInfo& texture)
     }
     if (!valid) {
         if (!Upload(texture, entry)) {
+            if (entry.bytes) ReleaseLater(entry.offset, entry.bytes);
             textures.erase(&texture);
             return nullptr;
         }
@@ -722,11 +889,78 @@ SceGxmTexture* GxmDevice::Impl::ResolveTexture(const TextureInfo& texture)
     return &entry.gxm;
 }
 
+// Offscreen target id (7 mirror, 8..13 environment faces, 14 environment image): colour in
+// the texture pool (linear A8B8G8R8, sampled bilinearly and clamped), depth in its own block.
+bool GxmDevice::Impl::EnsureOffscreen(int id, int targetWidth, int targetHeight)
+{
+    if (id < 7 || id > 14 || targetWidth <= 0 || targetHeight <= 0 || targetWidth > 1024 || targetHeight > 1024)
+        return false;
+    auto& target = offscreen[static_cast<std::size_t>(id)];
+    const unsigned w = static_cast<unsigned>(targetWidth), h = static_cast<unsigned>(targetHeight);
+    if (target.renderTarget && target.width == w && target.height == h) return true;
+    if (target.renderTarget) { // size changed: the GPU may still use the old surfaces
+        sceGxmFinish(context);
+        sceGxmDestroyRenderTarget(target.renderTarget);
+        FreeGpu(target.depth);
+        pool.Release(target.colorOffset, target.colorBytes);
+        poolUsed -= AlignUp(target.colorBytes, 256);
+        target = Offscreen{};
+    }
+    const unsigned stride = AlignUp(w, 8);
+    const unsigned colorBytes = stride * h * 4;
+    unsigned colorOffset{};
+    if (!pool.Allocate(colorBytes, colorOffset)) {
+        RetireReleases();
+        Evict(colorBytes);
+        if (!pool.Allocate(colorBytes, colorOffset)) return false;
+    }
+    poolUsed += AlignUp(colorBytes, 256);
+    auto* color = static_cast<std::uint8_t*>(texturePool.base) + colorOffset;
+    std::memset(color, 0, colorBytes);
+    SceGxmRenderTargetParams params{};
+    params.width = w;
+    params.height = h;
+    params.scenesPerFrame = 1;
+    params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    params.driverMemBlock = -1;
+    const unsigned depthWidth = AlignUp(w, SCE_GXM_TILE_SIZEX), depthHeight = AlignUp(h, SCE_GXM_TILE_SIZEY);
+    if (sceGxmCreateRenderTarget(&params, &target.renderTarget) < 0) {
+        pool.Release(colorOffset, colorBytes);
+        poolUsed -= AlignUp(colorBytes, 256);
+        target = Offscreen{};
+        return false;
+    }
+    target.depth = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 4 * depthWidth * depthHeight,
+        SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE, "gxm_offscreen_depth");
+    sceGxmColorSurfaceInit(&target.surface, SCE_GXM_COLOR_FORMAT_A8B8G8R8, SCE_GXM_COLOR_SURFACE_LINEAR,
+        SCE_GXM_COLOR_SURFACE_SCALE_NONE, SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, w, h, stride, color);
+    sceGxmDepthStencilSurfaceInit(&target.depthSurface, SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, depthWidth, target.depth.base, nullptr);
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&target.depthSurface, 1.0f);
+    sceGxmTextureInitLinear(&target.texture, color, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 0);
+    sceGxmTextureSetMinFilter(&target.texture, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMagFilter(&target.texture, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetUAddrMode(&target.texture, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(&target.texture, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    target.width = w;
+    target.height = h;
+    target.colorOffset = colorOffset;
+    target.colorBytes = colorBytes;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "id=%d size=%ux%u bytes=%u", id, w, h, colorBytes + 4 * depthWidth * depthHeight);
+    log("gxm.offscreen", detail);
+    return true;
+}
+
 void GxmDevice::Impl::Render(EcstasyFrame& frame)
 {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     ++frameNumber;
+    const unsigned slot = static_cast<unsigned>(frameNumber % kFramesInFlight);
+    WaitForSlot(slot);
+    RetireReleases();
+    const auto waited = Clock::now();
 
     DrawListOptions options;
     options.width = kWidth;
@@ -735,134 +969,297 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     // and output pixels are the same (the PC host does the same with its canvas).
     options.logicalWidth = kWidth;
     options.logicalHeight = kHeight;
+    options.textureLod = true;
+    // The offscreen targets this frame draws into or samples.
+    for (const auto& draw : frame.Commands())
+        for (const auto* target : {draw.target, draw.sampledTarget})
+            if (target && target->id >= 7 && target->id <= 14 && !options.targetSize[target->id][0] &&
+                EnsureOffscreen(target->id, target->width, target->height))
+                options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
     builder.Build(frame, options);
     const auto built = Clock::now();
 
     const auto& vertices = builder.Vertices();
     const auto& indices = builder.Indices();
     const auto& batches = builder.Batches();
+    const auto& palettes = builder.DepthPalettes();
 
-    // Clear quad (4 vertices, 6 indices) goes first in the geometry block.
-    const std::size_t vertexBytes = (vertices.size() + 4) * sizeof(DrawVertex);
-    const std::size_t indexBytes = (indices.size() + 6) * sizeof(std::uint32_t);
-    const bool fits = vertexBytes + indexBytes <= geometry.size;
-    auto* vertexBase = static_cast<DrawVertex*>(geometry.base);
-    auto* indexBase = reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(geometry.base) + AlignUp(
-        static_cast<unsigned>(fits ? vertexBytes : 4 * sizeof(DrawVertex)), 16));
-    const DrawVertex clear[4] = {{{-1, -1, 1, 1}, {0, 0, 1}, {0, 0, 0, 1}}, {{1, -1, 1, 1}, {1, 0, 1}, {0, 0, 0, 1}},
-        {{1, 1, 1, 1}, {1, 1, 1}, {0, 0, 0, 1}}, {{-1, 1, 1, 1}, {0, 1, 1}, {0, 0, 0, 1}}};
-    std::memcpy(vertexBase, clear, sizeof(clear));
-    const std::uint32_t clearIndices[6] = {0, 1, 2, 0, 2, 3};
-    std::memcpy(indexBase, clearIndices, sizeof(clearIndices));
+    // Slot layout: vertices, indices, then the fog palettes (256 RGBA texels each).
+    auto* slotBase = static_cast<std::uint8_t*>(geometry[slot].base);
+    const unsigned vertexBytes = static_cast<unsigned>(vertices.size() * sizeof(DrawVertex));
+    const unsigned indexStart = AlignUp(vertexBytes, 16);
+    const unsigned indexBytes = static_cast<unsigned>(indices.size() * sizeof(std::uint32_t));
+    const unsigned paletteStart = AlignUp(indexStart + indexBytes, 256);
+    const unsigned paletteCount = static_cast<unsigned>(std::min<std::size_t>(palettes.size(), kMaxPalettes));
+    const bool fits = paletteStart + paletteCount * 1024u <= geometry[slot].size;
+    std::array<SceGxmTexture, kMaxPalettes> paletteTextures{};
     if (fits) {
-        std::memcpy(vertexBase + 4, vertices.data(), vertices.size() * sizeof(DrawVertex));
-        auto* out = indexBase + 6;
-        for (std::size_t i = 0; i < indices.size(); ++i) out[i] = indices[i] + 4;
+        std::memcpy(slotBase, vertices.data(), vertexBytes);
+        std::memcpy(slotBase + indexStart, indices.data(), indexBytes);
+        for (unsigned p = 0; p < paletteCount; ++p) {
+            auto* texels = slotBase + paletteStart + p * 1024u;
+            std::memcpy(texels, palettes[p]->data(), 1024u);
+            sceGxmTextureInitLinear(&paletteTextures[p], texels, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, 256, 1, 0);
+            sceGxmTextureSetMinFilter(&paletteTextures[p], SCE_GXM_TEXTURE_FILTER_POINT);
+            sceGxmTextureSetMagFilter(&paletteTextures[p], SCE_GXM_TEXTURE_FILTER_POINT);
+            sceGxmTextureSetUAddrMode(&paletteTextures[p], SCE_GXM_TEXTURE_ADDR_CLAMP);
+            sceGxmTextureSetVAddrMode(&paletteTextures[p], SCE_GXM_TEXTURE_ADDR_CLAMP);
+        }
     } else {
         ++overflow;
     }
+    const auto* indexBase = reinterpret_cast<const std::uint32_t*>(slotBase + indexStart);
 
-    // Resolve every texture while the frame still lends its bytes.
+    // Resolve every texture while the frame still lends its bytes, and note the passes used.
     std::vector<SceGxmTexture*> batchTextures(batches.size(), nullptr);
+    std::array<bool, 15> passUsed{};
     if (fits)
-        for (std::size_t i = 0; i < batches.size(); ++i)
-            if (batches[i].target == 0 && batches[i].sampledTarget < 0 && batches[i].texture && !batches[i].untextured)
-                batchTextures[i] = ResolveTexture(*batches[i].texture);
+        for (std::size_t i = 0; i < batches.size(); ++i) {
+            const auto& batch = batches[i];
+            if (batch.target < 0 || batch.target > 14) continue;
+            passUsed[static_cast<std::size_t>(batch.target)] = true;
+            if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) batchTextures[i] = ResolveTexture(*batch.texture);
+        }
     frame.MarkSubmitted();
     frame.Complete();
     const auto uploaded = Clock::now();
 
-    sceGxmBeginScene(context, 0, renderTarget, nullptr, nullptr, displaySync[backBuffer], &colorSurface[backBuffer],
-        &depthSurface);
-    sceGxmSetVertexProgram(context, vertexProgram);
-    sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
-    sceGxmSetVertexStream(context, 0, vertexBase);
-    sceGxmSetViewportEnable(context, SCE_GXM_VIEWPORT_ENABLED);
-
-    const auto drawBatch = [&](const DrawBatch& batch, SceGxmTexture* texture, const std::uint32_t* indexStart,
+    // State already set in the current scene: each piece is set only when it changes.
+    struct Bound {
+        SceGxmFragmentProgram* program{};
+        const SceGxmTexture* texture{};
+        std::array<float, 6> viewport{};
+        std::array<unsigned, 4> region{};
+        int depthFunc{-1}, depthWrite{-1};
+        const void* stream{};
+    } bound;
+    unsigned surfaceWidth = kWidth, surfaceHeight = kHeight;
+    const auto beginScene = [&](SceGxmRenderTarget* target, SceGxmSyncObject* sync, const SceGxmColorSurface* color,
+                                const SceGxmDepthStencilSurface* depthSurfaceUsed, unsigned w, unsigned h) {
+        sceGxmBeginScene(context, 0, target, nullptr, nullptr, sync, color, depthSurfaceUsed);
+        sceGxmSetVertexProgram(context, vertexProgram);
+        sceGxmSetCullMode(context, SCE_GXM_CULL_NONE);
+        sceGxmSetViewportEnable(context, SCE_GXM_VIEWPORT_ENABLED);
+        bound = Bound{};
+        surfaceWidth = w;
+        surfaceHeight = h;
+        ++scenesThisPeriod;
+    };
+    const auto setStream = [&](const void* stream) {
+        if (stream != bound.stream) {
+            sceGxmSetVertexStream(context, 0, stream);
+            bound.stream = stream;
+        }
+    };
+    // Viewport, scissor and depth state of a batch; false when its scissor is empty.
+    const auto setRaster = [&](const DrawBatch& batch) {
+        const int x0 = std::max(0, batch.scissor[0]), y0 = std::max(0, batch.scissor[1]);
+        const int x1 = std::min<int>(static_cast<int>(surfaceWidth), batch.scissor[0] + batch.scissor[2]);
+        const int y1 = std::min<int>(static_cast<int>(surfaceHeight), batch.scissor[1] + batch.scissor[3]);
+        if (x1 <= x0 || y1 <= y0) return false;
+        const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
+        const std::array<float, 6> viewport{{batch.viewport[0] + vw, vw, batch.viewport[1] + vh, vh, batch.depthRange[0],
+            batch.depthRange[1] - batch.depthRange[0]}};
+        if (viewport != bound.viewport) {
+            sceGxmSetViewport(context, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]);
+            bound.viewport = viewport;
+        }
+        const std::array<unsigned, 4> region{{static_cast<unsigned>(x0), static_cast<unsigned>(y0),
+            static_cast<unsigned>(x1 - 1), static_cast<unsigned>(y1 - 1)}};
+        if (region != bound.region) {
+            sceGxmSetRegionClip(context, SCE_GXM_REGION_CLIP_OUTSIDE, region[0], region[1], region[2], region[3]);
+            bound.region = region;
+        }
+        const int depthFunc = batch.depthTest ? 1 : 0, depthWrite = batch.depthWrite ? 1 : 0;
+        if (depthFunc != bound.depthFunc) {
+            sceGxmSetFrontDepthFunc(context, batch.depthTest ? SCE_GXM_DEPTH_FUNC_LESS_EQUAL : SCE_GXM_DEPTH_FUNC_ALWAYS);
+            bound.depthFunc = depthFunc;
+        }
+        if (depthWrite != bound.depthWrite) {
+            sceGxmSetFrontDepthWriteEnable(context, batch.depthWrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
+            bound.depthWrite = depthWrite;
+        }
+        return true;
+    };
+    const auto setProgram = [&](SceGxmFragmentProgram* program) {
+        if (program != bound.program) {
+            sceGxmSetFragmentProgram(context, program);
+            bound.program = program;
+        }
+    };
+    // The GS level of detail coefficients (the PS3 rule): x * log2|w| + y * log2|q| + z.
+    float logQScale = 0.0f, log2QScale = 0.0f;
+    const auto lodOf = [&](const DrawBatch& batch) {
+        std::array<float, 4> lod{};
+        if (batch.lodScale > 0.0f && batch.textureQScale != 0.0f) {
+            if (batch.textureQScale != logQScale) {
+                logQScale = batch.textureQScale;
+                log2QScale = std::log2(std::fabs(logQScale));
+            }
+            lod = {{batch.lodScale, 0.0f, batch.lodK - batch.lodScale * log2QScale, 0.0f}};
+        } else if (batch.lodScale > 0.0f) {
+            lod = {{0.0f, -batch.lodScale, batch.lodK, 0.0f}};
+        }
+        return lod;
+    };
+    const auto drawBatch = [&](const DrawBatch& batch, const SceGxmTexture* texture, const std::uint32_t* indexAt,
                                unsigned count) {
         bool constantAlpha = false;
-        SceGxmFragmentProgram* program = FragmentProgram(batch, constantAlpha);
+        SceGxmFragmentProgram* program = FragmentProgram(kMainProgram, batch, constantAlpha);
         if (!program) {
             ++skippedBlends;
             return;
         }
-        sceGxmSetFragmentProgram(context, program);
-        const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
-        sceGxmSetViewport(context, batch.viewport[0] + vw, vw, batch.viewport[1] + vh, vh, batch.depthRange[0],
-            batch.depthRange[1] - batch.depthRange[0]);
-        const int x0 = std::max(0, batch.scissor[0]), y0 = std::max(0, batch.scissor[1]);
-        const int x1 = std::min<int>(kWidth, batch.scissor[0] + batch.scissor[2]);
-        const int y1 = std::min<int>(kHeight, batch.scissor[1] + batch.scissor[3]);
-        if (x1 <= x0 || y1 <= y0) return;
-        sceGxmSetRegionClip(context, SCE_GXM_REGION_CLIP_OUTSIDE, static_cast<unsigned>(x0), static_cast<unsigned>(y0),
-            static_cast<unsigned>(x1 - 1), static_cast<unsigned>(y1 - 1));
-        sceGxmSetFrontDepthFunc(context, batch.depthTest ? SCE_GXM_DEPTH_FUNC_LESS_EQUAL : SCE_GXM_DEPTH_FUNC_ALWAYS);
-        sceGxmSetFrontDepthWriteEnable(context, batch.depthWrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
-        sceGxmSetFragmentTexture(context, 0, texture ? texture : &whiteTexture);
+        if (!setRaster(batch)) return;
+        setProgram(program);
+        const SceGxmTexture* bind = texture ? texture : &whiteTexture;
+        if (bind != bound.texture) {
+            sceGxmSetFragmentTexture(context, 0, bind);
+            bound.texture = bind;
+        }
         void* uniforms{};
         sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
         const bool untextured = batch.untextured || !texture;
         const float mode[4] = {static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
             untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f};
         const float blendValues[4] = {constantAlpha ? 1.0f : 0.0f, std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f};
+        const auto lod = untextured ? std::array<float, 4>{} : lodOf(batch);
         sceGxmSetUniformDataF(uniforms, modeParameter, 0, 4, mode);
         sceGxmSetUniformDataF(uniforms, blendParameter, 0, 4, blendValues);
+        sceGxmSetUniformDataF(uniforms, lodParameter, 0, 4, lod.data());
         sceGxmDraw(context, batch.lines ? SCE_GXM_PRIMITIVE_LINES : SCE_GXM_PRIMITIVE_TRIANGLES,
-            SCE_GXM_INDEX_FORMAT_U32, indexStart, count);
+            SCE_GXM_INDEX_FORMAT_U32, indexAt, count);
+    };
+    // Colour to opaque black (alpha 1, the Vulkan clear) over the whole surface; depth is
+    // cleared by the surface's background value at scene start.
+    const auto drawClear = [&] {
+        DrawBatch clearBatch;
+        clearBatch.blend = 0x00000202u; // A=0, B=0, D=Cs: source overwrite, blending off
+        clearBatch.untextured = true;
+        clearBatch.viewport[2] = static_cast<float>(surfaceWidth);
+        clearBatch.viewport[3] = static_cast<float>(surfaceHeight);
+        clearBatch.scissor[2] = static_cast<std::int32_t>(surfaceWidth);
+        clearBatch.scissor[3] = static_cast<std::int32_t>(surfaceHeight);
+        setStream(clearGeometry.base);
+        drawBatch(clearBatch, nullptr,
+            reinterpret_cast<const std::uint32_t*>(static_cast<std::uint8_t*>(clearGeometry.base) + 256), 6);
+        setStream(slotBase);
     };
 
-    // Clear colour to black, alpha 1 (the Vulkan clear); depth is cleared by the surface.
-    DrawBatch clearBatch;
-    clearBatch.blend = 0x00000202u;  // A=0, B=0, D=Cs: source overwrite, blending off
-    clearBatch.untextured = true;
-    clearBatch.viewport[2] = static_cast<float>(kWidth);
-    clearBatch.viewport[3] = static_cast<float>(kHeight);
-    clearBatch.scissor[2] = static_cast<std::int32_t>(kWidth);
-    clearBatch.scissor[3] = static_cast<std::int32_t>(kHeight);
-    drawBatch(clearBatch, nullptr, indexBase, 6);
+    // Offscreen passes first, in the PS3's order, then the screen.
+    if (fits)
+        for (const int pass : {8, 9, 10, 11, 12, 13, 14, 7}) {
+            auto& target = offscreen[static_cast<std::size_t>(pass)];
+            if (!passUsed[static_cast<std::size_t>(pass)] || !target.renderTarget) continue;
+            beginScene(target.renderTarget, nullptr, &target.surface, &target.depthSurface, target.width, target.height);
+            // The environment image keeps blending face patches into its previous content.
+            if (!(pass == 14 && target.initialized)) drawClear();
+            target.initialized = true;
+            setStream(slotBase);
+            for (std::size_t i = 0; i < batches.size(); ++i) {
+                const auto& batch = batches[i];
+                if (batch.target != pass) continue;
+                const SceGxmTexture* texture = batchTextures[i];
+                if (batch.sampledTarget >= 0) {
+                    const auto source = static_cast<std::size_t>(batch.sampledTarget);
+                    if (batch.sampledTarget < 7 || batch.sampledTarget > 14 || batch.sampledTarget == pass ||
+                        !offscreen[source].initialized) {
+                        ++skippedSamples;
+                        continue;
+                    }
+                    texture = &offscreen[source].texture;
+                }
+                if (batch.depthPalette) continue; // fog reads the screen depth only
+                if (batch.texture && !batch.untextured && !texture) continue;
+                drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
+            }
+            sceGxmEndScene(context, nullptr, nullptr);
+            ++offscreenThisPeriod;
+        }
 
+    // The screen. A fog batch ends the scene with its depth stored, and the next scene loads
+    // it back; the last scene of the frame writes the slot's notification.
+    const bool fog = fits && paletteCount > 0;
+    beginScene(renderTarget, displaySync[backBuffer], &colorSurface[backBuffer], fog ? &depthStore : &depthSurface, kWidth,
+        kHeight);
+    drawClear();
+    setStream(slotBase);
     if (fits)
         for (std::size_t i = 0; i < batches.size(); ++i) {
             const auto& batch = batches[i];
-            if (batch.target != 0 || batch.sampledTarget >= 0 || batch.depthPalette) { // fog: not on GXM yet
-                ++skippedSamples;
+            if (batch.target != 0) continue;
+            if (batch.depthPalette) {
+                const auto at = std::find(palettes.begin(), palettes.begin() + paletteCount, batch.depthPalette);
+                if (at == palettes.begin() + paletteCount) continue;
+                bool constantAlpha = false;
+                SceGxmFragmentProgram* program = FragmentProgram(kFogProgram, batch, constantAlpha);
+                if (!program) {
+                    ++skippedBlends;
+                    continue;
+                }
+                sceGxmEndScene(context, nullptr, nullptr);
+                beginScene(renderTarget, displaySync[backBuffer], &colorSurface[backBuffer], &depthLoad, kWidth, kHeight);
+                setStream(slotBase);
+                ++fogSplitsThisPeriod;
+                if (!setRaster(batch)) continue;
+                setProgram(program);
+                sceGxmSetFragmentTexture(context, 0, &depthTexture);
+                sceGxmSetFragmentTexture(context, 1, &paletteTextures[static_cast<std::size_t>(at - palettes.begin())]);
+                bound.texture = nullptr;
+                void* uniforms{};
+                sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
+                const float values[4] = {batch.depthScale, constantAlpha ? 1.0f : 0.0f, std::min(batch.blendConstant, 1.0f), 0.0f};
+                sceGxmSetUniformDataF(uniforms, fogParameter, 0, 4, values);
+                sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, indexBase + batch.firstIndex,
+                    batch.indexCount);
                 continue;
             }
-            if (batch.texture && !batch.untextured && !batchTextures[i]) continue;
-            drawBatch(batch, batchTextures[i], indexBase + 6 + batch.firstIndex, batch.indexCount);
+            const SceGxmTexture* texture = batchTextures[i];
+            if (batch.sampledTarget >= 0) {
+                const auto source = static_cast<std::size_t>(batch.sampledTarget);
+                if (batch.sampledTarget < 7 || batch.sampledTarget > 14 || !offscreen[source].initialized) {
+                    ++skippedSamples;
+                    continue;
+                }
+                texture = &offscreen[source].texture;
+            }
+            if (batch.texture && !batch.untextured && !texture) continue;
+            drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
         }
-
-    sceGxmEndScene(context, nullptr, nullptr);
+    SceGxmNotification done{&notifications[slot], static_cast<unsigned int>(frameNumber)};
+    sceGxmEndScene(context, nullptr, &done);
+    slotFrame[slot] = frameNumber;
     sceGxmPadHeartbeat(&colorSurface[backBuffer], displaySync[backBuffer]);
     DisplayData data{display[backBuffer].base};
     sceGxmDisplayQueueAddEntry(displaySync[frontBuffer], displaySync[backBuffer], &data);
     frontBuffer = backBuffer;
     backBuffer = (backBuffer + 1) % kBufferCount;
-    // The geometry block and texture pool are single-buffered: wait for the GPU.
-    sceGxmFinish(context);
     const auto end = Clock::now();
 
     const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    buildMs += ms(built - start);
+    waitMs += ms(waited - start);
+    buildMs += ms(built - waited);
     uploadMs += ms(uploaded - built);
     drawMs += ms(end - uploaded);
     if (lastFrame.time_since_epoch().count()) frameMs += ms(start - lastFrame);
     lastFrame = start;
     if (frameNumber % 300 == 0) {
         const auto& s = builder.Statistics();
-        char detail[400];
+        char detail[480];
         std::snprintf(detail, sizeof(detail),
-            "frames=%llu avg_frame_ms=%.2f build_ms=%.2f upload_ms=%.2f gpu_ms=%.2f commands=%u batches=%u "
-            "triangles=%u skipped_passes=%u skipped_targets=%u skipped_samples=%u skipped_blends=%u overflow=%u "
-            "textures=%u pool_used_kb=%u uploads=%u evictions=%u",
-            static_cast<unsigned long long>(frameNumber), frameMs / 300.0, buildMs / 300.0, uploadMs / 300.0,
-            drawMs / 300.0, s.commands, s.batches, s.triangles, s.skippedPasses, s.skippedTargets, skippedSamples,
-            skippedBlends, overflow, static_cast<unsigned>(textures.size()), poolUsed / 1024, uploadsThisPeriod,
-            evictionsThisPeriod);
+            "frames=%llu avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
+            "triangles=%u scenes=%u fog_splits=%u offscreen=%u gpu_waits=%u skipped_passes=%u skipped_targets=%u "
+            "skipped_samples=%u skipped_blends=%u overflow=%u textures=%u pool_used_kb=%u uploads=%u evictions=%u "
+            "geometry_kb=%u",
+            static_cast<unsigned long long>(frameNumber), frameMs / 300.0, waitMs / 300.0, buildMs / 300.0, uploadMs / 300.0,
+            drawMs / 300.0, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
+            waitsThisPeriod, s.skippedPasses, s.skippedTargets, skippedSamples, skippedBlends, overflow,
+            static_cast<unsigned>(textures.size()), poolUsed / 1024, uploadsThisPeriod, evictionsThisPeriod,
+            (paletteStart + paletteCount * 1024u) / 1024u);
         log("gxm.stats", detail);
-        buildMs = uploadMs = drawMs = frameMs = 0;
+        buildMs = uploadMs = drawMs = frameMs = waitMs = 0;
         uploadsThisPeriod = evictionsThisPeriod = skippedSamples = skippedBlends = overflow = 0;
+        scenesThisPeriod = fogSplitsThisPeriod = offscreenThisPeriod = waitsThisPeriod = 0;
     }
 }
 
