@@ -132,6 +132,30 @@ private:
     bool stop_{};                                  // guarded by mutex_
     std::thread worker_;                           // last: starts after the fields above
 };
+// Recently played resident cues, kept decoded. NativeSoundBankCache holds a decoded cue only
+// while a voice plays it, so a short sound played again (gear change, skid, hit) was decoded
+// again on the game thread each time: every audio pump over 2 ms in run 159 (up to 8.7 ms).
+// The most recent cues stay decoded within a byte budget (free memory in a PS3 race is about
+// 14 MB); a bank's release drops them all, so nothing outlives its bank.
+class RecentCues {
+public:
+    void Keep(std::shared_ptr<const hp2::audio::PcmWave> pcm)
+    {
+        if (!pcm) return;
+        const auto found=std::find(cues_.begin(),cues_.end(),pcm);
+        if (found!=cues_.end()) {cues_.erase(found);cues_.push_back(std::move(pcm));return;}
+        const auto bytes=Bytes(*pcm);
+        if (bytes>kBudget) return;
+        bytes_+=bytes;cues_.push_back(std::move(pcm));
+        while (bytes_>kBudget) {bytes_-=Bytes(*cues_.front());cues_.pop_front();}
+    }
+    void Clear() {cues_.clear();bytes_=0;}
+private:
+    static constexpr std::size_t kBudget=2u<<20;
+    static std::size_t Bytes(const hp2::audio::PcmWave& pcm) {return pcm.samples.size()*sizeof(int16_t);}
+    std::deque<std::shared_ptr<const hp2::audio::PcmWave>> cues_; // oldest first
+    std::size_t bytes_{};
+};
 constexpr double kMaximumRatio=1024.0;
 // 16-bit PCM to float, bit for bit x*(1.0f/32768.0f), through tables (NativeMixKernel.hpp).
 constexpr const hp2::audio::MixSampleScale& kSampleScale=hp2::audio::kMixSampleScale;
@@ -279,6 +303,7 @@ struct bSound::SoftwareDevice {
     DeviceLock lock; // guards every Voice mixer field and outputFrames
     hp2::audio::PcmWave* decodedSpeech{}; // set while apply() takes a SpeechDecoder clip
     SpeechDecoder speech;
+    RecentCues recentCues;
 
     explicit SoftwareDevice(bSound& owner):library(owner),queue(*owner.Driver()),generation(queue.generation) {}
 
@@ -782,6 +807,7 @@ struct bSound::SoftwareDevice {
                 destroy(voice);
                 library.Voices().ReleaseSample(sample);
             }
+            recentCues.Clear();
             if (banks.erase(operation.bank)!=1)
                 throw Failure{WORLD_AUDIO_STALE_REFERENCE,-1,"Unknown physical bank release"};
             return;
@@ -818,10 +844,14 @@ struct bSound::SoftwareDevice {
                 const auto bank=banks.find(operation.bank);
                 if (bank==banks.end() || !operation.cue)
                     throw Failure{WORLD_AUDIO_RESOURCE_FAILURE,-1,"Sample bank is not physically loaded"};
+                const auto at=cueOffset(*operation.bank,*operation.cue);
                 auto pcm=[&] {
                     HP2_PROFILE(hp2::kProfileAudioDecode);
-                    return bank->second.Acquire(cueOffset(*operation.bank,*operation.cue));
+                    if (bank->second.Cached(at))return bank->second.Acquire(at);
+                    const AudioDecodeTrace trace(3,0,operation.kind); // source 3: resident cue decoded again
+                    return bank->second.Acquire(at);
                 }();
+                recentCues.Keep(pcm);
                 voice=&allocate(operation,pcm->sampleRate,pcm->channels);
                 submit(*voice,std::move(pcm),hp2::audio::GetLoop(operation.cue->metadata[0x21])!=0);
             } else if (!voice || !voice->opened) {

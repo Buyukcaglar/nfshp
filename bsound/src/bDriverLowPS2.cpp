@@ -573,6 +573,12 @@ NativeSoundBankCache::NativeSoundBankCache(const WorldAudioBank& bank):bank_(&ba
     }
 }
 
+bool NativeSoundBankCache::Cached(size_t metadataOffset) const
+{
+    if (metadataOffset<12u || (metadataOffset-12u)%52u || (metadataOffset-12u)/52u>=entries_.size()) return false;
+    return !entries_[(metadataOffset-12u)/52u].pcm.expired();
+}
+
 std::shared_ptr<const PcmWave> NativeSoundBankCache::Acquire(size_t metadataOffset)
 {
     if (metadataOffset<12u || (metadataOffset-12u)%52u ||

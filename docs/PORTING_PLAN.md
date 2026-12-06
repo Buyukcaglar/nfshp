@@ -1225,7 +1225,11 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
       objects); the pump captures the clip's file range, returns Blocked (only that voice's
       requests wait) and applies the PCM on a later pump. Run 157 (same scenario, three traces):
       no game-thread speech decode left; worst pump 8.8-10.0 ms against 14.4-20.5 ms in run 131;
-      speech plays, no underruns. The remaining 2-10 ms pumps hold no decode (not attributed).
+      speech plays, no underruns. The remaining 2-10 ms pumps: run 159 traced resident cue
+      decodes (source 3) and every pump over 2 ms held one (up to 8.7 ms): NativeSoundBankCache keeps
+      a decoded cue only while a voice plays it, so short sounds played again were decoded again.
+      `RecentCues` keeps the most recent decoded cues within 2 MB (dropped with their bank). Run 160:
+      pumps over 2 ms 25/22/7 -> 2/4/3 per trace (first decodes only); ~1.8 MB more memory in use.
     - Live `P`/`N` switches (run 131): `gpuIdle` stayed true from the previous frame's wait
       while that frame's commands were still queued, so a live `P` (drop textures) or `N`
       (rebind tiles) could skip its wait for the RSX. It is now cleared at the top of `Render`

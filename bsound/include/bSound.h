@@ -145,6 +145,7 @@ public:
     std::shared_ptr<const PcmWave> Acquire(size_t metadataOffset);
     size_t CueCount() const noexcept { return entries_.size(); }
     size_t DecodeCount() const noexcept { return decodeCount_; }
+    bool Cached(size_t metadataOffset) const; // Acquire returns without decoding
     size_t ResidentBytes() const;
 private:
     struct Entry {
