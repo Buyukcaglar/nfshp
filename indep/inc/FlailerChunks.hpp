@@ -190,6 +190,10 @@ struct FlailerRenderManager {
     std::array<std::vector<FlailerStrip*>,29> layers;
     FlailerBitmapComposite bitmapComposite;
     std::int8_t seatBand{}; // native network race: the band of the screen being rendered
+    // The band's objects of the screen being rendered, moved together by ApplySeatBand.
+    struct SeatBandStrip { FlailerStrip* strip; std::uint32_t parent; };
+    std::vector<SeatBandStrip> seatBandStrips;
+    void ApplySeatBand();
     void BeginFrame(FlailerResources& resources,const LanguageManager* language,float textureTime);
     std::int32_t RenderObjectList(FlailerResources& resources,FlailerObjectChunk& list,
         const LanguageManager* language,float textureTime);

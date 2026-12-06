@@ -26,6 +26,7 @@ struct FlailerStrip {
     // (1 upper, 2 lower), drawn full screen; its polygons are moved once, before first use.
     std::int8_t seatBand{};
     bool seatBandApplied{};
+    float seatBandShift{}; // the move applied: authored y = y - seatBandShift
     std::unique_ptr<FlailerStrip> nextTexture;
     FlailerPoly& AddPoly(const EditorMarkerTexture* texture);
     void RemovePoly(FlailerPoly& polygon);

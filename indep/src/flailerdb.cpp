@@ -2019,11 +2019,12 @@ void FlailerRenderManager::AddFlailerStrip(FlailerObjectChunk& object)
 {
     auto* strip=object.strip;
     if (!strip) return;
-    if (seatBand)
+    if (seatBand && object.key) seatBandStrips.push_back({strip,object.parentKey}); // ApplySeatBand
+    else if (seatBand)
+        // An immediate polygon (no object): a polygon in the upper half of the band keeps to
+        // the top of the screen, one in the lower half to the bottom.
         for (auto* batch=strip;batch;batch=batch->nextTexture.get()) {
             if (batch->seatBandApplied) continue;
-            // A polygon in the upper half of the band keeps to the top of the screen, one in
-            // the lower half to the bottom: elements keep their shape and their corner.
             for (auto& polygon:batch->polygons) {
                 float centre=0.0f;
                 for (const auto& vertex:polygon.vertices) centre+=vertex.position[1];
@@ -2224,6 +2225,49 @@ void RenderFlailerTachometer(FlailerBitmapChunk& bitmap,const FlailerTachometerP
 }
 
 
+// Native network race: a seat's HUD, authored for one half of the screen, is drawn full
+// screen. An element in the upper half of its band keeps to the top of the screen, one in the
+// lower half goes to the bottom, so each keeps its shape and its corner. Objects of one group
+// whose heights overlap are one element (the race position: digit, suffix and "/N" lie across
+// the band's middle), and an element's top edge decides where it goes.
+void FlailerRenderManager::ApplySeatBand()
+{
+    struct Extent { float top,bottom; std::uint32_t parent; std::size_t cluster; };
+    std::vector<Extent> extents;
+    for (const auto& entry:seatBandStrips) {
+        float top=std::numeric_limits<float>::max(),bottom=-top;
+        for (auto* batch=entry.strip;batch;batch=batch->nextTexture.get()) {
+            const float shift=batch->seatBandApplied?batch->seatBandShift:0.0f;
+            for (const auto& polygon:batch->polygons) for (const auto& vertex:polygon.vertices) {
+                top=std::min(top,vertex.position[1]-shift);bottom=std::max(bottom,vertex.position[1]-shift);
+            }
+        }
+        extents.push_back({top,bottom,entry.parent,extents.size()});
+    }
+    // Union of overlapping objects of one group (few objects: quadratic is fine).
+    const auto root=[&](std::size_t index) {
+        while (extents[index].cluster!=index) index=extents[index].cluster;
+        return index;
+    };
+    for (std::size_t i=0;i<extents.size();++i) for (std::size_t j=0;j<i;++j) {
+        const auto& a=extents[i];const auto& b=extents[j];
+        if (!a.parent || a.parent!=b.parent || a.top>a.bottom || b.top>b.bottom) continue;
+        if (a.top<=b.bottom && b.top<=a.bottom) extents[root(i)].cluster=root(j);
+    }
+    std::vector<float> clusterTop(extents.size(),std::numeric_limits<float>::max());
+    for (std::size_t i=0;i<extents.size();++i) clusterTop[root(i)]=std::min(clusterTop[root(i)],extents[i].top);
+    for (std::size_t i=0;i<extents.size();++i) {
+        const float top=clusterTop[root(i)];
+        const float shift=seatBand==1 ? (top>=120.0f ? 240.0f:0.0f) : (top<360.0f ? -240.0f:0.0f);
+        for (auto* batch=seatBandStrips[i].strip;batch;batch=batch->nextTexture.get()) {
+            if (batch->seatBandApplied) continue;
+            if (shift!=0.0f) for (auto& polygon:batch->polygons) for (auto& vertex:polygon.vertices) vertex.position[1]+=shift;
+            batch->seatBand=seatBand;batch->seatBandApplied=true;batch->seatBandShift=shift;
+        }
+    }
+    seatBandStrips.clear();
+}
+
 // PAL145D90: shared-screen objects precede each visible screen's own list.
 void FlailerRenderManager::BeginFrame(FlailerResources& resources,const LanguageManager* language,float textureTime)
 {
@@ -2242,6 +2286,7 @@ void FlailerRenderManager::BeginFrame(FlailerResources& resources,const Language
         if (auto* shared=resources.FindScreen(screen->sharedScreenKey))
             RenderObjectList(resources,shared->objects,language,textureTime);
         RenderObjectList(resources,const_cast<FlailerObjectChunk&>(screen->objects),language,textureTime);
+        if (seatBand) ApplySeatBand();
     }
     seatBand=0;
 }

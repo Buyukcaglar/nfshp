@@ -1401,6 +1401,11 @@ through nfs3.xyz (the owner has the operator's agreement). Order of work:
    connected pad (main.cpp at BeginRace). PS3 run 155: Join Game finds a WSL host (beacons sent
    to the PS3 with HP2_NET_PEERS, since WSL sits behind NAT), joins, waits, and the host's race
    starts by itself; 97 checks agree.
+   HUD (run 158): each machine stretches its seat's half-screen HUD over the whole screen; the
+   move was decided per polygon, so the race position (digit, suffix, "/N" across the band's
+   middle) split between top and bottom. Now `ApplySeatBand` (flailerdb.cpp) moves objects of one
+   group whose heights overlap together, by the element's top edge: "7th /8" and "5th /5" at the
+   top left on both seats, as in single player; 98 checks agree.
 5. LAN tests PC-PC, then PC-PS3.
    PC-PC done (2026-12-04, `tools/net/pc_pair.ps1`): Linux headless host in WSL (GCC) and the
    Windows build (MSVC) joining it over UDP (WSL NAT, 17 ms round trip): 8879 steps, all 148
