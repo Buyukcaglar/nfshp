@@ -408,7 +408,7 @@ if(VITA)
     target_compile_options(NFSHP2Vita PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(NFSHP2Vita PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group
-        SceGxm_stub SceShaccCg_stub_weak SceAudio_stub SceCtrl_stub SceDisplay_stub ScePower_stub SceAppMgr_stub SceLibKernel_stub SceSysmem_stub
+        SceGxm_stub SceShaccCg_stub_weak SceAudio_stub SceCtrl_stub SceTouch_stub SceDisplay_stub ScePower_stub SceAppMgr_stub SceLibKernel_stub SceSysmem_stub
         SceNet_stub SceNetCtl_stub SceSysmodule_stub
         # libstdc++ decides whether threads exist from weak pthread symbols;
         # a static link must pull the whole library in for std::thread to work.

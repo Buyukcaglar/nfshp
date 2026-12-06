@@ -424,6 +424,9 @@ uint8_t joystickGetType(const GameInputRouter* router,int32_t port);
 void joystickSetUserConfiguration(GameInputRouter* router,int32_t port,int32_t configuration);
 int32_t joystickGetUserConfiguration(const GameInputRouter* router,int32_t port);
 int32_t joystickDetermineAvailableConfigurations(int32_t* output,int32_t capacity,int32_t type);
+/* Layouts E-H drive with the analog L2/R2 triggers. A host whose controller has none (the PS
+   Vita) turns them off: the default and any saved E-H choice become the PS2's layout A. */
+void joystickSetNativeTriggerLayouts(int32_t enabled);
 int32_t joystickChooseConfiguration(int32_t type,int32_t requested);
 uint32_t joystickGetButtonChar(const GameInputRouter* router,int32_t port,int32_t event);
 const char* joystickGetButtonName(const GameInputRouter* router,int32_t port,int32_t event);

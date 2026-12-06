@@ -21,6 +21,7 @@
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/power.h>
+#include <psp2/touch.h>
 
 #include <malloc.h>
 #include <sys/stat.h>
@@ -131,8 +132,34 @@ void LogMemory(const char* when)
 }
 
 // ---------------------------------------------------------------- input
-// Vita buttons in the PS2 pad's layout. The Vita has no L2/R2/L3/R3; the PS TV and
-// paired DualShock controllers report them through the extended sampling call.
+// Vita buttons in the PS2 pad's layout. The PS TV and paired DualShock controllers report
+// L2/R2/L3/R3 through the extended sampling call. The Vita itself has no such buttons, but
+// every controller layout of the game needs them (gear shifts on L2/R2, the horn and Hot
+// Pursuit actions on R3, Triangle + L2/R2), so the rear touchpad stands in for them: its
+// upper left and right quarters are L2 and R2, its lower quarters L3 and R3.
+void MapRearTouch(hp2::platform::ControllerState& state)
+{
+    using hp2::platform::Ps2Button;
+    static SceTouchPanelInfo panel{};
+    static bool ready = false;
+    if (!ready) {
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+        sceTouchGetPanelInfo(SCE_TOUCH_PORT_BACK, &panel);
+        if (panel.maxAaX <= panel.minAaX || panel.maxAaY <= panel.minAaY) {
+            panel.minAaX = 0; panel.maxAaX = 1919; panel.minAaY = 108; panel.maxAaY = 889;
+        }
+        ready = true;
+    }
+    SceTouchData touch{};
+    if (sceTouchPeek(SCE_TOUCH_PORT_BACK, &touch, 1) < 1) return;
+    const int middleX = (panel.minAaX + panel.maxAaX) / 2, middleY = (panel.minAaY + panel.maxAaY) / 2;
+    for (unsigned i = 0; i < touch.reportNum && i < SCE_TOUCH_MAX_REPORT; ++i) {
+        const bool right = touch.report[i].x >= middleX, lower = touch.report[i].y >= middleY;
+        hp2::platform::SetButton(state, lower ? (right ? Ps2Button::R3 : Ps2Button::L3) : (right ? Ps2Button::R2 : Ps2Button::L2),
+            true);
+    }
+}
+
 void MapButtons(unsigned buttons, hp2::platform::ControllerState& state)
 {
     using hp2::platform::Ps2Button;
@@ -176,6 +203,7 @@ public:
         hp2::platform::ControllerState state;
         state.connected = true;
         MapButtons(pad.buttons, state);
+        MapRearTouch(state);
         state.sticks = {pad.rx, pad.ry, pad.lx, pad.ly};
         if (testHoldActive_) {
             for (unsigned button = 0; button < 16; ++button)
@@ -494,6 +522,8 @@ int main()
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    // No analog triggers: layouts E-H (accelerator on R2) are not offered; layout A is the default.
+    joystickSetNativeTriggerLayouts(0);
 
     sceIoMkdir(kDataDirectory, 0777);
     sceIoMkdir("ux0:data/nfshp2/save", 0777);

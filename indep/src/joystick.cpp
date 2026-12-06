@@ -353,11 +353,18 @@ void joystickSetUserConfiguration(GameInputRouter* router,int32_t port,int32_t c
             !router->keyboardDrivingLayout[port])ConnectScanner(*router,node);
     }
 }
+namespace {
+bool nativeTriggerLayouts=true;
+}
+void joystickSetNativeTriggerLayouts(int32_t enabled)
+{
+    nativeTriggerLayouts=enabled!=0;
+}
 int32_t joystickGetUserConfiguration(const GameInputRouter* router,int32_t port)
 {
     if(!InputPort(router,port))return 0;
     const auto chosen=router->userConfigurations[port];
-    return !chosen && router->nativeHostInput[port]?JOYSTICK_LAYOUT_E:chosen;
+    return !chosen && router->nativeHostInput[port] && nativeTriggerLayouts?JOYSTICK_LAYOUT_E:chosen;
 }
 
 // Final PAL only:230 ScannerConfig lookup rows at2DC500 and7 type tables at2DE558.
@@ -673,7 +680,8 @@ int32_t joystickDetermineAvailableConfigurations(int32_t* output,int32_t capacit
         if (row.type!=type)continue;
         int32_t count=0;
         for (const auto value:row.values)
-            if (value!=0 && count<capacity)output[count++]=value;
+            if (value!=0 && count<capacity &&
+                (nativeTriggerLayouts || value<JOYSTICK_LAYOUT_E || value>JOYSTICK_LAYOUT_H))output[count++]=value;
         return count;
     }
     return 0;
