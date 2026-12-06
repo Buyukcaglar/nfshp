@@ -37,7 +37,9 @@ The image is read in place and never changed.
   saves about another 10%.
 
   The choice applies at once and is kept for the next start.
-- Saves and the Graphics setting are kept in `/dev_hdd0/game/NFHP30001/USRDIR/save/`.
+- Saves and the Graphics setting are kept in `/dev_hdd0/game/NFHP30001/USRDIR/save/`. Each save
+  also keeps the previous one as a backup. If the save is damaged, the game keeps it as
+  `profile.json.damaged`, loads the backup (or starts a new save if there is none) and says so.
 
 ## Network play
 

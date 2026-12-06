@@ -1357,6 +1357,33 @@ console build: big-endian data handling and the tighter main-memory budget.
 - Split-screen, replays, memory-card flows, all languages and both disc regions verified.
 - Soak tests, load-time work, final packaging and install documentation.
 
+**PS3 status (6 Dec, runs 166-190, all at 1080p, USA disc):**
+- PC settings pages: left out of console builds (`HP2_PC_OPTION_PAGES`, options.cpp); Options shows
+  the PS2 screens. The PS3 package is 84 KB smaller. PS3, Vita and Linux builds pass.
+- Missing-disc message: shown and confirmed on hardware (run 168). At first Cross did nothing: the
+  wait loop flipped about 1,000 times a second and the system dialog never took the press; it now
+  waits 1/60 s per frame. `test_nodata.txt` (console.py `nodata on`) simulates a missing image.
+- Saves: Save, Load and a first start without a save work (runs 169-170). A damaged save used to
+  show a cut-off developer message and block saving for the session, with no way out on a
+  console. Console builds now move it aside as `*.damaged` (kept), load the backup or start a new
+  save, and say so in a short notice in six languages (runs 173-174); console error boxes get
+  text that fits.
+- Languages: all six language files are on the USA disc; French, German, Italian, Spanish and
+  Swedish menus checked by setting the profile's language (run 175). The USA release hides the
+  language menu, as on the PS2.
+- Replays: the race ends, its highlights play behind the results for minutes, and View Replay plays
+  the whole race with its controls (runs 176-180). The run-62 restore failure is gone (fixed by the
+  byte-order work of run 130).
+- Split screen: two players through `test_hold2.txt` (second pad; console.py `hold2`). Fixed: in
+  two-player Select Car both previews used the whole 4:3 menu area, so player one's car covered
+  player two's and the top half stayed empty (upstream code, also on PC); each now takes its half
+  (run 189). Racing works with both views and HUDs; 29-30 fps standing, 24-34 fps driving.
+- Load times: the first screen 2.6 s after launch; a race loads in 2.3 s.
+- Soak (run 190): two full races with results, highlights and a restart, 26 minutes; 40.4 and
+  40.5 fps averages, memory flat after the first race (heap 48 MB, 10.6 MB free), no errors.
+- Open: the European disc (SLES-50731) is not on the console, so that region is untested. The
+  Save/Load box is titled "Memory Card (PS2)", as the disc's text has it.
+
 ## Phase 5 - Owner's queue of 4 Dec 2026 (menus, cross-play)
 
 Owner, 2026-12-04: cross-play (PC, PS3, Vita when done), local like NFSSE/NFS3 and over the internet
