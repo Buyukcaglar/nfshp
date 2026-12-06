@@ -4,6 +4,7 @@
 #include "Flags.hpp"
 #include "inc/dbFiles.hpp"
 #include "bware/inc/bWare.hpp"
+#include <cstdio>
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
@@ -41,6 +42,32 @@ std::filesystem::path ProfileControlsFile(const std::filesystem::path& root,cons
     const int slot=LegacyProfileIndex(profile);
     return ProfileDirectory(root,profile)/(slot<0?"controls.ini":"controls-"+std::to_string(slot+1)+".ini");
 }
+// Consoles: the player cannot repair a save file by hand, so a damaged one is moved aside at
+// start-up (kept, never deleted) and the backup, or a new save, takes its place with a notice.
+// The popup box holds about three short lines: these messages and the console error text fit.
+#if defined(__PPU__) || defined(__vita__)
+#define HP2_CONSOLE_SAVE_RECOVERY 1
+constexpr const char* DamagedSuffix=".damaged";
+using SaveNotice=std::array<const char*,6>; // English, French, German, Italian, Spanish, Swedish
+constexpr SaveNotice RestoredFromBackup{{"The save was damaged. The previous save was loaded.",
+    "La sauvegarde etait endommagee. La sauvegarde precedente a ete chargee.",
+    "Der Spielstand war beschaedigt. Der vorherige Spielstand wurde geladen.",
+    "Il salvataggio era danneggiato. E stato caricato quello precedente.",
+    "La partida guardada estaba danada. Se cargo la anterior.",
+    "Sparfilen var skadad. Den foregaende sparfilen laddades."}};
+constexpr SaveNotice StartedNewSave{{"The save was damaged. A new save was started.",
+    "La sauvegarde etait endommagee. Une nouvelle sauvegarde a ete creee.",
+    "Der Spielstand war beschaedigt. Ein neuer Spielstand wurde angelegt.",
+    "Il salvataggio era danneggiato. E stato creato un nuovo salvataggio.",
+    "La partida guardada estaba danada. Se creo una nueva.",
+    "Sparfilen var skadad. En ny sparfil skapades."}};
+constexpr SaveNotice CannotLoad{{"The save cannot be loaded. Retry?","Impossible de charger la sauvegarde. Reessayer ?",
+    "Spielstand kann nicht geladen werden. Erneut?","Impossibile caricare il salvataggio. Riprovare?",
+    "No se puede cargar la partida. Reintentar?","Sparfilen kan inte laddas. Forsok igen?"}};
+constexpr SaveNotice CannotSave{{"The game cannot be saved. Retry?","Impossible de sauvegarder. Reessayer ?",
+    "Speichern nicht moeglich. Erneut?","Impossibile salvare. Riprovare?",
+    "No se puede guardar. Reintentar?","Det gar inte att spara. Forsok igen?"}};
+#endif
 constexpr std::uint32_t ManualScreen=0x9829bfabu;
 constexpr std::uint32_t TransferScreen=0xfa2ac5c6u;
 constexpr std::array<std::int32_t,4> LoadSaveHelp{{0xc3546,0xc3547,0xc3548,0}};
@@ -74,6 +101,54 @@ struct MemcardScreens::Storage {
     Operation operation{Operation::None};
     Operation retryOperation{Operation::None};
     bool awaitingCallback{},showingError{},returnAfterTick{},creatingBootProfile{},blockedByLoadFailure{};
+    bool showingNotice{}; // the console recovery notice (one button), shown before the boot load
+#if defined(HP2_CONSOLE_SAVE_RECOVERY)
+    std::size_t Language() const {
+        return menus && menus->ui && menus->ui->language?
+            static_cast<std::size_t>(std::clamp(menus->ui->language->currentLanguage,0,5)):0;
+    }
+    // A primary save that exists but cannot be read or validated is renamed to *.damaged;
+    // so is an unusable backup. Returns the notice to show, or null when nothing was moved.
+    const SaveNotice* RecoverDamagedSave() {
+        const auto damaged=[this](const char* name,std::string& reason) {
+            std::vector<std::uint8_t> bytes;const auto read=files->ReadFile(name,bytes);
+            if(read==cMC::NotFound)return false;
+            if(read!=cMC::Ok){reason=files->LastErrorMessage();return true;}
+            return !frontend.ValidateNativeProfileText(bytes.data(),bytes.size(),reason);
+        };
+        const auto moveAside=[this](const char* name) {
+            const auto source=(selection.Directory()/name).string();
+            const auto target=source+DamagedSuffix;
+            std::remove(target.c_str()); // an older damaged copy gives way to the newest one
+            if(std::rename(source.c_str(),target.c_str())!=0)
+                throw std::runtime_error(std::string("Cannot move the damaged save ")+name+" aside");
+        };
+        std::string reason;
+        if(!damaged(Filename(),reason))return nullptr;
+        platform::RecordSessionEvent("profile.damaged",(std::string(Filename())+": "+reason).c_str());
+        moveAside(Filename());
+        std::string backupReason;
+        const bool backupMissing=[&]{std::vector<std::uint8_t> b;return files->ReadFile(BackupFilename(),b)==cMC::NotFound;}();
+        if(!backupMissing && !damaged(BackupFilename(),backupReason)) {
+            platform::RecordSessionEvent("profile.recovered","backup");
+            return &RestoredFromBackup;
+        }
+        if(!backupMissing) {
+            platform::RecordSessionEvent("profile.damaged",(std::string(BackupFilename())+": "+backupReason).c_str());
+            moveAside(BackupFilename());
+        }
+        platform::RecordSessionEvent("profile.recovered","new_save");
+        return &StartedNewSave;
+    }
+    void ShowNotice(const SaveNotice& notice) {
+        popupMessage=notice[Language()];
+        FlailerPopupConfig popup;popup.sourceNode=menus->screens->active;popup.screenKey=0x037f3133;
+        popup.buttonCount=1;popup.flags=3;popup.message=popupMessage.c_str();
+        popup.buttonLanguageIds={{0x38277,0,0}};popup.buttonResults={{1,0,0}};
+        popup.initialButton=0;popup.joystickPort=-1;
+        Require(menus->screens->SummonPopup(popup)>=0,"Save recovery notice has no actual popup owner");showingNotice=true;
+    }
+#endif
     LoadResult lastLoad{LoadResult::Absent};
     Storage(FrontendPlayerManager& owner,const char* directory,const char* legacyDirectory)
         :frontend(owner),files(std::make_unique<cDBFileSys>(directory)),selection(directory),data(owner)
@@ -127,6 +202,10 @@ struct MemcardScreens::Storage {
         popupMessage=std::string(retryOperation==Operation::Load ? "Cannot load the native profile. " :
             "Cannot write the native profile. ")+error+"\nRetry?";
         platform::RecordSessionEvent("profile.error",popupMessage.c_str());
+#if defined(HP2_CONSOLE_SAVE_RECOVERY)
+        // The details stay in the log; the box gets a message that fits it.
+        popupMessage=(retryOperation==Operation::Load?CannotLoad:CannotSave)[Language()];
+#endif
         FlailerPopupConfig popup;popup.sourceNode=menus->screens->active;popup.screenKey=0x037f3133;
         popup.buttonCount=2;popup.flags=3;popup.message=popupMessage.c_str();
         popup.buttonLanguageIds={{0x38277,0x38278,0}};popup.buttonResults={{1,0,0}};
@@ -517,6 +596,13 @@ void MemcardScreens::HandleEvent(ScreenMessage message,ScreenCallbackData& paylo
     // Explicit native-PC first-run policy: only a genuinely absent profile
     // enables autosave. Existing preferences and invalid files are retained.
     const auto loadBootProfile=[this,&state] {
+#if defined(HP2_CONSOLE_SAVE_RECOVERY)
+        try {
+            if(const auto* notice=state.RecoverDamagedSave()) {state.ShowNotice(*notice);return;}
+        } catch(const std::exception& e) {
+            platform::RecordSessionEvent("profile.recovery_failed",e.what());
+        }
+#endif
         const auto loaded=LoadProfile();state.returnAfterTick=loaded==LoadResult::Loaded;
         if(loaded==LoadResult::Failed) {state.ShowError();return;}
         if(loaded==LoadResult::Absent) {
@@ -550,6 +636,10 @@ void MemcardScreens::HandleEvent(ScreenMessage message,ScreenCallbackData& paylo
             Require(screens.MoveToPreviousScreen(1,false,-1),"Boot autoload has no next original startup screen");return;
         }
         Service();return;
+    }
+    if(message==ScreenMessage::PopupDismiss && state.showingNotice) {
+        state.showingNotice=false; // the damaged files are aside now: the boot load goes on
+        loadBootProfile();return;
     }
     if(message==ScreenMessage::PopupDismiss && state.showingError) {
         state.showingError=false;

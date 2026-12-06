@@ -18,6 +18,10 @@
   python -I tools/ps3/console.py log OUT.txt       fetch nfshp2.log
   python -I tools/ps3/console.py get NAME OUT     fetch USRDIR/NAME (BMP dumps are deleted there)
   python -I tools/ps3/console.py quit              ask the running game to exit to the XMB
+  python -I tools/ps3/console.py hold TEXT|-        hold buttons on game port 0 through test_hold.txt (e.g. "cross",
+                                                   "r2 lx=0"; "-" releases); hold2 does the same for port 1
+                                                   (test_hold2.txt: a second player for split-screen tests)
+  python -I tools/ps3/console.py nodata on|off      test_nodata.txt: the next launch acts as if there were no disc image
   python -I tools/ps3/console.py cleanup           remove every trigger/debug file the tests use
   python -I tools/ps3/console.py restart           restart the console through webMAN (refused while a game runs)
 
@@ -38,7 +42,9 @@ USR = APP + '/USRDIR'
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 BACKUP = os.path.join(ROOT, 'build', 'ps3', 'console_backup')
 TEST_FILES = ('nfshp2_shot.trigger', 'rsx_debug.txt', 'autopilot.txt', 'test_hold.txt', 'race_seed.txt', 'net.txt',
-              'video_mode.txt', 'perf_trace.trigger')
+              'video_mode.txt', 'perf_trace.trigger', 'test_nodata.txt', 'test_hold2.txt',
+              # left behind by earlier bring-up runs
+              'nfshp2_trace.txt', 'nfshp2_tex0.bmp', 'nfshp2_tex1.bmp', 'nfshp2_tex2.bmp', 'nfshp2_tex3.bmp')
 
 
 def ftp():
@@ -241,6 +247,19 @@ if __name__ == '__main__':
         except Exception as error:  # the console may drop the connection as it goes down
             print('restart request:', error)
         print('asked the console to restart')
+    elif cmd in ('hold', 'hold2'):
+        name = USR + ('/test_hold.txt' if cmd == 'hold' else '/test_hold2.txt')
+        if not arg or arg == '-':
+            delete(name)
+        else:
+            put(name, ' '.join(sys.argv[2:]).encode())
+        print(cmd, arg or '-')
+    elif cmd == 'nodata':
+        if arg == 'on':
+            put(USR + '/test_nodata.txt', b'1')
+        else:
+            delete(USR + '/test_nodata.txt')
+        print('test_nodata.txt:', arg)
     elif cmd == 'cleanup':
         cleanup()
     else:

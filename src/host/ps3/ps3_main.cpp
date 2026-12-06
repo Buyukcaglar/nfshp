@@ -88,6 +88,9 @@ constexpr const char* kPerfTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/perf_trace
 // and tyre smoke). Rewritten to "start" it pauses at any frame rate, where a short webMAN
 // press can fall between two polls. Read every 5 polls.
 constexpr const char* kTestHoldFile = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold.txt";
+constexpr const char* kTestHold2File = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold2.txt"; // the same for game port 1
+// Test: the game behaves as if no disc image were present (the start-up message); console.py cleanup removes it.
+constexpr const char* kTestNoDataFile = "/dev_hdd0/game/NFHP30001/USRDIR/test_nodata.txt";
 constexpr int kDisplayWidth = 1920; // before the device reports its mode (1080p, else 720p, else 480p)
 constexpr int kDisplayHeight = 1080;
 
@@ -582,10 +585,13 @@ public:
         if (port < 0 || port >= 2) return 0;
         if (port == 0) {
             PollPads();
-            if (inputPolls_++ % 5 == 0) ReadTestHold();
+            if (inputPolls_++ % 5 == 0) {
+                ReadTestHold(0);
+                ReadTestHold(1);
+            }
         }
         const int slot = port == 0 ? primary_ : secondary_;
-        const bool testInput = port == 0 && testHoldActive_;
+        const bool testInput = testHoldActive_[port];
         if (slot < 0 && !testInput) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
@@ -597,10 +603,10 @@ public:
         }
         if (testInput) {
             for (unsigned button = 0; button < 16; ++button)
-                if (testHold_ & (1u << button))
+                if (testHold_[port] & (1u << button))
                     hp2::platform::SetButton(state, static_cast<hp2::platform::Ps2Button>(button), true);
             for (std::size_t stick = 0; stick < 4; ++stick)
-                if (testSticks_[stick] >= 0) state.sticks[stick] = static_cast<std::uint8_t>(testSticks_[stick]);
+                if (testSticks_[port][stick] >= 0) state.sticks[stick] = static_cast<std::uint8_t>(testSticks_[port][stick]);
         }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
@@ -609,21 +615,26 @@ public:
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
 
-    // kTestHoldFile: button names in Ps2Button order and rx=/ry=/lx=/ly= stick values (0..255).
-    void ReadTestHold()
+    // kTestHoldFile (game port 0) and kTestHold2File (port 1, a second player for split-screen
+    // tests): button names in Ps2Button order and rx=/ry=/lx=/ly= stick values (0..255).
+    void ReadTestHold(int port)
     {
         char text[160]{};
         bool present = false;
-        if (std::FILE* file = std::fopen(kTestHoldFile, "r")) {
+        auto& testHold = testHold_[port];
+        auto& testSticks = testSticks_[port];
+        auto& testHoldActive = testHoldActive_[port];
+        auto& testHoldText = testHoldText_[port];
+        if (std::FILE* file = std::fopen(port == 0 ? kTestHoldFile : kTestHold2File, "r")) {
             present = true;
             text[std::fread(text, 1, sizeof(text) - 1, file)] = 0;
             std::fclose(file);
         }
-        if (present == testHoldActive_ && std::strcmp(text, testHoldText_) == 0) return;
-        std::memcpy(testHoldText_, text, sizeof(text));
-        testHoldActive_ = present;
-        testHold_ = 0;
-        testSticks_ = {{-1, -1, -1, -1}};
+        if (present == testHoldActive && std::strcmp(text, testHoldText) == 0) return;
+        std::memcpy(testHoldText, text, sizeof(text));
+        testHoldActive = present;
+        testHold = 0;
+        testSticks = {{-1, -1, -1, -1}};
         static const char* const kButtons[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2",
             "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
         static const char* const kSticks[4] = {"rx=", "ry=", "lx=", "ly="};
@@ -636,14 +647,14 @@ public:
             const std::string token(rest, length);
             rest += length;
             for (unsigned button = 0; button < 16; ++button)
-                if (token == kButtons[button]) testHold_ |= static_cast<std::uint16_t>(1u << button);
+                if (token == kButtons[button]) testHold |= static_cast<std::uint16_t>(1u << button);
             for (std::size_t stick = 0; stick < 4; ++stick)
                 if (token.compare(0, 3, kSticks[stick]) == 0)
-                    testSticks_[stick] = std::clamp(std::atoi(token.c_str() + 3), 0, 255);
+                    testSticks[stick] = std::clamp(std::atoi(token.c_str() + 3), 0, 255);
         }
         char detail[200];
-        std::snprintf(detail, sizeof(detail), "active=%d buttons=%04x sticks=%d,%d,%d,%d text=\"%.120s\"",
-            present ? 1 : 0, testHold_, testSticks_[0], testSticks_[1], testSticks_[2], testSticks_[3], text);
+        std::snprintf(detail, sizeof(detail), "port=%d active=%d buttons=%04x sticks=%d,%d,%d,%d text=\"%.110s\"", port,
+            present ? 1 : 0, testHold, testSticks[0], testSticks[1], testSticks[2], testSticks[3], text);
         for (char* c = detail; *c; ++c)
             if (*c == '\n' || *c == '\r') *c = ' ';
         LogEvent("test.hold", detail);
@@ -1029,10 +1040,10 @@ private:
     // Test input (kTestHoldFile, ReadTestHold): held buttons as Ps2Button bits and stick
     // values (-1: the pad's own), applied to game port 0 while the file exists.
     std::uint64_t inputPolls_{};
-    bool testHoldActive_{};
-    std::uint16_t testHold_{};
-    std::array<int, 4> testSticks_{{-1, -1, -1, -1}};
-    char testHoldText_[160]{};
+    bool testHoldActive_[2]{};
+    std::uint16_t testHold_[2]{};
+    std::array<int, 4> testSticks_[2]{{{-1, -1, -1, -1}}, {{-1, -1, -1, -1}}};
+    char testHoldText_[2][160]{};
     bool menuInput_{};
     bool split_{};
     std::uint64_t frames_{};
@@ -1049,6 +1060,7 @@ bool IsFile(const std::string& path)
 std::filesystem::path FindGameData()
 {
     const std::string root(kDataDirectory);
+    if (IsFile(kTestNoDataFile)) return {};
     for (const char* name : {"/nfshp2.iso", "/NFSHP2.ISO"})
         if (IsFile(root + name)) return root + name;
     if (IsFile(root + "/ZZDATA.BIN")) return root + "/ZZDATA.BIN";
@@ -1085,15 +1097,28 @@ void ShowStartupMessage(const char* text)
         static std::atomic<bool> closed;
         closed = false;
         const auto type = static_cast<msgType>(MSG_DIALOG_NORMAL | MSG_DIALOG_BTN_TYPE_OK | MSG_DIALOG_DISABLE_CANCEL_ON);
-        if (msgDialogOpen2(type, text, [](msgButton, void*) { closed = true; }, nullptr, nullptr) != 0) return;
+        const s32 opened = msgDialogOpen2(type, text, [](msgButton, void*) { closed = true; }, nullptr, nullptr);
+        char detail[48];
+        std::snprintf(detail, sizeof(detail), "result=0x%x", static_cast<unsigned>(opened));
+        LogEvent("startup.message", detail);
+        if (opened != 0) return;
+        unsigned frames = 0;
         while (!closed && !g_quitRequested) {
             sysUtilCheckCallback();
             device->PresentBlank();
+            sysUsleep(16667); // the blank flip does not wait for the display: keep to 60 Hz
+            ++g_frames; // the watchdog sees a live thread (it answers the XMB itself only when frames stop)
+            if (++frames % 600 == 0) {
+                std::snprintf(detail, sizeof(detail), "frames=%u", frames);
+                LogEvent("startup.message_waiting", detail);
+            }
         }
+        LogEvent("startup.message_closed", closed ? "confirmed" : "xmb_quit");
         if (!closed) msgDialogAbort();
         for (int frame = 0; frame < 30; ++frame) { // let the dialog's closing animation finish
             sysUtilCheckCallback();
             device->PresentBlank();
+            sysUsleep(16667);
         }
     } catch (const std::exception& error) {
         LogEvent("startup.message_failed", error.what());

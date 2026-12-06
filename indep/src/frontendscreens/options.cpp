@@ -197,8 +197,21 @@ void OptionsScreenBase::BaseCallback(ScreenMessage message,ScreenCallbackData* d
 }
 
 
+// The PC settings pages (Graphics, Resolution, Controls, Keyboard, Gamepad, Profiles, Languages...)
+// exist only where a host has PC settings (main.cpp registers them for such a host). Console builds
+// leave them out entirely (docs/PORTING_PLAN.md, Phase 4): the PS2 Options screens below serve there.
+#if !defined(__PPU__) && !defined(__vita__)
+#define HP2_PC_OPTION_PAGES 1
+#endif
 namespace {
 using Translation=std::array<const char*,6>;
+std::size_t MenuLanguage(const MainMenuScreenServices& services)
+{
+    return static_cast<std::size_t>(std::clamp(services.ui->language->currentLanguage,0,5));
+}
+} // namespace
+#if defined(HP2_PC_OPTION_PAGES)
+namespace {
 enum class PcOption {
     Resolution,Window,Vsync,FrameLimit,Distance,Hud,RenderScale,Antialiasing,Anisotropy,Fps,
     ResolutionPage,Aspect,Scaling,Detail,Reflections,Advanced,AntialiasPage,Quality,Brightness,Contrast,Gamma,PictureDefaults,
@@ -487,10 +500,6 @@ int SliderSteps(Row option)
     case Row::PoliceRadioVolume:return 100;
     default:return 0;
     }
-}
-std::size_t MenuLanguage(const MainMenuScreenServices& services)
-{
-    return static_cast<std::size_t>(std::clamp(services.ui->language->currentLanguage,0,5));
 }
 
 void OpenPcPage(MainMenuScreenServices& services,PcPage page)
@@ -1353,6 +1362,17 @@ void OpenStartupProfileMenu(MainMenuScreenServices& services)
     ClonePcPages(services);
     OpenPcPage(services,PcPage::Profiles);
 }
+#else
+std::array<FlailerScreenConfig,11>& NativeOptionsScreenConfigurations()
+{
+    static std::array<FlailerScreenConfig,11> none{};
+    return none;
+}
+void OpenStartupProfileMenu(MainMenuScreenServices&)
+{
+    Require(false,"The PC profile chooser is not part of console builds");
+}
+#endif // HP2_PC_OPTION_PAGES
 
 OptionsScreen::OptionsScreen(MainMenuScreenServices& services,std::uint32_t screen)
     : OptionsScreenBase(services,screen),
@@ -1423,11 +1443,13 @@ void OptionsScreen::Callback(ScreenMessage message,ScreenCallbackData* data)
     if (message==ScreenMessage::ScreenActivate) {
         Require(optionsServices && data && !optionsOwner,
             "Options activation lacks actual services/data or duplicates a live owner");
+#if defined(HP2_PC_OPTION_PAGES)
         if(optionsServices->pcHost) {
             ClonePcPages(*optionsServices);
             Install(std::make_unique<NativeOptionsScreen>(*optionsServices,data->key,PcPage::Options));
             return;
         }
+#endif
         optionsOwner=std::make_unique<OptionsScreen>(*optionsServices,data->key);
     } else OptionsScreenBase::BaseCallback(message,data);
 }
