@@ -1504,6 +1504,20 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
     NEON float arithmetic with checks that keep it exact around subnormals (2.6 µs: this core
     issues a 128-bit NEON operation every two cycles).
   - A headless x64 callgrind run did not help: the headless demo race draws no world.
+- **Strip loop in NEON float** (000aea8): exact when every nonzero input is at least 2^-40 in
+  magnitude (no subnormal can then arise); other inputs take the test above. Self-test
+  (`bounds_check`): 1,000,000 random cases, 0 disagreements; a checked race, 3.5 million tests,
+  0. model_vis 10 -> 9 ms: what is left is memory traffic over the strips.
+- **Sampling profiler** (`sample` switch): the game thread's stage marker and the render
+  thread's phase marker, about every millisecond, as histograms every 10 s. Race, 7 Dec
+  (about 124 ms a frame):
+  - game thread: simulation 15-18%, waiting in present 15-24%, world views 408 about 35% (of it
+    strip visibility 4111 8-10%, scenery walk 4101 5-7%, strip capture 4113 3%), race cars 428
+    8%, sky 406 5%, sound 23 5-6%;
+  - render thread: idle 40-63%, GXM draws 21-43%, draw list about 12%.
+- **GXM**: the frame's storage is released after the flip (retire 2 -> 0.1 ms); rings four
+  times the defaults (the vertex ring filled once a frame and the draw calls waited: submission
+  50 -> 28 ms in busy periods). Neither moved the frame time: the game thread is the limit.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
