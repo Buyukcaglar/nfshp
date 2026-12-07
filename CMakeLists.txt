@@ -429,7 +429,10 @@ if(VITA)
         -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
         -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
         # Threads created without attributes get a 1 MB stack (src/host/vita/vita_threads.c).
-        -Wl,--wrap=pthread_create)
+        -Wl,--wrap=pthread_create
+        # Room for vita-elf-create's tables after the code segment (see the script).
+        "-Wl,-T,${CMAKE_CURRENT_SOURCE_DIR}/src/host/vita/sce_data_room.ld")
+    set_property(TARGET NFSHP2Vita APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/host/vita/sce_data_room.ld")
     if(HP2_VITA_LTO)
         set_property(TARGET NFSHP2Core NFSHP2Engine NFSHP2Vita PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
         # The --wrap implementations stay ordinary objects.
