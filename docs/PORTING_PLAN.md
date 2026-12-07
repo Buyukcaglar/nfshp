@@ -1555,6 +1555,10 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   draws go to the job workers from 64 draws and 1024 strips. Lowered to 16/256 and 8/128
   (32 to 4-8 draws a worker): 120.2 and 119.2 ms against 120.6 ms a frame, the same sim.check
   hashes. Runs that short do not pay for the hand-off.
+- **Scene job pool waits (8 Dec, `sample.pool` with `sample`):** about 28 pool runs a race
+  frame (1,200-2,900 per 10 s); the caller waits 145-300 ms per 10 s for the workers after
+  its own share, about 90 us a run and 2-3 ms a frame. One wait in 40 s needed a 2 ms slice:
+  lost wakeups are rare. The pool's hand-off is not where the frame goes.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);

@@ -1715,6 +1715,13 @@ inline void NativeSceneWait(std::condition_variable& condition,std::unique_lock<
     condition.wait(guard,pred);
 #endif
 }
+#if defined(__vita__)
+// Pool statistics for the Vita sampler (sample.txt): runs, the caller's wait for the workers
+// after its own share (microseconds), and the waits that needed a 2 ms slice to see the end.
+inline std::atomic<std::uint32_t> nativeScenePoolRuns{0},nativeScenePoolSlowWaits{0};
+inline std::atomic<std::uint64_t> nativeScenePoolWaitUs{0};
+inline std::atomic<bool> nativeScenePoolStatistics{false};
+#endif
 
 class NativeSceneWorkerPool final {
 public:
@@ -1768,8 +1775,21 @@ public:
         Execute();
         std::exception_ptr failure;
         {
+#if defined(__vita__)
+            const bool statistics=nativeScenePoolStatistics.load(std::memory_order_relaxed);
+            const auto waitStart=statistics ? std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+#endif
             std::unique_lock<std::mutex> guard(mutex_);
             NativeSceneWait(completed_,guard,[this] {return remaining_==0;});
+#if defined(__vita__)
+            if(statistics) {
+                const auto waited=std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now()-waitStart).count();
+                nativeScenePoolRuns.fetch_add(1,std::memory_order_relaxed);
+                nativeScenePoolWaitUs.fetch_add(static_cast<std::uint64_t>(waited),std::memory_order_relaxed);
+                if(waited>=1900)nativeScenePoolSlowWaits.fetch_add(1,std::memory_order_relaxed);
+            }
+#endif
             failure=failure_;
             function_=nullptr;
             context_=nullptr;

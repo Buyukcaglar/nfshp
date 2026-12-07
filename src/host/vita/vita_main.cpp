@@ -595,6 +595,14 @@ private:
             if (now - last >= 10000000) {
                 last = now;
                 Report("sample.game", game);
+                {
+                    char line[128];
+                    std::snprintf(line, sizeof(line), "runs=%u wait_ms=%.1f slow_waits=%u",
+                        static_cast<unsigned>(hp2::nativeScenePoolRuns.exchange(0)),
+                        hp2::nativeScenePoolWaitUs.exchange(0) / 1000.0,
+                        static_cast<unsigned>(hp2::nativeScenePoolSlowWaits.exchange(0)));
+                    LogEvent("sample.pool", line);
+                }
                 Report("sample.render", render);
                 ReportSections("sample.section", section);
             }
@@ -734,6 +742,7 @@ int main()
         if (::stat(kSampleFile, &st) == 0) {
             hp2::ProfileSampledThread() = true; // the game thread (this one)
             hp2::hp2SectionSampling.store(true, std::memory_order_relaxed);
+            hp2::nativeScenePoolStatistics.store(true, std::memory_order_relaxed);
             sampler = std::make_unique<Sampler>();
         }
     }
