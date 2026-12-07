@@ -1534,6 +1534,15 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   clock and cost about 7 ms of a race frame (seeded race, first 30 s: 112.9 ms compiled out,
   120.3 ms on, 115.6 ms with the new flag off). `profile.txt` turns them on; race.py sets it
   unless `--no-profile`. Compare frame times with `--no-profile` (gxm.stats avg_frame_ms).
+- **vita-elf-create crash (7 Dec, a7c7485):** the SDK's tool (and the newest official
+  Windows snapshot, 2026-12-07) crashed with 0xC0000374 on a build whose code segment ended
+  2,636 bytes before the data segment: the tool appends its SCE tables (2,948 bytes) there.
+  vita-toolchain built from source with AddressSanitizer in WSL reports "segment 1
+  overlaps". `src/host/vita/sce_data_room.ld` skips 8 KB of addresses after the code.
+- **Section sampling** (f53d968, `sample`): the game thread's profile section by name, no
+  clock read. Race (7 Dec, profiling off): present 15-24 %, model_cap ~10 %, capture
+  (EcstasyDisplayFrame's own time) 9-11 %, model_vis 8-10 %, envmap 6-7 %, collision ~9 %
+  in all (col_movers 3-4 %, col_capture 2 %, col_find 1.4-2 %), fx_sim 1-4 %.
 - **Headless callgrind again (7 Dec):** the attract cycle spends its window in menus (flailer
   text), never long in a race, so it cannot rank simulation costs either.
 - **Next:**
