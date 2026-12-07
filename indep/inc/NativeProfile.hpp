@@ -243,6 +243,10 @@ enum ProfileCount : int {
     kCountDigestGeneralState, kCountDigestGeneralRaster, kCountDigestGeneralEmit, // the general path's parts
     kCountMovieFrames,        // movie frames decoded
     kCountMovieCatchUp,       // movie updates that decoded more than one frame
+    // Strip visibility (ecstasyDetermineVisibleStrips, every caller and thread):
+    kCountVisCalls,           // calls
+    kCountVisBounds,          // strip bounds tests
+    kCountVisInverses,        // general inverses for the angular (cone) test
     kCountCount
 };
 
@@ -257,6 +261,7 @@ inline const char* const kProfileCountNames[kCountCount] = {
     "dg_state", "dg_raster", "dg_shared", "dg_emit", "dg_loop", "dg_general", "dg_gcmds", "dg_wait",
     "dgk_ui", "dgk_particle", "dgk_wstrip", "dgk_wpoly", "dgk_solid", "dgk_other",
     "dgg_state", "dgg_raster", "dgg_emit", "mv_frames", "mv_catchup",
+    "vis_calls", "vis_bounds", "vis_inverses",
 };
 
 } // namespace hp2

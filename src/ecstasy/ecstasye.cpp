@@ -39,6 +39,9 @@
 #include "bware/inc/bMath.hpp"
 #include "bware/inc/bMath.hpp"
 #include <cstring>
+#if defined(__vita__)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -1301,6 +1304,60 @@ namespace {
     return any==0 ? 2 : common==0 ? 1 : 0;
 }
 
+#if defined(__vita__)
+// Cortex-A9: the scalar test's arithmetic unchanged (VFP, IEEE with subnormals; GCC never
+// vectorizes it, as NEON float flushes subnormals), then its outside tests as NEON integer
+// compares on the floats' bit patterns, all eight corners, with one result moved to the core
+// at the end. The scalar test moved each of its 48 compare flags from the FPU to the core
+// (vmrs), waiting for the decoupled VFP/NEON pipeline every time: 1.7 us a test, 1.05 us
+// this way (7 Dec). (NEON float arithmetic as well, with the checks that keep it exact around
+// subnormals, took 2.6 us: this core issues a 128-bit NEON operation every two cycles.)
+// The integer tests are exact: p > |w| for a non-negative, non-NaN p is the unsigned order of
+// the bits; a negative p (-0 included) or a NaN on either side is never greater; p < -|w| is
+// -p > |w|, the bits with the sign flipped. Testing every corner instead of stopping at the
+// first disagreement never changes the result.
+int32_t ClassifyBoundsNeon(const float minimum[3],const float maximum[3],const float matrix[16])
+{
+    float base[4],xStep[4],yStep[4],zStep[4];
+    const float x=maximum[0]-minimum[0],y=maximum[1]-minimum[1],z=maximum[2]-minimum[2];
+    for (int axis=0;axis<4;++axis) {
+        const float first=matrix[axis]*minimum[0]+matrix[4+axis]*minimum[1];
+        base[axis]=(first+matrix[8+axis]*minimum[2])+matrix[12+axis];
+        xStep[axis]=matrix[axis]*x;yStep[axis]=matrix[4+axis]*y;zStep[axis]=matrix[8+axis]*z;
+    }
+    alignas(16) float points[8][4];
+    for (int axis=0;axis<4;++axis) {
+        points[0][axis]=base[axis];
+        points[1][axis]=base[axis]+xStep[axis];
+        points[2][axis]=points[1][axis]+yStep[axis];
+        points[3][axis]=base[axis]+yStep[axis];
+        for (int corner=0;corner<4;++corner)points[4+corner][axis]=points[corner][axis]+zStep[axis];
+    }
+    const uint32x4_t infinity=vdupq_n_u32(0x7f800000u),sign=vdupq_n_u32(0x80000000u),
+        magnitude=vdupq_n_u32(0x7fffffffu);
+    uint32x4_t anyAbove=vdupq_n_u32(0),anyBelow=anyAbove,allAbove=vdupq_n_u32(~0u),allBelow=allAbove;
+    for (int corner=0;corner<8;++corner) {
+        const uint32x4_t point=vld1q_u32(reinterpret_cast<const uint32_t*>(points[corner]));
+        const uint32x4_t limit=vandq_u32(vdupq_lane_u32(vget_high_u32(point),1),magnitude);
+        const uint32x4_t ordered=vcleq_u32(limit,infinity); // |w| is not a NaN
+        const uint32x4_t negated=veorq_u32(point,sign);
+        const uint32x4_t above=vandq_u32(ordered,vandq_u32(vcleq_u32(point,infinity),vcgtq_u32(point,limit)));
+        const uint32x4_t below=vandq_u32(ordered,vandq_u32(vcleq_u32(negated,infinity),vcgtq_u32(negated,limit)));
+        anyAbove=vorrq_u32(anyAbove,above);anyBelow=vorrq_u32(anyBelow,below);
+        allAbove=vandq_u32(allAbove,above);allBelow=vandq_u32(allBelow,below);
+    }
+    // x, y and z only (w is never outside itself), the two answers in one 64-bit move.
+    const uint32x4_t xyz={~0u,~0u,~0u,0u};
+    const uint32x4_t any=vandq_u32(vorrq_u32(anyAbove,anyBelow),xyz);
+    const uint32x4_t common=vandq_u32(vorrq_u32(allAbove,allBelow),xyz);
+    const uint32x2_t anyHalf=vorr_u32(vget_low_u32(any),vget_high_u32(any));
+    const uint32x2_t commonHalf=vorr_u32(vget_low_u32(common),vget_high_u32(common));
+    const uint64_t both=vget_lane_u64(vreinterpret_u64_u32(vpmax_u32(anyHalf,commonHalf)),0);
+    if (!static_cast<uint32_t>(both))return 2;
+    return static_cast<uint32_t>(both>>32) ? 0 : 1;
+}
+#endif
+
 #if defined(__PPU__) && defined(__ALTIVEC__)
 // Cell PPU VMX: the SSE path's lanes, order and rounding. VMX has no plain multiply;
 // vec_madd with a -0.0 addend is the product rounded once, as a separate multiply rounds it
@@ -1347,7 +1404,7 @@ int32_t ClassifyBoundsVmx(const float minimum[3],const float maximum[3],const fl
 #endif
 } // namespace
 
-#if defined(__PPU__)
+#if defined(__PPU__) || defined(__vita__)
 namespace hp2 {
 std::atomic<int> ecstasyBoundsMode{0};
 std::atomic<std::uint32_t> ecstasyBoundsChecks{0},ecstasyBoundsMismatches{0};
@@ -1394,6 +1451,17 @@ int32_t ecstasyClassifyBounds(const float minimum[3],const float maximum[3],cons
             hp2::ecstasyBoundsMismatches.fetch_add(1,std::memory_order_relaxed);
     }
     return result;
+#elif defined(__vita__)
+    // 0: the NEON test, 1: the scalar one, 2: both, counting disagreements.
+    const int mode=hp2::ecstasyBoundsMode.load(std::memory_order_relaxed);
+    if(mode==1)return ClassifyBoundsScalar(minimum,maximum,matrix);
+    const int32_t result=ClassifyBoundsNeon(minimum,maximum,matrix);
+    if(mode==2) {
+        hp2::ecstasyBoundsChecks.fetch_add(1,std::memory_order_relaxed);
+        if(result!=ClassifyBoundsScalar(minimum,maximum,matrix))
+            hp2::ecstasyBoundsMismatches.fetch_add(1,std::memory_order_relaxed);
+    }
+    return result;
 #else
     return ClassifyBoundsScalar(minimum,maximum,matrix);
 #endif
@@ -1430,10 +1498,12 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
         // PAL10D0AC..10D0F0 transforms the world direction by the general
         // inverse. Scaled and quantized scenery matrices need not be orthogonal.
         float inverse[16];afxMatrixInverse(inverse,localToWorld);
+        HP2_COUNT(hp2::kCountVisInverses,1);
         const float negativeForward[4]={-screen.forward[0],-screen.forward[1],-screen.forward[2],0};
         eMulVector4(facing,inverse,negativeForward);
     }
     if (mode!=1 && mode!=2 && mode!=3)return;
+    HP2_COUNT(hp2::kCountVisBounds,mode!=2 ? model.solid->geometry->strips.size():0);
     const int32_t intersectClass=mode==3 ? 2 : mode;
     const auto classify=[&](std::size_t index) {
         const auto& strip=strips[index];
@@ -1490,6 +1560,7 @@ bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
     output.clear();
     if (!model.solid)return false;
     hp2::Require(model.solid->geometry!=nullptr,"Visible model has no same-owner decoded geometry");
+    HP2_COUNT(hp2::kCountVisCalls,1);
     const auto count=model.solid->geometry->strips.size();
     const auto all=[&](int32_t classification) {
         if (count)output.push_back({0,static_cast<uint16_t>(count),classification});

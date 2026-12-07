@@ -1490,6 +1490,20 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   read, `std::chrono::steady_clock::now` 6.4 µs. The profile scopes use the former; the
   frame timing and a few dozen per-frame measurements use the latter (well under 1 ms a frame,
   so not yet worth a clock of our own).
+- **Bounds test on NEON** (`ClassifyBoundsNeon`, 7 Dec). About 7500 strip bounds tests a frame
+  took 15 ms: 1.7 µs each with the data in cache (about 760 cycles). The cause was not the
+  arithmetic: each of the 48 compare flags the scalar test moved from the FPU to the core
+  (`vmrs`) waited for the decoupled VFP/NEON pipeline.
+  - The arithmetic stays on the VFP (exact IEEE); the outside tests are NEON integer compares on
+    the floats' bit patterns, exact for zeros, subnormals, infinities and NaNs; one result moves
+    to the core. 1.05 µs a test.
+  - Agreement: 1,000,000 random cases (subnormals, zeros, infinities, NaNs mixed in) and a whole
+    race with both tests run (`bounds_check` switch, 3.4 million tests), 0 disagreements.
+  - Race: strip loops 15 -> 10.6 ms a frame, model_vis 14 -> 10 ms, 131 -> 126 ms a frame.
+  - Tried and dropped: the same compares on the core (bit patterns through memory, 1.9 µs);
+    NEON float arithmetic with checks that keep it exact around subnormals (2.6 µs: this core
+    issues a 128-bit NEON operation every two cycles).
+  - A headless x64 callgrind run did not help: the headless demo race draws no world.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);

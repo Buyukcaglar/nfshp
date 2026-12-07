@@ -74,6 +74,9 @@ constexpr const char* kMovieThreadsFile = "ux0:data/nfshp2/movie_threads.txt";
 // Test switch, read at start: while serial_jobs.txt exists the scene jobs run on the game
 // thread alone (hp2::nativeSceneSerialJobs), for an A/B against the three cores.
 constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
+// Test switch, read at start: while bounds_check.txt exists every bounds test runs both ways
+// (NEON and scalar, ecstasyClassifyBounds) and gxm.stats counts the disagreements.
+constexpr const char* kBoundsCheckFile = "ux0:data/nfshp2/bounds_check.txt";
 // Test switch, read at start: while cpu_strips.txt exists, solid strips stay on the CPU path
 // instead of the resident one (GxmDevice::Create), for an A/B.
 constexpr const char* kCpuStripsFile = "ux0:data/nfshp2/cpu_strips.txt";
@@ -654,6 +657,7 @@ int main()
     {
         struct stat st{};
         hp2::nativeSceneSerialJobs.store(::stat(kSerialJobsFile, &st) == 0, std::memory_order_relaxed);
+        hp2::ecstasyBoundsMode.store(::stat(kBoundsCheckFile, &st) == 0 ? 2 : 0, std::memory_order_relaxed);
         char detail[96];
         std::snprintf(detail, sizeof(detail), "reported=%u effective=%u serial=%d", std::thread::hardware_concurrency(),
             hp2::NativeSceneEffectiveHardwareConcurrency(), hp2::nativeSceneSerialJobs.load() ? 1 : 0);

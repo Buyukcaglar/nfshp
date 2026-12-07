@@ -1727,12 +1727,12 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     if (periodFrames >= 300 || end - periodStart >= std::chrono::seconds(10)) {
         const double n = static_cast<double>(periodFrames);
         const auto& s = builder.Statistics();
-        char detail[720];
+        char detail[800];
         std::snprintf(detail, sizeof(detail),
             "frames=%llu period=%u avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u scenes=%u fog_splits=%u offscreen=%u gpu_waits=%u skipped_passes=%u skipped_targets=%u "
             "skipped_samples=%u skipped_blends=%u overflow=%u textures=%u pool_used_kb=%u uploads=%u evictions=%u "
-            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f",
+            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f bounds_checks=%u bounds_mismatches=%u",
             static_cast<unsigned long long>(frameNumber), periodFrames, frameMs / n, waitMs / n, buildMs / n, uploadMs / n,
             drawMs / n, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
             waitsThisPeriod, s.skippedPasses, s.skippedTargets, skippedSamples, skippedBlends, overflow,
@@ -1740,7 +1740,9 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             (paletteStart + paletteCount * 1024u) / 1024u, residentDrawsThisPeriod, residentUploadsThisPeriod,
             residentResets, (residentVertices * kResidentStride + residentIndices * 4u) / 1024u, static_cast<unsigned>(hashedThisPeriod / n),
             static_cast<unsigned>(hashedBytesThisPeriod / n / 1024.0), prepareMs / n, copyMs / n, resolveMs / n,
-            retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n);
+            retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n,
+            static_cast<unsigned>(hp2::ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed)),
+            static_cast<unsigned>(hp2::ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed)));
         decodeTimeMs = 0;
         resolveCallsThisPeriod = 0;
         uploadTimeMs = 0;
