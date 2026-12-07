@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
+#include <optional>
 #include <exception>
 #include <filesystem>
 #include <map>
@@ -563,6 +565,11 @@ public:
         // HP2_INPUT_SCRIPT="600=Cross,900=Down,960=Cross": hold a pad button on port 0 for
         // 6 presented frames starting at the given frame, to walk the menus unattended.
         if (const char* script = std::getenv("HP2_INPUT_SCRIPT")) ParseScript(script);
+        // HP2_MENU_STEPS="Start,Start,Cross,Cross,Cross*": as tools/vita/race.py, once the menus
+        // are reached (three application states) press each button for 24 frames and wait for
+        // the next application state, pressing again after 300 frames without one; a final
+        // "*" repeats its button until the race runs (race_state=3).
+        if (const char* steps = std::getenv("HP2_MENU_STEPS")) ParseMenuSteps(steps);
     }
 
     hp2::NativeFrameTiming::Clock::time_point FrameTime() const noexcept override
@@ -578,7 +585,14 @@ public:
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_started).count();
         return elapsed < seconds_;
     }
-    void RecordSessionEvent(const char* event, const char* detail) noexcept override { LogEvent(event, detail); }
+    void RecordSessionEvent(const char* event, const char* detail) noexcept override
+    {
+        LogEvent(event, detail);
+        if (std::strcmp(event, "application.state") == 0) {
+            ++statesSeen_;
+            if (detail && std::strstr(detail, "race_state=3")) raceRunning_ = true;
+        }
+    }
 
     void WaitUntil(hp2::NativeFrameTiming::Clock::time_point deadline) override
     {
@@ -598,6 +612,7 @@ public:
         hp2::platform::ControllerState state;
         state.connected = true;
         state.sticks = {128, 128, 128, 128};
+        if (const auto button = MenuStepButton()) hp2::platform::SetButton(state, *button, true);
         for (const auto& step : script_)
             if (scriptFrames_ >= step.first && scriptFrames_ < step.first + 6) {
                 hp2::platform::SetButton(state, step.second, true);
@@ -616,6 +631,52 @@ public:
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
 
+    void ParseMenuSteps(const char* text)
+    {
+        static const char* const names[] = {"Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left",
+            "L2", "R2", "L1", "R1", "Triangle", "Circle", "Cross", "Square"};
+        std::string all(text);
+        std::size_t start = 0;
+        while (start < all.size()) {
+            auto end = all.find(',', start);
+            if (end == std::string::npos) end = all.size();
+            auto name = all.substr(start, end - start);
+            if (!name.empty() && name.back() == '*') {
+                name.pop_back();
+                menuRepeatLast_ = true;
+            }
+            for (int i = 0; i < 16; ++i)
+                if (name == names[i]) menuSteps_.push_back(static_cast<hp2::platform::Ps2Button>(i));
+            start = end + 1;
+        }
+    }
+    // The button HP2_MENU_STEPS holds in this frame, if any.
+    std::optional<hp2::platform::Ps2Button> MenuStepButton()
+    {
+        if (menuSteps_.empty() || raceRunning_ || statesSeen_ < 3) return std::nullopt;
+        if (menuIndex_ >= menuSteps_.size()) {
+            if (!menuRepeatLast_) return std::nullopt;
+            menuIndex_ = menuSteps_.size() - 1;
+        }
+        if (!menuPressing_) {
+            menuPressing_ = true;
+            menuPressStart_ = scriptFrames_;
+            menuStatesBefore_ = statesSeen_;
+            char detail[64]{};
+            std::snprintf(detail, sizeof(detail), "step=%zu button=%d frame=%llu", menuIndex_,
+                static_cast<int>(menuSteps_[menuIndex_]), static_cast<unsigned long long>(scriptFrames_));
+            LogEvent("menu.step", detail);
+        }
+        const auto held = scriptFrames_ - menuPressStart_;
+        if (statesSeen_ > menuStatesBefore_ && held >= 24) { // the menu reacted: next step
+            menuPressing_ = false;
+            ++menuIndex_;
+            return std::nullopt;
+        }
+        if (held >= 300) menuPressing_ = false; // no reaction: press again
+        if (held < 24) return menuSteps_[menuIndex_];
+        return std::nullopt;
+    }
     void ParseScript(const char* text)
     {
         static const char* const names[] = {"Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left",
@@ -743,6 +804,14 @@ private:
     bool virtualClock_{};
     std::vector<std::pair<unsigned long long, hp2::platform::Ps2Button>> script_;
     unsigned long long loggedFrame_ = ~0ull;
+    std::vector<hp2::platform::Ps2Button> menuSteps_;
+    bool menuRepeatLast_ = false, menuPressing_ = false;
+    // Written by RecordSessionEvent, which any thread may call.
+    std::atomic<bool> raceRunning_{false};
+    std::atomic<unsigned> statesSeen_{0};
+    std::size_t menuIndex_ = 0;
+    std::uint64_t menuPressStart_ = 0;
+    unsigned menuStatesBefore_ = 0;
     hp2::NativeFrameTiming::Clock::time_point virtualNow_{};
     std::uint64_t audioPumps_{};
 };
