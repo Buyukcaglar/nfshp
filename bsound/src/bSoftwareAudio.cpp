@@ -109,13 +109,42 @@ public:
     }
     // The request is applied or cancelled: forget its job (a running decode finishes into it).
     void Forget(uint64_t sequence) {jobs_.erase(sequence);}
+    // Music (jukebox) chunks: the stream's next chunk, read and decoded on this thread too.
+    // Only the job touches the stream until it is done; a voice stopped meanwhile drops its
+    // share and the decode finishes into nothing.
+    struct MusicJob {
+        std::shared_ptr<hp2::audio::NativeJukeboxStream> stream;
+        hp2::audio::NativeJukeboxStream::Chunk chunk;
+        std::exception_ptr failure;
+        bool done{}; // guarded by SpeechDecoder::mutex_
+    };
+    void StartMusic(std::shared_ptr<MusicJob> job)
+    {
+        {std::lock_guard<std::mutex> guard(mutex_);music_.push_back(std::move(job));}
+        work_.notify_one();
+    }
+    bool Done(const MusicJob& job)
+    {
+        std::lock_guard<std::mutex> guard(mutex_);
+        return job.done;
+    }
 private:
     void Run()
     {
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
-            work_.wait(lock,[this] {return stop_ || !queue_.empty();});
+            work_.wait(lock,[this] {return stop_ || !queue_.empty() || !music_.empty();});
             if (stop_)return;
+            if (!music_.empty()) { // first: the music must not run dry, a clip only starts later
+                const auto job=std::move(music_.front());music_.pop_front();
+                lock.unlock();
+                hp2::audio::NativeJukeboxStream::Chunk chunk;std::exception_ptr failure;
+                try {chunk=job->stream->Read();}
+                catch (...) {failure=std::current_exception();}
+                lock.lock();
+                job->chunk=std::move(chunk);job->failure=failure;job->done=true;
+                continue;
+            }
             const auto job=std::move(queue_.front());queue_.pop_front();
             lock.unlock();
             hp2::audio::PcmWave pcm;std::exception_ptr failure;
@@ -129,6 +158,7 @@ private:
     std::mutex mutex_;
     std::condition_variable work_;
     std::deque<std::shared_ptr<Job>> queue_;       // guarded by mutex_
+    std::deque<std::shared_ptr<MusicJob>> music_;  // guarded by mutex_
     bool stop_{};                                  // guarded by mutex_
     std::thread worker_;                           // last: starts after the fields above
 };
@@ -274,7 +304,8 @@ struct bSound::SoftwareDevice {
         std::array<float,2> lastInput{};
         bool holdInput{};
         // Owner-thread stream sources.
-        std::unique_ptr<hp2::audio::NativeJukeboxStream> fileStream;
+        std::shared_ptr<hp2::audio::NativeJukeboxStream> fileStream;
+        std::shared_ptr<SpeechDecoder::MusicJob> fileJob; // the next chunk, decoding
         bool fileEnd{};
         const WorldAudioStreamSource* movieSource{};
         hp2::audio::Ps2AdpcmHistory movieHistory{};
@@ -671,15 +702,25 @@ struct bSound::SoftwareDevice {
     bool liveFile(const Voice& voice) const noexcept { return voice.fileStream && !voice.fileEnd; }
     void refillFile(Voice& voice)
     {
-        // Decode happens here, outside the lock; the mixer only sees finished buffers.
-        while (voice.fileStream && !voice.fileEnd && queuedCount(voice)<3) {
-            auto chunk=[&] {
-                HP2_PROFILE(hp2::kProfileAudioDecode);
-                const AudioDecodeTrace trace(0,0,0);
-                return voice.fileStream->Read();
-            }();
-            voice.fileEnd=chunk.last;
-            submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
+        // The decoder thread reads and decodes the next chunk while three are queued (about
+        // 2 s of music); the pump queues it once done. The mixer only sees finished buffers.
+        while (voice.fileStream && !voice.fileEnd) {
+            if (voice.fileJob) {
+                if (!speech.Done(*voice.fileJob)) {
+                    if (!queuedCount(voice))HP2_COUNT(hp2::kCountMusicDry,1);
+                    return;
+                }
+                const auto job=std::move(voice.fileJob);
+                if (job->failure)std::rethrow_exception(job->failure);
+                voice.fileEnd=job->chunk.last;
+                submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(job->chunk.pcm)),false);
+                continue;
+            }
+            if (queuedCount(voice)>=3)return;
+            voice.fileJob=std::make_shared<SpeechDecoder::MusicJob>();
+            voice.fileJob->stream=voice.fileStream;
+            speech.StartMusic(voice.fileJob);
+            return;
         }
     }
     bool liveMovie(const Voice& voice) const noexcept
@@ -883,7 +924,7 @@ struct bSound::SoftwareDevice {
                 }();
                 auto& chunk=prepared.first;
                 auto& voice=allocate(operation,chunk.pcm.sampleRate,chunk.pcm.channels);
-                voice.fileStream=std::move(prepared.stream);voice.fileEnd=chunk.last;
+                voice.fileStream=std::move(prepared.stream);voice.fileJob.reset();voice.fileEnd=chunk.last;
                 submit(voice,std::make_shared<const hp2::audio::PcmWave>(std::move(chunk.pcm)),false);
                 voice.opened=true;voice.sequence=operation.sequence;
                 return;
@@ -940,7 +981,7 @@ struct bSound::SoftwareDevice {
                 voice->started=false;voice->paused=false;
             }
             voice->opened=false;voice->movieSource=nullptr;voice->movieHistory={};
-            voice->fileStream.reset();voice->fileEnd=false;
+            voice->fileStream.reset();voice->fileJob.reset();voice->fileEnd=false;
             if (operation.releaseDeviceVoice) {
                 if (tail) { std::lock_guard<DeviceLock> guard(lock);voice->sample={}; }
                 else destroy(*voice);

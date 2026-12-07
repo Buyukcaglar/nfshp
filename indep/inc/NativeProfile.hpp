@@ -247,6 +247,7 @@ enum ProfileCount : int {
     kCountVisCalls,           // calls
     kCountVisBounds,          // strip bounds tests
     kCountVisInverses,        // general inverses for the angular (cone) test
+    kCountMusicDry,           // audio pumps finding a music voice with nothing queued, its next chunk still decoding
     kCountCount
 };
 
@@ -261,7 +262,7 @@ inline const char* const kProfileCountNames[kCountCount] = {
     "dg_state", "dg_raster", "dg_shared", "dg_emit", "dg_loop", "dg_general", "dg_gcmds", "dg_wait",
     "dgk_ui", "dgk_particle", "dgk_wstrip", "dgk_wpoly", "dgk_solid", "dgk_other",
     "dgg_state", "dgg_raster", "dgg_emit", "mv_frames", "mv_catchup",
-    "vis_calls", "vis_bounds", "vis_inverses",
+    "vis_calls", "vis_bounds", "vis_inverses", "music_dry",
 };
 
 } // namespace hp2
