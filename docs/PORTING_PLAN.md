@@ -1417,7 +1417,23 @@ Build: the new GXM renderer (a114ca5), 1 MB thread stacks, rear-touch controls (
 - The dumpless end happened again (run m3), this time idle on the title screen at about 94 s,
   with no input. The process stays (ret 0) but is frozen (its framebuffer vblank and the log
   stop, and the watchdog thread too), and AppMgr lists no app. fbdiag and state went to
-  VitaWorks (`build/vita/runs/m3_fbdiag.json`). Open.
+  VitaWorks (`build/vita/runs/m3_fbdiag.json`).
+- The cause was most likely the system's auto-suspend: the game never called
+  `sceKernelPowerTick`, and presses through `test_hold.txt` are not input to the system. The
+  watchdog now ticks DISABLE_AUTO_SUSPEND once a second (as NFSSE does), and two sessions ran
+  past 228 s. A frozen process keeps `eboot.bin` open (uploads fail, 550); relaunching the title
+  replaces it.
+- Race profile (`tools/vita/race.py`: autopilot, seed 20261202). The Vita host now also logs
+  `profile.ms_s`, the superseded captures' bucket; the two add up to the wall time. The
+  simulation keeps real time (about 60 steps a second), so a frame shown every 0.4-2 s carries
+  25-120 steps, each with its own capture. Per second of race, roughly:
+  - superseded captures 40% (capture 64-136, envmap 48-128, scn_walk 27-83, model_vis 23-52 ms
+    a presented frame);
+  - the draw list 70-140 ms and `present` 40-80 ms a presented frame;
+  - the steps themselves (collision movers, effects, surfaces, AI, sound and audio).
+- Next: find which parts of a superseded capture later pictures or the simulation depend on (the
+  PS2 advanced all of it every frame), and make the rest cheap without changing either; then the
+  draw list and `present` on other cores, and the step's hot spots.
 
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
