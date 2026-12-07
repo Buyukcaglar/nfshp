@@ -1567,6 +1567,11 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   the view's edge), cars 11 %, CaptureStrip 11 %, worldDoTimestep 12 %, particle drawing 7 %
   (RenderWorldParticles 5 % exclusive), Seal and AttachSolidPolys 7-9 %, collision 3 %.
   No single hot spot; the frame is spread over visibility, capture and ordering.
+- **Strip blocks (8 Dec, measured, dropped):** blocks of 8 adjacent strips tested once by
+  their union box, decided only beyond a float-error margin (all corners in front, inside or
+  past one plane), would skip the per-strip tests exactly (0 disagreements in 25 million
+  blocks). But only 8 % of the blocks decide (1.7 % inside, 6.7 % outside): adjacent strips
+  are not close enough in space to pay for the extra test.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
