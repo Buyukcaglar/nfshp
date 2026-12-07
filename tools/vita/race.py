@@ -1,5 +1,5 @@
 """Run the game on the shared PS Vita into a quick race, with no one at the controls.
-  python -I tools/vita/race.py [SECONDS] [--seed=N] [--no-autopilot] [--wait=S]
+  python -I tools/vita/race.py [SECONDS] [--seed=N] [--no-autopilot] [--no-profile] [--wait=S]
 The same route as tools/vita/v3k_race.py (Vita3K) and tools/ps3/race.py: the menus are driven
 through the host's test switch test_hold.txt (one button for 0.4 s, then released), each step
 waiting for the log's next application state: Start, Start, Cross, Cross, then Cross until the
@@ -7,7 +7,8 @@ race runs (race_state=3). With the autopilot (default) and a race seed (default 
 drives the same event each time. --wait=S first leaves the game alone for S seconds after launch
 (the intro and the title screen). After SECONDS in the race (default 60) the log is copied to
 build/vita/runs/race_last.log and its profile lines from the race are printed; the game keeps
-running (tools/vita/console.py close).
+running (tools/vita/console.py close). Section timing (profile.txt) is on unless --no-profile: it
+costs about 7 ms a race frame, so compare frame times with --no-profile (gxm.stats avg_frame_ms).
 Book the console with VitaWorks and nfs3 first (see console.py).
 """
 import os
@@ -68,7 +69,7 @@ def main():
             say('no change after', button, 'try', attempt + 1)
         raise SystemExit('menu did not react to ' + button)
 
-    for name in ('test_hold.txt', 'autopilot.txt', 'race_seed.txt'):
+    for name in ('test_hold.txt', 'autopilot.txt', 'race_seed.txt', 'profile.txt'):
         try:
             a.rm(DATA + '/' + name)
         except Exception:
@@ -76,6 +77,8 @@ def main():
     if '--no-autopilot' not in sys.argv:
         put('autopilot.txt', '1')
     put('race_seed.txt', SEED)
+    if '--no-profile' not in sys.argv:
+        put('profile.txt', '1')
     console.launch(a)
     launched = time.time()
     for _ in range(240):

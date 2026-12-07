@@ -513,6 +513,8 @@ void SessionSink(const char* event, const char* detail) noexcept { LogEvent(even
 
 // Test switch, read at start: while sample.txt exists a sampling profiler runs (Sampler).
 constexpr const char* kSampleFile = "ux0:data/nfshp2/sample.txt";
+// Section timing (profile.ms lines): off unless this exists, it costs about 7 ms a race frame.
+constexpr const char* kProfileFile = "ux0:data/nfshp2/profile.txt";
 
 // Sampling profiler (test switch sample.txt): about every millisecond, the game thread's stage
 // marker (HP2_STAGE; inside the world views 408 its scenery detail) and the render thread's
@@ -721,6 +723,7 @@ int main()
         struct stat st{};
         hp2::nativeSceneSerialJobs.store(::stat(kSerialJobsFile, &st) == 0, std::memory_order_relaxed);
         hp2::ecstasyBoundsMode.store(::stat(kBoundsCheckFile, &st) == 0 ? 2 : 0, std::memory_order_relaxed);
+        hp2::hp2ProfileEnabled.store(::stat(kProfileFile, &st) == 0, std::memory_order_relaxed);
         if (hp2::ecstasyBoundsMode.load() == 2) {
             std::uint32_t prepared = 0;
             const auto mismatches = hp2::ecstasyBoundsSelfTest(1000000, prepared);

@@ -373,14 +373,30 @@ inline void AdvanceAbFrame() noexcept
 inline std::atomic<std::uint64_t> hp2ProfileTicks[kProfileBuckets][kProfileSectionCount]{};
 inline std::atomic<std::uint64_t> hp2ProfileCounts[kCountCount]{};
 
+// Section timing on or off (counters always count). Off by default on the PS Vita, where each
+// clock read costs about 0.7 us and the scopes cost about 7 ms of a race frame (7 Dec: 113
+// against 120 ms); the host turns it on for test runs (profile.txt). The PS3 reads its timebase.
+inline std::atomic<bool> hp2ProfileEnabled{
+#if defined(__vita__)
+    false
+#else
+    true
+#endif
+};
+
 class ProfileScope final {
 public:
-    explicit ProfileScope(int section) noexcept : parent_(Current()), section_(section), start_(ProfileNow())
+    explicit ProfileScope(int section) noexcept : parent_(nullptr), section_(section), start_(0)
     {
+        if (!hp2ProfileEnabled.load(std::memory_order_relaxed)) return;
+        active_ = true;
+        parent_ = Current();
+        start_ = ProfileNow();
         Current() = this;
     }
     ~ProfileScope()
     {
+        if (!active_) return;
         const std::uint64_t total = ProfileNow() - start_;
         hp2ProfileTicks[ProfileBucket()][section_].fetch_add(total - children_, std::memory_order_relaxed);
         if (parent_) parent_->children_ += total;
@@ -411,6 +427,7 @@ private:
     int section_;
     std::uint64_t start_;
     std::uint64_t children_{};
+    bool active_{};
 };
 
 } // namespace hp2
