@@ -1672,6 +1672,11 @@ extern std::atomic<int> hp2RenderDetail;
 // A/B of ecstasyClassifyBounds (rsx_debug.txt): 0 VMX, 1 scalar (V), 2 both, counting the
 // checks and the disagreements (v).
 extern std::atomic<int> ecstasyBoundsMode;
+#if defined(__vita__)
+// Random cases through the strip loop's NEON bounds test and the scalar one: the
+// disagreements; `prepared` counts the cases whose matrix took the NEON path.
+std::uint32_t ecstasyBoundsSelfTest(std::uint32_t cases,std::uint32_t& prepared);
+#endif
 extern std::atomic<std::uint32_t> ecstasyBoundsChecks,ecstasyBoundsMismatches;
 extern std::atomic<std::uintptr_t> hp2StackLow;
 inline void hp2NoteStack(const void* frame) noexcept {

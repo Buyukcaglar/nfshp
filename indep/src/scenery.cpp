@@ -1093,6 +1093,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                     // A preceding draw can select a new vertex-animation
                     // solid on this same live model. Re-evaluate the original
                     // predicate above and retain its owner-side fallback.
+                    HP2_STAGE_DETAIL(4105); // a light context on the owner
                     localContext=SetupLightContext(resources->Lights(),draw.matrix.data(),
                         frame.EnvironmentMatrix(),camera.eye,view,frame.ApplicationState());context=&*localContext;
                 }
@@ -1100,6 +1101,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
         }
         target.RenderModel(*draw.model,draw.matrix.data(),view,draw.clip==2 ? 4u:0u,1.0f,worldFrames,context,
             nullptr,true,prepared);
+        HP2_STAGE_DETAIL(4104);
     };
 
     HP2_STAGE_DETAIL(4104);

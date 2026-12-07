@@ -721,6 +721,13 @@ int main()
         struct stat st{};
         hp2::nativeSceneSerialJobs.store(::stat(kSerialJobsFile, &st) == 0, std::memory_order_relaxed);
         hp2::ecstasyBoundsMode.store(::stat(kBoundsCheckFile, &st) == 0 ? 2 : 0, std::memory_order_relaxed);
+        if (hp2::ecstasyBoundsMode.load() == 2) {
+            std::uint32_t prepared = 0;
+            const auto mismatches = hp2::ecstasyBoundsSelfTest(1000000, prepared);
+            char line[96];
+            std::snprintf(line, sizeof(line), "cases=1000000 neon_path=%u mismatches=%u", prepared, mismatches);
+            LogEvent("bounds.selftest", line);
+        }
         char detail[96];
         std::snprintf(detail, sizeof(detail), "reported=%u effective=%u serial=%d", std::thread::hardware_concurrency(),
             hp2::NativeSceneEffectiveHardwareConcurrency(), hp2::nativeSceneSerialJobs.load() ? 1 : 0);

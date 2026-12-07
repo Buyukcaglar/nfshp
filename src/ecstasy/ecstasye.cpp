@@ -1356,6 +1356,78 @@ int32_t ClassifyBoundsNeon(const float minimum[3],const float maximum[3],const f
     if (!static_cast<uint32_t>(both))return 2;
     return static_cast<uint32_t>(both>>32) ? 0 : 1;
 }
+
+// The strip loop's bounds test (classifyStrips): NEON float arithmetic as well, with the
+// model's matrix prepared once. Exact when every nonzero input has a magnitude of at least
+// 2^-40 (inputs subnormal, infinite or NaN go to the test above): then each product is zero or
+// normal with |p| >= 2^-103, so a multiple of its ulp and of 2^-126; each sum of such values is
+// a multiple of 2^-126, so zero or normal. No subnormal arises, and NEON's only difference from
+// the VFP (subnormals flushed to zero) cannot occur; both round to nearest even, and the
+// products are rounded before the additions (no fused operations on this core).
+struct BoundsMatrix {
+    float32x4_t x,y,z,w;
+    bool exact;
+};
+inline bool BoundsInputsExact(uint32x4_t bits)
+{
+    // Zero, or an exponent from 2^-40 (biased 87) up to 2^127: no infinities or NaNs.
+    const uint32x4_t magnitude=vandq_u32(bits,vdupq_n_u32(0x7fffffffu));
+    const uint32x4_t zero=vceqq_u32(magnitude,vdupq_n_u32(0));
+    const uint32x4_t ranged=vandq_u32(vcgeq_u32(magnitude,vdupq_n_u32(87u<<23)),vcltq_u32(magnitude,vdupq_n_u32(0x7f800000u)));
+    const uint32x4_t ok=vorrq_u32(zero,ranged);
+    const uint32x2_t half=vand_u32(vget_low_u32(ok),vget_high_u32(ok));
+    return vget_lane_u64(vreinterpret_u64_u32(vpmin_u32(half,half)),0)!=0;
+}
+inline BoundsMatrix PrepareBoundsMatrix(const float matrix[16])
+{
+    BoundsMatrix prepared{vld1q_f32(matrix),vld1q_f32(matrix+4),vld1q_f32(matrix+8),vld1q_f32(matrix+12),false};
+    prepared.exact=BoundsInputsExact(vreinterpretq_u32_f32(prepared.x)) && BoundsInputsExact(vreinterpretq_u32_f32(prepared.y)) &&
+        BoundsInputsExact(vreinterpretq_u32_f32(prepared.z)) && BoundsInputsExact(vreinterpretq_u32_f32(prepared.w));
+    return prepared;
+}
+int32_t ClassifyBoundsPrepared(const float minimum[3],const float maximum[3],const BoundsMatrix& m,const float matrix[16])
+{
+    // minimum in lanes 0-2 (lane 3 repeats z); maximum likewise.
+    const float32x4_t low=vcombine_f32(vld1_f32(minimum),vld1_dup_f32(minimum+2));
+    const float32x4_t high=vcombine_f32(vld1_f32(maximum),vld1_dup_f32(maximum+2));
+    if(!m.exact || !BoundsInputsExact(vreinterpretq_u32_f32(low)) || !BoundsInputsExact(vreinterpretq_u32_f32(high)))
+        return ecstasyClassifyBounds(minimum,maximum,matrix);
+    const float32x4_t length=vsubq_f32(high,low);
+    const float32x2_t lowXY=vget_low_f32(low),lowZ=vget_high_f32(low);
+    const float32x2_t lengthXY=vget_low_f32(length),lengthZ=vget_high_f32(length);
+    const float32x4_t first=vaddq_f32(vmulq_lane_f32(m.x,lowXY,0),vmulq_lane_f32(m.y,lowXY,1));
+    const float32x4_t base=vaddq_f32(vaddq_f32(first,vmulq_lane_f32(m.z,lowZ,0)),m.w);
+    const float32x4_t xStep=vmulq_lane_f32(m.x,lengthXY,0),yStep=vmulq_lane_f32(m.y,lengthXY,1),
+        zStep=vmulq_lane_f32(m.z,lengthZ,0);
+    const uint32x4_t sign=vdupq_n_u32(0x80000000u),magnitude=vdupq_n_u32(0x7fffffffu),infinity=vdupq_n_u32(0x7f800000u);
+    uint32x4_t any=vdupq_n_u32(0),allAbove=vdupq_n_u32(~0u),allBelow=allAbove;
+    const auto test=[&](float32x4_t corner) {
+        const uint32x4_t point=vreinterpretq_u32_f32(corner);
+        const uint32x4_t limit=vandq_u32(vdupq_lane_u32(vget_high_u32(point),1),magnitude);
+        const uint32x4_t ordered=vcleq_u32(limit,infinity);
+        const uint32x4_t negated=veorq_u32(point,sign);
+        const uint32x4_t above=vandq_u32(ordered,vandq_u32(vcleq_u32(point,infinity),vcgtq_u32(point,limit)));
+        const uint32x4_t below=vandq_u32(ordered,vandq_u32(vcleq_u32(negated,infinity),vcgtq_u32(negated,limit)));
+        any=vorrq_u32(any,vorrq_u32(above,below));
+        allAbove=vandq_u32(allAbove,above);allBelow=vandq_u32(allBelow,below);
+    };
+    const float32x4_t corner1=vaddq_f32(base,xStep),corner2=vaddq_f32(corner1,yStep),corner3=vaddq_f32(base,yStep);
+    test(base);test(corner1);test(corner2);test(corner3);
+    test(vaddq_f32(base,zStep));test(vaddq_f32(corner1,zStep));test(vaddq_f32(corner2,zStep));test(vaddq_f32(corner3,zStep));
+    const uint32x4_t xyz={~0u,~0u,~0u,0u};
+    const uint32x4_t anyOut=vandq_u32(any,xyz),common=vandq_u32(vorrq_u32(allAbove,allBelow),xyz);
+    const uint32x2_t answers=vpmax_u32(vorr_u32(vget_low_u32(anyOut),vget_high_u32(anyOut)),
+        vorr_u32(vget_low_u32(common),vget_high_u32(common)));
+    const uint64_t both=vget_lane_u64(vreinterpret_u64_u32(answers),0);
+    int32_t result=!static_cast<uint32_t>(both) ? 2 : static_cast<uint32_t>(both>>32) ? 0 : 1;
+    if(hp2::ecstasyBoundsMode.load(std::memory_order_relaxed)==2) {
+        hp2::ecstasyBoundsChecks.fetch_add(1,std::memory_order_relaxed);
+        if(result!=ClassifyBoundsScalar(minimum,maximum,matrix))
+            hp2::ecstasyBoundsMismatches.fetch_add(1,std::memory_order_relaxed);
+    } else if(hp2::ecstasyBoundsMode.load(std::memory_order_relaxed)==1)
+        result=ClassifyBoundsScalar(minimum,maximum,matrix);
+    return result;
+}
 #endif
 
 #if defined(__PPU__) && defined(__ALTIVEC__)
@@ -1403,6 +1475,65 @@ int32_t ClassifyBoundsVmx(const float minimum[3],const float maximum[3],const fl
 }
 #endif
 } // namespace
+
+#if defined(__vita__)
+namespace hp2 {
+// Self-test of the strip loop's NEON bounds test against the scalar one (vita_main runs it
+// with the bounds_check switch): random matrices and boxes, with zeros, subnormals,
+// infinities, NaNs and magnitudes around the 2^-40 limit mixed in.
+std::uint32_t ecstasyBoundsSelfTest(std::uint32_t cases,std::uint32_t& prepared)
+{
+    std::uint32_t state=12345u,mismatches=0;
+    prepared=0;
+    const auto next=[&]() {state^=state<<13;state^=state>>17;state^=state<<5;return state;};
+    const auto value=[&]() -> float {
+        const std::uint32_t r=next();
+        std::uint32_t bits;
+        switch(r%12u) {
+        case 0: bits=next(); break;                                   // any pattern
+        case 1: bits=next()&0x807fffffu; break;                       // subnormals and zeros
+        case 2: bits=(next()&0x80000000u)|0x7f800000u; break;         // infinities
+        case 3: bits=next()&0x80000000u; break;                       // +-0
+        case 4: bits=(next()&0x807fffffu)|((80u+next()%16u)<<23); break; // around 2^-40
+        case 5: bits=(next()&0x807fffffu)|((1u+next()%40u)<<23); break;  // tiny normals
+        default: {
+            float f=(static_cast<float>(next()%20001u)-10000.f)*0.01f;
+            std::memcpy(&bits,&f,4);
+        }
+        }
+        float f;std::memcpy(&f,&bits,4);return f;
+    };
+    // Values the NEON path takes: ordinary ones, zeros, and magnitudes just above 2^-40.
+    const auto tame=[&]() -> float {
+        const std::uint32_t r=next()%10u;
+        std::uint32_t bits;
+        if(r==0)bits=next()&0x80000000u;
+        else if(r==1)bits=(next()&0x807fffffu)|((87u+next()%8u)<<23);
+        else {
+            float f=(static_cast<float>(next()%20001u)-10000.f)*0.01f;
+            std::memcpy(&bits,&f,4);
+        }
+        float f;std::memcpy(&f,&bits,4);return f;
+    };
+    for(std::uint32_t i=0;i<cases;++i) {
+        float m[16],a[3],b[3];
+        const bool tameMatrix=(i&1u)!=0,tameBox=(i&2u)!=0;
+        for(auto& v:m)v=tameMatrix ? tame():value();
+        for(int k=0;k<3;++k) {
+            a[k]=tameBox ? tame():value();
+            b[k]=(next()&1u) ? a[k]+std::fabs(tameBox ? tame():value()):(tameBox ? tame():value());
+        }
+        const auto matrix=PrepareBoundsMatrix(m);
+        if(matrix.exact)++prepared;
+        const int saved=ecstasyBoundsMode.exchange(0);
+        const auto fast=ClassifyBoundsPrepared(a,b,matrix,m);
+        ecstasyBoundsMode.store(saved);
+        if(fast!=ClassifyBoundsScalar(a,b,m))++mismatches;
+    }
+    return mismatches;
+}
+} // namespace hp2
+#endif
 
 #if defined(__PPU__) || defined(__vita__)
 namespace hp2 {
@@ -1505,11 +1636,18 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     if (mode!=1 && mode!=2 && mode!=3)return;
     HP2_COUNT(hp2::kCountVisBounds,mode!=2 ? model.solid->geometry->strips.size():0);
     const int32_t intersectClass=mode==3 ? 2 : mode;
+#if defined(__vita__)
+    const auto prepared=PrepareBoundsMatrix(localToClip);
+#endif
     const auto classify=[&](std::size_t index) {
         const auto& strip=strips[index];
         int32_t classification=2;
         if (mode!=2) {
+#if defined(__vita__)
+            classification=ClassifyBoundsPrepared(strip.minimum.data(),strip.maximum.data(),prepared,localToClip);
+#else
             classification=ecstasyClassifyBounds(strip.minimum.data(),strip.maximum.data(),localToClip);
+#endif
             if (classification==1)classification=intersectClass;
         }
         if (!classification)return int32_t{0};
@@ -3388,6 +3526,10 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     // is replaced by frame-owned matrix values; all geometry stays borrowed.
     if (!model.solid)return 0;
     HP2_PROFILE(kProfileModel);
+    // Sampler marks (read only inside the world views, stage 408): 4110 set-up and animation,
+    // 4111 visibility, 4112 capture state and texture bindings, 4113 strip capture, 4114 the
+    // scratch cleared.
+    HP2_STAGE_DETAIL(4110);
     Require(localToWorld && model.solid->geometry,"Rendered solid has no decoded geometry owner");
     float animated[16];
     if (!boneMatrices && model.solid->rigidAnimation && model.rigidAnimationStart) {
@@ -3413,6 +3555,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         std::vector<const TextureInfo*>& textures;
         std::size_t chunksUsed{};
         ~ClearCapture() {
+            HP2_STAGE_DETAIL(4114);
             visible.clear();sources.clear();textures.clear();
             for(std::size_t index=0;index<chunksUsed;++index) {
                 auto& chunk=chunks[index];
@@ -3420,6 +3563,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
             }
         }
     } clear{visibleScratch_,sources,chunks,textures};
+    HP2_STAGE_DETAIL(4111);
     HP2_PROFILE_SWITCH(kProfileModelVisible);
     if (!preparedVisibility)
         ecstasyDetermineVisibleStrips(visibleScratch_,model,view,localToWorld,boneMatrices!=nullptr,
@@ -3430,6 +3574,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     // order. No worker changes model animation, texture tables or registries.
     if (model.replacement)editorMarkerModelApplyReplacementTextureTable(&model);
     if(!emitGeometry)return 0;
+    HP2_STAGE_DETAIL(4112);
     const auto& geometry=*model.solid->geometry;
     const auto start=commands_.size();
     const auto state=CaptureStripState(localToWorld,view,lightContext);
@@ -3529,6 +3674,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         CaptureStrip(output,alphaGroups,state,model,*submitted,*texture,material,clipClass,draw,alphaScale);
     };
     HP2_PROFILE_SWITCH(kProfileModelCapture);
+    HP2_STAGE_DETAIL(4113);
     if(!parallel) {
         // The strip after next is fetched while this one is captured: all of it (256 bytes on
         // the PS3, three lines unless aligned), as the capture reads its flags, texture and
