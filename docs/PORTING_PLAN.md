@@ -1518,6 +1518,13 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
 - **GXM**: the frame's storage is released after the flip (retire 2 -> 0.1 ms); rings four
   times the defaults (the vertex ring filled once a frame and the draw calls waited: submission
   50 -> 28 ms in busy periods). Neither moved the frame time: the game thread is the limit.
+- **Music decode off the game thread** (2be9211, all platforms): the speech decoder's worker
+  reads and decodes the next jukebox chunk; one chunk in flight per voice while three are
+  queued. Vita race: audio_decode 3.03 -> 0.09 ms a frame, `music_dry` 0 over 60 s.
+- **Present (stage 50) is the render thread's work before retirement:** build 15 + residents 3
+  + copy + texture resolve 2.5 ms, about 21 ms of each frame on the game thread. The build
+  already uses a worker (two cores); overlapping it with the next tick would need copies of
+  the borrowed objects (see the PS3 note, 1 Dec).
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
