@@ -4083,11 +4083,34 @@ std::vector<std::uint8_t> DecodeTextureMipRgba(const TextureInfo& texture,
     const auto pages=converted ? static_cast<std::uint32_t>(bufferWidth)/2u:1u;
     const auto pageHeight=psm==0x14 ? 128u:64u;
     const auto blockWidth=psm==0x14 ? 32u:16u;
+    const std::size_t halfWidth=authoredWidth/2u;
+    // Preconverted rows: within a row, a texel's source address depends on x only through
+    // x % 128 (block, column word and lane) and its page. The page-relative part of the byte
+    // offset and the nibble shift are tabled once per row for the 128 columns; each texel adds
+    // its page's base: ((pageY*32+fy)*(W/2)+pageX*64+fx)*4 = pageBase+(fy*(W/2)+fx)*4.
+    std::array<std::size_t,128> rowOffset{};
+    std::array<std::uint8_t,128> rowShift{};
     std::size_t pixel=0;
     for (std::uint32_t y=0;y<authoredHeight;++y) {
         auto* row=rgba.data()+static_cast<std::size_t>(y)*width*4;
-        // page%pages and page/pages for the 128-texel column of pages x is in.
-        std::uint32_t pageColumn=~0u,pageX=0,pageY=0;
+        if(converted)for(std::uint32_t x=0;x<128u && x<authoredWidth;++x) {
+            const auto block=psm==0x14 ? blocks4[(y%128u)/16u][x/32u]:blocks8[(y%64u)/16u][x/16u];
+            const auto column=(y%16u)/4u,cx=x&(blockWidth-1u),cy=y%4u; // blockWidth: 16 or 32
+            const auto word=(cx&1u)+((cy&1u)<<1u)+((cx&2u)<<1u)+
+                ((((cx>>2u)&1u)^(cy>>1u)^(column&1u))<<3u);
+            const auto lane=(cx/8u)*2u+cy/2u;
+            // Invert the32-bit layout to address the retained export
+            // stream directly. This is a format conversion, not VRAM.
+            const auto blockX=(block&1u)|((block>>1u)&2u)|((block>>2u)&4u);
+            const auto blockY=((block>>1u)&1u)|((block>>2u)&2u);
+            const auto sourceX=blockX*8u+(word&1u)+((word>>1u)&6u);
+            const auto sourceY=blockY*8u+column*2u+((word>>1u)&1u);
+            rowOffset[x]=(static_cast<std::size_t>(sourceY)*halfWidth+sourceX)*4u+(psm==0x14 ? lane/2u:lane);
+            rowShift[x]=static_cast<std::uint8_t>(psm==0x14 ? (lane&1u)*4u:0u);
+        }
+        // The page base for the 128-texel column of pages x is in (page%pages, page/pages).
+        std::uint32_t pageColumn=~0u;
+        std::size_t pageBase=0;
         for (std::uint32_t x=0;x<authoredWidth;++x,++pixel) {
             const std::uint8_t* color{};
             if (psm==0 || psm==1) color=source+pixel*4;
@@ -4098,23 +4121,11 @@ std::vector<std::uint8_t> DecodeTextureMipRgba(const TextureInfo& texture,
                     if(x/128u!=pageColumn) {
                         pageColumn=x/128u;
                         const auto page=pageColumn+(y/pageHeight)*pages;
-                        pageX=page%pages;pageY=page/pages;
+                        const auto pageX=page%pages,pageY=page/pages;
+                        pageBase=(static_cast<std::size_t>(pageY)*32u*halfWidth+pageX*64u)*4u;
                     }
-                    const auto block=psm==0x14 ? blocks4[(y%128u)/16u][(x%128u)/32u]:
-                        blocks8[(y%64u)/16u][(x%128u)/16u];
-                    const auto column=(y%16u)/4u,cx=x&(blockWidth-1u),cy=y%4u; // blockWidth: 16 or 32
-                    const auto word=(cx&1u)+((cy&1u)<<1u)+((cx&2u)<<1u)+
-                        ((((cx>>2u)&1u)^(cy>>1u)^(column&1u))<<3u);
-                    const auto lane=(cx/8u)*2u+cy/2u;
-                    // Invert the32-bit layout to address the retained export
-                    // stream directly. This is a format conversion, not VRAM.
-                    const auto blockX=(block&1u)|((block>>1u)&2u)|((block>>2u)&4u);
-                    const auto blockY=((block>>1u)&1u)|((block>>2u)&2u);
-                    const auto sourceX=pageX*64u+blockX*8u+(word&1u)+((word>>1u)&6u);
-                    const auto sourceY=pageY*32u+blockY*8u+column*2u+((word>>1u)&1u);
-                    byteOffset=(static_cast<std::size_t>(sourceY)*(authoredWidth/2u)+sourceX)*4u+
-                        (psm==0x14 ? lane/2u:lane);
-                    shift=psm==0x14 ? (lane&1u)*4u:0u;
+                    byteOffset=pageBase+rowOffset[x&127u];
+                    shift=rowShift[x&127u];
                     Require(byteOffset<required,"Preconverted texture addresses outside its actual authored mip");
                 }
                 std::uint32_t index=(source[byteOffset]>>shift)&(psm==0x13 ? 255u:15u);
