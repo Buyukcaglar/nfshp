@@ -399,7 +399,18 @@ bool raceMenuScreen(std::uint32_t screen)
         hashString("Reward menu"),hashString("Race Results"),hashString("End Game Menu"),
         hashString("Be The Cop Results 1P"),hashString("Be The Cop Results 2P"),
         hashString("Points Rewards"),hashString("Task Rewards"),hashString("NameEntry")};
-    return std::find(std::begin(keys),std::end(keys),screen)!=std::end(keys);
+    // The resource screens these menus show (their FlailerScreenConfig ids). A screen's key in
+    // the bundle is this authored id, not the hash of the menu's name, so the names above alone
+    // missed them and the screens stretched over 16:9 (the Starting Grid, "Pre Race Stats", is
+    // 0x89B2FC0F; hashString("Pre Race Stats") is 0xB0343670).
+    static const std::uint32_t resources[]={
+        0x605D2BF1u,0x2B5A03A8u,0x6B321E4Eu,0xCC36FAB2u,0xD4742CD7u, // pause, options, audio, display, debug
+        0x887B4D37u,0xB5ECD7A0u,0x89B2FC0Fu,                          // objective/blurb, 2P Be A Cop, pre-race stats
+        0xC4881CDEu,0xC4881CBDu,0x0532B6FFu,0xACB2A4CAu,0xF5A3CF51u,  // lap times 2P/1P, standings, best laps/totals
+        0x7E420558u,0xAB049B2Bu,0x1A64E903u,0x67EB8D12u,0x67EB8D33u,  // rewards, results, end game, Be The Cop 1P/2P
+        0x617A4E0Au};                                                 // name entry
+    return std::find(std::begin(keys),std::end(keys),screen)!=std::end(keys) ||
+        std::find(std::begin(resources),std::end(resources),screen)!=std::end(resources);
 }
 
 EcstasyUiPlacement raceHudPlacement(std::uint32_t screen,const FlailerObjectChunk& object)

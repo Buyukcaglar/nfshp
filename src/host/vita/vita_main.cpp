@@ -282,6 +282,19 @@ public:
         }
     }
 
+    // The HUD's frame rate (Show FPS) counts the presentations accepted since the last read.
+    // Every frame handed to the GXM device is drawn and shown (none dropped), so each submitted
+    // frame is one presentation; without this the HUD showed "--" (as on the PS3 before).
+    bool ReadRenderStatistics(hp2::EcstasyVulkanFrameStatistics& result) const noexcept override
+    {
+        if (!device_) return false;
+        result = {};
+        result.submittedFrame = frames_;
+        result.presentationTarget = true;
+        result.presentAccepted = frames_ != 0;
+        return true;
+    }
+
     WorldAudioResult OpenAudio(bSound& sound) override
     {
         const auto result = sound.OpenSoftwareDevice();
@@ -576,7 +589,9 @@ private:
     }
     void Run()
     {
-        std::map<int, unsigned> game, render, section;
+        // supersededStages: a superseded capture's samples, its own time by stage and the
+        // sections it calls as 1000000 + section.
+        std::map<int, unsigned> game, render, section, supersededStages;
         auto last = sceKernelGetProcessTimeWide();
         while (running_) {
             sceKernelDelayThread(997);
@@ -589,8 +604,15 @@ private:
             ++render[hp2::hp2RenderDetail.load(std::memory_order_relaxed)];
             const int sampledSection = hp2::hp2SampledSection.load(std::memory_order_relaxed);
             ++section[sampledSection];
-            // EcstasyDisplayFrame's own time (capture) by stage: 9000000 + stage.
-            if (sampledSection == hp2::kProfileCapture) ++game[9000000 + stage];
+            // EcstasyDisplayFrame's own time (capture) by stage: 9000000 + stage (shown captures);
+            // 7999999 counts the samples taken in a superseded capture.
+            const bool superseded = hp2::hp2SupersededCaptureNow.load(std::memory_order_relaxed);
+            if (superseded) {
+                ++game[7999999];
+                ++supersededStages[sampledSection == hp2::kProfileCapture ? stage : 1000000 + sampledSection];
+            } else if (sampledSection == hp2::kProfileCapture) {
+                ++game[9000000 + stage];
+            }
             const auto now = sceKernelGetProcessTimeWide();
             if (now - last >= 10000000) {
                 last = now;
@@ -604,6 +626,7 @@ private:
                     LogEvent("sample.pool", line);
                 }
                 Report("sample.render", render);
+                Report("sample.superseded", supersededStages);
                 ReportSections("sample.section", section);
             }
         }

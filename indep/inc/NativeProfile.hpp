@@ -321,9 +321,12 @@ inline int ProfileBucket() noexcept
 }
 // The game thread, around one capture and its seal (after a switch that ends the section before
 // it): a superseded capture's sections go to bucket 2.
+// Also published for a sampling thread (the Vita's sample.txt): a superseded capture is running.
+inline std::atomic<bool> hp2SupersededCaptureNow{false};
 inline void ProfileSupersededCapture(bool superseded) noexcept
 {
     ProfileBucketOverride() = superseded ? 2 : -1;
+    hp2SupersededCaptureNow.store(superseded, std::memory_order_relaxed);
 }
 // The renderer, as it starts on a frame (the game thread waits in the hand-off): that frame's
 // variant and bucket for all of its work, also once the game thread has moved on to the next frame.
