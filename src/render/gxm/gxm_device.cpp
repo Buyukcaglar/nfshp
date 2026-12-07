@@ -126,10 +126,23 @@ std::uint32_t Fnv1a(const void* data, std::size_t size, std::uint32_t hash = 216
     return hash;
 }
 
+// A content hash for texture change detection (equal storage, equal hash; only ever compared
+// with an earlier value of itself). Eight bytes a step in four independent lanes, as on the PS3
+// (run 128): the bytewise FNV-1a took several milliseconds for each movie frame.
 std::uint64_t Fnv1a64(const std::uint8_t* bytes, std::size_t size, std::uint64_t hash)
 {
-    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 1099511628211ull;
-    return hash;
+    constexpr std::uint64_t prime = 1099511628211ull;
+    std::uint64_t lane[4] = {hash, hash ^ 0x9e3779b97f4a7c15ull, hash ^ 0xc2b2ae3d27d4eb4full, hash ^ 0x165667b19e3779f9ull};
+    std::size_t i = 0;
+    for (; i + 32 <= size; i += 32)
+        for (int k = 0; k < 4; ++k) {
+            std::uint64_t word;
+            std::memcpy(&word, bytes + i + 8 * k, 8);
+            lane[k] = (lane[k] ^ word) * prime;
+        }
+    hash = ((lane[0] * prime ^ lane[1]) * prime ^ lane[2]) * prime ^ lane[3];
+    for (; i < size; ++i) hash = (hash ^ bytes[i]) * prime;
+    return (hash ^ size) * prime;
 }
 
 bool ReadWholeFile(const std::string& path, std::vector<std::uint8_t>& out)
@@ -446,6 +459,7 @@ struct GxmDevice::Impl {
     // Pool blocks a queued frame may still read: released once completedFrame reaches .first.
     std::deque<std::pair<std::uint64_t, std::pair<unsigned, unsigned>>> pendingReleases;
     SceGxmTexture whiteTexture{};
+    unsigned plainChecks = 8; // Upload: plain uploads still compared with the general path
     unsigned whiteOffset{};
 
     // Offscreen targets 7..14: colour (sampled as a texture by later passes) and depth.
@@ -786,11 +800,28 @@ bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     const unsigned authoredLevels = std::min(static_cast<unsigned>(wire[0x6e]) + 1u, kMaxMipLevels);
     std::array<std::vector<std::uint8_t>, kMaxMipLevels> rgba;
     std::uint32_t width{}, height{};
-    rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, width, height, true);
-    if (!width || !height || width > 4096 || height > 4096 || rgba[0].size() < static_cast<std::size_t>(width) * height * 4)
+    // Plain 32-bit textures of one level (PSMCT32/24: the movie frames, uploaded again for each
+    // new picture) are copied straight into the texture, as on the PS3 (run 128): the texels
+    // DecodeTextureMipRgba would return (its repeated padding included) without its per-texel
+    // division and intermediate copy. Anything else, or a descriptor the general path would
+    // refuse, takes the general path.
+    const auto psm = wire[0x4a];
+    const std::uint32_t plainWidth = static_cast<std::uint32_t>(wire[0x24]) | (static_cast<std::uint32_t>(wire[0x25]) << 8);
+    const std::uint32_t plainHeight = static_cast<std::uint32_t>(wire[0x26]) | (static_cast<std::uint32_t>(wire[0x27]) << 8);
+    const bool plain = (psm == 0 || psm == 1) && authoredLevels == 1 && wire[0x48] <= 12 && wire[0x49] <= 12 &&
+        plainWidth && plainHeight && plainWidth <= (1u << wire[0x48]) && plainHeight <= (1u << wire[0x49]) &&
+        static_cast<std::size_t>(plainWidth) * plainHeight * 4 <= baseBytes && baseBytes <= texture.pixels.size;
+    if (plain) {
+        width = 1u << wire[0x48];
+        height = 1u << wire[0x49];
+    } else {
+        rgba[0] = DecodeTextureMipRgba(texture, 0, 0, baseBytes, width, height, true);
+    }
+    if (!width || !height || width > 4096 || height > 4096 ||
+        (!plain && rgba[0].size() < static_cast<std::size_t>(width) * height * 4))
         return false;
     unsigned levels = 1;
-    for (std::size_t sourceOffset = baseBytes; levels < authoredLevels; ++levels) {
+    for (std::size_t sourceOffset = baseBytes; !plain && levels < authoredLevels; ++levels) {
         const auto bytes = baseBytes >> (2u * levels);
         std::uint32_t w{}, h{};
         try {
@@ -823,7 +854,48 @@ bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     entry.bytes = bytes;
     poolUsed += AlignUp(bytes, 256);
     auto* base = static_cast<std::uint8_t*>(texturePool.base) + entry.offset;
-    for (unsigned level = 0; level < levels; ++level) {
+    if (plain) {
+        // Texels are R, G, B, A bytes in both; PSMCT24 reads as alpha 0x80.
+        const auto* source = texture.pixels.Data();
+        const unsigned stride = AlignUp(width, 8) * 4;
+        const bool repeatS = plainWidth < width && (wire[0x4c] & 1u) != 0;
+        const bool repeatT = plainHeight < height && (wire[0x4c] & 2u) != 0;
+        for (std::uint32_t row = 0; row < height; ++row) {
+            auto* out = base + static_cast<std::size_t>(row) * stride;
+            if (row >= plainHeight && !repeatT) {
+                std::memset(out, 0, static_cast<std::size_t>(width) * 4);
+                continue;
+            }
+            const auto* in = source + static_cast<std::size_t>(row < plainHeight ? row : row % plainHeight) * plainWidth * 4;
+            if (psm == 0 && plainWidth == width) {
+                std::memcpy(out, in, static_cast<std::size_t>(width) * 4);
+                continue;
+            }
+            for (std::uint32_t x = 0; x < width; ++x, out += 4) {
+                if (x < plainWidth || repeatS) {
+                    std::memcpy(out, in + static_cast<std::size_t>(x < plainWidth ? x : x % plainWidth) * 4, 4);
+                    if (psm == 1) out[3] = 0x80;
+                } else {
+                    std::memset(out, 0, 4);
+                }
+            }
+        }
+        if (plainChecks) {
+            // Bring-up: the first plain uploads are compared texel by texel with the general path.
+            --plainChecks;
+            std::uint32_t checkWidth{}, checkHeight{};
+            const auto expected = DecodeTextureMipRgba(texture, 0, 0, baseBytes, checkWidth, checkHeight, true);
+            std::size_t differing = 0;
+            for (std::uint32_t row = 0; row < height && checkWidth == width && checkHeight == height; ++row)
+                differing += std::memcmp(base + static_cast<std::size_t>(row) * stride,
+                    expected.data() + static_cast<std::size_t>(row) * width * 4, static_cast<std::size_t>(width) * 4) != 0;
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "psm=%u size=%ux%u authored=%ux%u differing_rows=%zu shape=%d",
+                psm, width, height, plainWidth, plainHeight, differing, checkWidth == width && checkHeight == height ? 1 : 0);
+            log("gxm.plain_check", detail);
+        }
+    }
+    for (unsigned level = 0; level < levels && !plain; ++level) {
         const unsigned w = width >> level, h = height >> level, stride = AlignUp(w, 8) * 4;
         for (unsigned row = 0; row < h; ++row)
             std::memcpy(base + levelOffset[level] + row * stride, rgba[level].data() + static_cast<std::size_t>(row) * w * 4,

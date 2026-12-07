@@ -12,6 +12,7 @@
 #include "bware/inc/bFile.hpp"
 #include "bware/inc/bWare.hpp"
 #include "src/render/gxm/gxm_device.hpp"
+#include "indep/src/MoviePlayer/DCTImage.h"
 
 #include <psp2/audioout.h>
 #include <psp2/ctrl.h>
@@ -66,6 +67,12 @@ constexpr const char* kTestHoldFile = "ux0:data/nfshp2/test_hold.txt";
 // system writes a core dump with every thread's registers (tools/vita/coredump.py shows
 // where each one is).
 constexpr const char* kStallDumpFile = "ux0:data/nfshp2/stall_dump.txt";
+// Test switch: a number in movie_threads.txt replaces kMovieDecodeThreads (read at start).
+constexpr const char* kMovieThreadsFile = "ux0:data/nfshp2/movie_threads.txt";
+// Extra threads decoding movie frames with the game thread (rows of macroblocks, the RGBA
+// conversion): the intro's 512x256 frames take about 30 ms on one core, more than a frame
+// of a 30 frames-a-second movie. Same pixels for every count.
+constexpr int kMovieDecodeThreads = 2;
 constexpr int kDisplayWidth = 960;
 constexpr int kDisplayHeight = 544;
 
@@ -554,6 +561,13 @@ int main()
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     // No analog triggers: layouts E-H (accelerator on R2) are not offered; layout A is the default.
     joystickSetNativeTriggerLayouts(0);
+    int movieThreads = kMovieDecodeThreads;
+    if (std::FILE* file = std::fopen(kMovieThreadsFile, "r")) {
+        int value = 0;
+        if (std::fscanf(file, "%d", &value) == 1 && value >= 0 && value <= 3) movieThreads = value;
+        std::fclose(file);
+    }
+    hp2::movie::SetMovieDecodeThreads(movieThreads);
 
     sceIoMkdir(kDataDirectory, 0777);
     sceIoMkdir("ux0:data/nfshp2/save", 0777);
@@ -564,6 +578,7 @@ int main()
     auto watchdog = std::make_unique<Watchdog>();
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");
+    LogEvent("movie.decode_threads", std::to_string(movieThreads).c_str());
 
     int exitCode = 0;
     try {

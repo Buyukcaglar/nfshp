@@ -12,7 +12,7 @@
   shot NAME              screenshot to build/vita/runs/NAME.png (prints the foreground app too:
                          a capture while the home screen is reported can be stale)
   switch NAME [TEXT|off] write or remove a test switch in ux0:data/nfshp2:
-                         autopilot, race_seed, test_hold, stall_dump (see src/host/vita/vita_main.cpp)
+                         autopilot, race_seed, test_hold, stall_dump, movie_threads (see src/host/vita/vita_main.cpp)
   dump                   fetch the newest core dump and show its threads (tools/vita/coredump.py)
   cleanup                remove every test switch
 
@@ -36,7 +36,7 @@ BUILD = os.environ.get('HP2_VITA_BUILD', os.path.join(ROOT, 'build', 'vita', 'cm
 RUNS = os.path.join(ROOT, 'build', 'vita', 'runs')
 ELFS = os.path.join(ROOT, 'build', 'vita', 'elf')
 SWITCHES = {'autopilot': 'autopilot.txt', 'race_seed': 'race_seed.txt', 'test_hold': 'test_hold.txt',
-            'stall_dump': 'stall_dump.txt'}
+            'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt'}
 
 
 def agent():

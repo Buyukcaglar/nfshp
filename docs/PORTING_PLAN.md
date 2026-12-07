@@ -1387,6 +1387,38 @@ Build: the new GXM renderer (a114ca5), 1 MB thread stacks, rear-touch controls (
   race needs the three-core pipeline and the simulation's hot spots. Both need the Vita's other
   two cores, and the step costs measured per section on hardware.
 
+### Vita movies at full speed (7 Dec, about 10:50-11:05Z, runs m1-m3)
+
+- Movie decode on the spare cores (`SetMovieDecodeThreads`, dctimage.cpp). The game thread
+  still reads each macroblock row's Huffman coefficients and DC predictions in order (one bit
+  stream, running predictors) into its own row buffer. Two worker threads, and the game thread
+  once the bit stream is read, run the transforms and motion copies of every row whose
+  coefficients are ready; rows write disjoint pixels and read only the previous frame. The
+  RGBA conversion is split into 16-line bands the same way. Errors are rethrown in the serial
+  order (a transform error in an earlier row before a Huffman error in a later one). The
+  full-block transforms keep their de-zigzag scratch on the stack instead of in the image.
+  Mode 0 (shared range statistics) and conversions that can throw stay on one thread. The Vita
+  host uses 2 workers (`kMovieDecodeThreads`; test switch `movie_threads.txt`); the other
+  platforms keep 0, the unchanged serial path.
+- Checked bit for bit: a PC/ARM harness decodes every frame of five movies (the intro, the EA
+  logo, the main menu, Hot Pursuit and Options loops; 5,305 frames from the PAL v1.00 disc). It
+  gives the same Y/U/V and RGBA hashes as the previous code with 0, 1, 2 and 3 workers, on x86
+  and on ARM with NEON under qemu-arm (e.g. intro planes 3292a0fec1c28158, rgba
+  cbbfe88bff3f7075). Under qemu, 2 workers take 10.5 to 6.4 ms a frame.
+- The GXM renderer takes the PS3's two texture fixes from run 128. The content hash reads eight
+  bytes a step in four lanes. Plain one-level 32-bit textures (the movie frames) are copied
+  straight into the texture instead of going through the general decoder. The first eight plain
+  uploads are compared with the general path: `gxm.plain_check differing_rows=0`.
+- On the console (run m2): the intro used to stall (71-113 ms a frame, `present` 31-51 ms).
+  It now plays at 17-19 ms a frame, keeping pace with the movie (`mv_frames` 1, no catch-up).
+  The decode costs about 6-7 ms a movie frame on the game thread, most of it Huffman.
+  Screenshots during movies show bands: `capture` reports `mixed` (about 20 flips while 32
+  strips are read), so the bands come from the capture, not from tearing.
+- The dumpless end happened again (run m3), this time idle on the title screen at about 94 s,
+  with no input. The process stays (ret 0) but is frozen (its framebuffer vblank and the log
+  stop, and the watchdog thread too), and AppMgr lists no app. fbdiag and state went to
+  VitaWorks (`build/vita/runs/m3_fbdiag.json`). Open.
+
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
 It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,

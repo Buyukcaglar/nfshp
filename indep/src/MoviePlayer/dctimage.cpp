@@ -4,11 +4,18 @@
 #include "indep/inc/NativeProfile.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <cstring>
+#include <mutex>
 #include <new>
 #include <stdexcept>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace hp2::movie {
 // Final PAL2BDB08. The same source table controls prediction and pointer
@@ -76,17 +83,128 @@ void packPlaneTiles(std::uint8_t* output, const std::uint8_t* input,
         }
     }
 }
+
+// Native addition (Vita): decode work spread over spare cores. A job is a number of rows; the
+// caller makes rows available in order (Publish) and takes part itself, so a row may run on any
+// thread, but only once every byte it reads has been produced. Rows write disjoint output.
+// No pixel depends on which thread ran a row: the decoder's results are the same bytes.
+class DecodeWorkers {
+public:
+    struct Job {
+        std::function<void(std::int32_t)> run;
+        std::int32_t rows = 0;
+        std::int32_t ready = 0;      // rows [0, ready) may run; guarded by the pool's mutex
+        bool stopped = false;        // no further row becomes ready
+        std::atomic<std::int32_t> next{0};
+    };
+
+    static DecodeWorkers& Get() {
+        static DecodeWorkers workers;
+        return workers;
+    }
+    ~DecodeWorkers() { Resize(0); }
+
+    void Resize(std::int32_t count) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            quit_ = true;
+        }
+        work_.notify_all();
+        for (auto& thread : threads_) thread.join();
+        threads_.clear();
+        quit_ = false;
+        for (std::int32_t i = 0; i < count; ++i) threads_.emplace_back([this] { Loop(); });
+        count_ = count;
+    }
+    std::int32_t Count() const noexcept { return count_; }
+
+    // One job at a time: a second decoder on another thread runs its rows alone.
+    bool Begin(Job& job) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (job_ || count_ == 0) return false;
+        job_ = &job;
+        ++generation_;
+        work_.notify_all();
+        return true;
+    }
+    void Publish(Job& job, std::int32_t ready) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job.ready = ready;
+        }
+        ready_.notify_all();
+    }
+    void Stop(Job& job) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            job.stopped = true;
+        }
+        ready_.notify_all();
+    }
+    // The caller's share, then wait until no worker is inside the job.
+    void Finish(Job& job) {
+        Take(job);
+        std::unique_lock<std::mutex> lock(mutex_);
+        job_ = nullptr;
+        done_.wait(lock, [&] { return active_ == 0; });
+    }
+
+private:
+    void Take(Job& job) {
+        for (;;) {
+            const auto row = job.next.fetch_add(1);
+            if (row >= job.rows) return;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [&] { return job.ready > row || job.stopped; });
+                if (job.ready <= row) return;
+            }
+            job.run(row);
+        }
+    }
+    void Loop() {
+        std::uint64_t seen = 0;
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            work_.wait(lock, [&] { return quit_ || (job_ && generation_ != seen); });
+            if (quit_) return;
+            seen = generation_;
+            auto& job = *job_;
+            ++active_;
+            lock.unlock();
+            Take(job);
+            lock.lock();
+            if (--active_ == 0) done_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable work_, ready_, done_;
+    std::vector<std::thread> threads_;
+    Job* job_ = nullptr;
+    std::uint64_t generation_ = 0;
+    std::int32_t active_ = 0;
+    std::int32_t count_ = 0;
+    bool quit_ = false;
+};
 } // namespace
+
+void SetMovieDecodeThreads(std::int32_t count) {
+    DecodeWorkers::Get().Resize(std::max<std::int32_t>(count, 0));
+}
 
 struct DCTImage::Storage {
     FrameAllocation current;
     FrameAllocation previous;
     std::unique_ptr<std::uint8_t[]> blockKinds;
     std::unique_ptr<std::int16_t[]> coefficients;
-    // The source's shared64-cell dezigzag scratch is algorithmic storage;
-    // give it the same native lifetime as the image using it. Unconsumed
-    // per-block console profiling banks and timestamp reads are unnecessary.
-    std::array<std::int16_t,64> dezigzag{};
+    // The source's shared64-cell dezigzag scratch is algorithmic storage whose every cell is
+    // written before each use: the full-block transforms keep it on their own stack, since
+    // decode rows may run on several threads. Unconsumed per-block console profiling banks
+    // and timestamp reads are unnecessary.
+    // Native (decode workers): one Huffman row of coefficients per macroblock row, so later
+    // rows can be read while earlier ones are transformed. Allocated on first threaded use.
+    std::unique_ptr<std::int16_t[]> rowCoefficients;
     std::size_t planeBytes = 0;
     std::size_t allocationBytes = 0;
     std::size_t blockCount = 0;
@@ -134,6 +252,7 @@ void DCTImage::ReleaseAll() noexcept {
     state.previous.reset();
     state.blockKinds.reset();
     state.coefficients.reset();
+    state.rowCoefficients.reset();
     state.coefficientCount = 0;
     state.frameState = 0;
 }
@@ -216,7 +335,7 @@ void DCTImage::IDCTZero(std::uint8_t* output, std::int32_t pitch) const {
 void DCTImage::IDCTImageData(std::uint8_t* output, std::int32_t pitch,
                             const std::int16_t* coded, const std::int16_t* quantizer) const {
     if (coded == nullptr) throw std::invalid_argument("MV3 full block requires64 coded coefficients");
-    auto& workspace = storage_->dezigzag;
+    std::array<std::int16_t, 64> workspace; // every cell is written below
     for (std::size_t i = 0; i < 64; ++i) {
         const auto natural = movieInverseZigzagOrder[i];
         if (natural >= workspace.size()) throw std::out_of_range("MV3 inverse zigzag exceeds64 cells");
@@ -242,7 +361,7 @@ void DCTImage::IDCTImageData4(std::uint8_t* output, std::int32_t pitch,
 void DCTImage::IDCTAddImageData(std::uint8_t* output, std::int32_t pitch,
                                const std::int16_t* coded, const std::int16_t* quantizer) const {
     if (coded == nullptr) throw std::invalid_argument("MV3 residual block requires64 coded coefficients");
-    auto& workspace = storage_->dezigzag;
+    std::array<std::int16_t, 64> workspace; // every cell is written below
     for (std::size_t i = 0; i < 64; ++i) {
         const auto natural = movieInverseZigzagOrder[i];
         if (natural >= workspace.size()) throw std::out_of_range("MV3 inverse zigzag exceeds64 cells");
@@ -270,7 +389,7 @@ void DCTImage::ToImage32(std::uint8_t* output, std::uint32_t flags) const {
     const auto frame = state.View(state.current);
     const std::ptrdiff_t pitch = (flags & 1u) ? -static_cast<std::ptrdiff_t>(state.width) * 4 :
         static_cast<std::ptrdiff_t>(state.width) * 4;
-    auto* firstRow = (flags & 1u) ? output + static_cast<std::ptrdiff_t>(state.height - 1) * state.width * 4 : output;
+    auto* const firstLine = (flags & 1u) ? output + static_cast<std::ptrdiff_t>(state.height - 1) * state.width * 4 : output;
     // Every index below is luma (0..255) plus a chroma term of at most 227 in magnitude
     // (v * 359 / 256, (u * -88 - v * 183) / 256, u * 454 / 256 with u, v in -128..127): inside
     // the clamp table whenever clampZero leaves 256 entries below and 512 from it, which is
@@ -279,40 +398,57 @@ void DCTImage::ToImage32(std::uint8_t* output, std::uint32_t flags) const {
     const auto zeroAt = movieCodecShared.clampZero - clampBase;
     const bool tableHolds = zeroAt >= 256 && zeroAt + 512 <= static_cast<std::ptrdiff_t>(movieCodecShared.clamp.size());
     const auto* clampZero = clampBase + zeroAt;
-    std::size_t chroma = 0;
-    for (std::int32_t y = 0; y < state.height; y += 2) {
-        auto* top = firstRow;
-        const auto* luma = frame.y + static_cast<std::size_t>(y) * state.width;
-        for (std::int32_t x = 0; x < state.width; x += 2, ++chroma) {
-            const auto v = static_cast<std::int32_t>(frame.v[chroma]) - 128;
-            const auto u = static_cast<std::int32_t>(frame.u[chroma]) - 128;
-            const auto first = v * 359 / 256;
-            const auto second = (u * -88 - v * 183) / 256;
-            const auto third = u * 454 / 256;
-            if (tableHolds) {
-                const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
-                    const auto* at = clampZero + sample;
-                    pixel[0] = at[first];
-                    pixel[1] = at[second];
-                    pixel[2] = at[third];
-                    pixel[3] = 255;
-                };
-                store(top, luma[x]); store(top + 4, luma[x + 1]);
-                store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
-            } else {
-                const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
-                    pixel[3] = 255;
-                    pixel[0] = moviePixel(static_cast<std::int32_t>(sample) + first);
-                    pixel[1] = moviePixel(static_cast<std::int32_t>(sample) + second);
-                    pixel[2] = moviePixel(static_cast<std::int32_t>(sample) + third);
-                };
-                store(top, luma[x]); store(top + 4, luma[x + 1]);
-                store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
+    // Lines [begin, end), both even: each pair of lines is independent of the others.
+    const auto convert = [&](std::int32_t begin, std::int32_t end) {
+        std::size_t chroma = static_cast<std::size_t>(begin / 2) * static_cast<std::size_t>(state.width / 2);
+        auto* firstRow = firstLine + pitch * begin;
+        for (std::int32_t y = begin; y < end; y += 2) {
+            auto* top = firstRow;
+            const auto* luma = frame.y + static_cast<std::size_t>(y) * state.width;
+            for (std::int32_t x = 0; x < state.width; x += 2, ++chroma) {
+                const auto v = static_cast<std::int32_t>(frame.v[chroma]) - 128;
+                const auto u = static_cast<std::int32_t>(frame.u[chroma]) - 128;
+                const auto first = v * 359 / 256;
+                const auto second = (u * -88 - v * 183) / 256;
+                const auto third = u * 454 / 256;
+                if (tableHolds) {
+                    const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
+                        const auto* at = clampZero + sample;
+                        pixel[0] = at[first];
+                        pixel[1] = at[second];
+                        pixel[2] = at[third];
+                        pixel[3] = 255;
+                    };
+                    store(top, luma[x]); store(top + 4, luma[x + 1]);
+                    store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
+                } else {
+                    const auto store = [&](std::uint8_t* pixel, std::uint8_t sample) {
+                        pixel[3] = 255;
+                        pixel[0] = moviePixel(static_cast<std::int32_t>(sample) + first);
+                        pixel[1] = moviePixel(static_cast<std::int32_t>(sample) + second);
+                        pixel[2] = moviePixel(static_cast<std::int32_t>(sample) + third);
+                    };
+                    store(top, luma[x]); store(top + 4, luma[x + 1]);
+                    store(top + pitch, luma[x + state.width]); store(top + pitch + 4, luma[x + state.width + 1]);
+                }
+                top += 8;
             }
-            top += 8;
+            firstRow += pitch * 2;
         }
-        firstRow += pitch * 2;
+    };
+    // With decode workers: bands of 16 lines on every thread (same bytes, disjoint output).
+    auto& workers = DecodeWorkers::Get();
+    const auto bands = (state.height + 15) / 16;
+    DecodeWorkers::Job job;
+    job.rows = bands;
+    job.ready = bands;
+    job.run = [&](std::int32_t band) { convert(band * 16, std::min(band * 16 + 16, state.height)); };
+    // Only when no pixel can throw (tableHolds): an error stays on the calling thread.
+    if (tableHolds && bands > 1 && workers.Count() > 0 && workers.Begin(job)) {
+        workers.Finish(job);
+        return;
     }
+    convert(0, state.height);
 }
 
 // PAL2362F0..2363A8. The actual5P tiled planar output and offsets derive
@@ -451,7 +587,6 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
         HP2_PROFILE(kProfileMovieHuffman);
         huffman.Decompress(reinterpret_cast<std::int16_t*>(frame.blockData), static_cast<std::uint32_t>(motionCount * 2));
     }
-    std::size_t kindIndex = 0, frameBlock = 0, motionIndex = 0;
     const auto blockKind = [&](std::size_t index) {
         if (index / 4 >= kindBytes) throw std::out_of_range("MV3 block kind exceeds retained kind stream");
         return static_cast<unsigned>((kinds[index / 4] >> ((index & 3u) * 2)) & 3u);
@@ -460,16 +595,20 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
         const auto low = static_cast<std::uint32_t>(value) & 65535u;
         return static_cast<std::int16_t>(low <= 32767u ? static_cast<std::int32_t>(low) : static_cast<std::int32_t>(low) - 65536);
     };
-    for (std::int32_t y = 0; y < state.height; y += 16) {
+    // One macroblock row: Huffman coefficients, then signed DC prediction (serial: one bit
+    // stream, running predictors), then the inverse transforms and motion copies, which read
+    // only this row's coefficients, the previous frame and the immutable kind stream, and write
+    // only this row's pixels.
+    const auto rows = state.height / 16;
+    const auto decodeCoefficients = [&](std::int16_t* coefficients, std::size_t kindIndex) {
         const auto coefficientCount = huffman.GetBits(16);
         const auto codedBlocks = intra ? static_cast<std::uint32_t>(state.width / 16) : huffman.GetBits(8);
         if (coefficientCount > state.coefficientCount || codedBlocks > static_cast<std::uint32_t>(state.width / 16))
             throw std::out_of_range("MV3 Huffman row exceeds owned coefficient workspace");
         {
             HP2_PROFILE(kProfileMovieHuffman);
-            huffman.Decompress(state.coefficients.get(), coefficientCount);
+            huffman.Decompress(coefficients, coefficientCount);
         }
-        HP2_PROFILE(kProfileMovieBlocks);
         std::size_t coefficientAt = 0, predictionKind = kindIndex;
         std::array<std::int16_t, 3> predictor{};
         for (std::uint32_t block = 0; block < codedBlocks; ++block) for (unsigned planeBlock = 0; planeBlock < 6; ++planeBlock) {
@@ -479,17 +618,24 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
                 throw std::out_of_range("MV3 DC prediction exceeds decoded row coefficients");
             if (count != 0) {
                 const auto plane = planeBlock < 4 ? 0u : planeBlock - 3;
-                const auto dc = signedHalf(static_cast<std::int32_t>(state.coefficients[coefficientAt]) + predictor[plane]);
-                state.coefficients[coefficientAt] = dc; predictor[plane] = dc;
+                const auto dc = signedHalf(static_cast<std::int32_t>(coefficients[coefficientAt]) + predictor[plane]);
+                coefficients[coefficientAt] = dc; predictor[plane] = dc;
                 coefficientAt += count;
             }
         }
-        coefficientAt = 0;
+        return static_cast<std::size_t>(coefficientCount);
+    };
+    const auto macroblockFlags = [&](std::size_t frameBlock) {
+        return intra ? 0u : static_cast<unsigned>(state.blockKinds[frameBlock / 4] >> (frameBlock & 3u));
+    };
+    const auto decodeBlocks = [&](std::int32_t y, const std::int16_t* rowCoefficients, std::size_t coefficientCount,
+                                  std::size_t kindIndex, std::size_t motionIndex) {
+        std::size_t coefficientAt = 0, frameBlock = static_cast<std::size_t>(y / 16) * static_cast<std::size_t>(state.width / 16);
         for (std::int32_t x = 0; x < state.width; x += 16, ++frameBlock) {
             auto* outputY = frame.y + static_cast<std::size_t>(y) * state.width + x;
             auto* outputU = frame.u + static_cast<std::size_t>(y / 2) * (state.width / 2) + x / 2;
             auto* outputV = frame.v + static_cast<std::size_t>(y / 2) * (state.width / 2) + x / 2;
-            const auto macroFlags = intra ? 0u : static_cast<unsigned>(state.blockKinds[frameBlock / 4] >> (frameBlock & 3u));
+            const auto macroFlags = macroblockFlags(frameBlock);
             const bool residual = (macroFlags & 1u) != 0;
             if (residual) {
                 if (motionIndex >= motionCount) throw std::out_of_range("MV3 referenced motion vector was not decoded");
@@ -505,7 +651,7 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
                     planeBlock == 4 ? outputU : outputV;
                 const auto pitch = planeBlock < 4 ? state.width : state.width / 2;
                 const auto& table = state.quantizers[(planeBlock < 4 ? 0u : 2u) + (residual ? 1u : 0u)];
-                const auto* coefficients = state.coefficients.get() + coefficientAt;
+                const auto* coefficients = rowCoefficients + coefficientAt;
                 if (residual) {
                     if (kind == 1) IDCTAddImageData1(destination, pitch, coefficients, table.data());
                     else if (kind == 2) IDCTAddImageData4(destination, pitch, coefficients, table.data());
@@ -519,6 +665,80 @@ void DCTImage::ToImage(std::uint8_t* output, std::size_t outputBytes,
                 coefficientAt += count;
             }
         }
+    };
+    // Where the next row's kinds and motion vectors start: the same advance decodeBlocks makes
+    // (six kinds per macroblock unless it is a copied, uncoded one; one vector per copy).
+    const auto advanceRow = [&](std::int32_t y, std::size_t& kindIndex, std::size_t& motionIndex) {
+        auto frameBlock = static_cast<std::size_t>(y / 16) * static_cast<std::size_t>(state.width / 16);
+        for (std::int32_t x = 0; x < state.width; x += 16, ++frameBlock) {
+            const auto macroFlags = macroblockFlags(frameBlock);
+            if (macroFlags & 1u) {
+                ++motionIndex;
+                if (macroFlags & 16u) continue;
+            }
+            kindIndex += 6;
+        }
+    };
+
+    // The decode's first error is the one the serial order meets first: a transform error in an
+    // earlier row before a Huffman/prediction error in a later one. With workers, rows after an
+    // error may also have been drawn; the frame is not presented, and the next decode rewrites
+    // every macroblock (a copy or a transform each).
+    struct Row { std::size_t coefficients = 0, kind = 0, motion = 0; std::exception_ptr error; };
+    std::vector<Row> plan;
+    auto& workers = DecodeWorkers::Get();
+    DecodeWorkers::Job job;
+    // Mode0 records transform ranges in shared state: it stays on one thread.
+    bool spread = workers.Count() > 0 && movieDctBlockState.mode != 0 && rows > 1;
+    if (spread) {
+        if (!state.rowCoefficients)
+            state.rowCoefficients.reset(new std::int16_t[state.coefficientCount * static_cast<std::size_t>(rows)]);
+        plan.resize(static_cast<std::size_t>(rows));
+        job.rows = rows;
+        job.run = [&](std::int32_t row) {
+            auto& r = plan[static_cast<std::size_t>(row)];
+            try {
+                decodeBlocks(row * 16, state.rowCoefficients.get() + state.coefficientCount * row, r.coefficients, r.kind, r.motion);
+            } catch (...) {
+                r.error = std::current_exception();
+            }
+        };
+        spread = workers.Begin(job); // from here on, Finish before leaving
+    }
+    if (!spread) {
+        std::size_t kindIndex = 0, motionIndex = 0;
+        for (std::int32_t y = 0; y < state.height; y += 16) {
+            const auto coefficientCount = decodeCoefficients(state.coefficients.get(), kindIndex);
+            HP2_PROFILE(kProfileMovieBlocks);
+            const auto rowKind = kindIndex, rowMotion = motionIndex;
+            advanceRow(y, kindIndex, motionIndex);
+            decodeBlocks(y, state.coefficients.get(), coefficientCount, rowKind, rowMotion);
+        }
+    } else {
+        std::exception_ptr serialError;
+        std::int32_t failedRow = rows;
+        try {
+            std::size_t kindIndex = 0, motionIndex = 0;
+            for (std::int32_t row = 0; row < rows; ++row) {
+                auto& r = plan[static_cast<std::size_t>(row)];
+                r.kind = kindIndex; r.motion = motionIndex;
+                failedRow = row;
+                r.coefficients = decodeCoefficients(state.rowCoefficients.get() + state.coefficientCount * row, kindIndex);
+                failedRow = rows;
+                advanceRow(row * 16, kindIndex, motionIndex);
+                workers.Publish(job, row + 1);
+            }
+        } catch (...) {
+            serialError = std::current_exception();
+            workers.Stop(job);
+        }
+        {
+            HP2_PROFILE(kProfileMovieBlocks);
+            workers.Finish(job);
+        }
+        for (std::int32_t row = 0; row < failedRow; ++row)
+            if (plan[static_cast<std::size_t>(row)].error) std::rethrow_exception(plan[static_cast<std::size_t>(row)].error);
+        if (serialError) std::rethrow_exception(serialError);
     }
     if ((flags & 4u) && (state.initializationOption == 0 || state.initializationOption == 1)) {
         const auto required = static_cast<std::size_t>(state.pixelCount) * 4;
