@@ -1435,6 +1435,55 @@ Build: the new GXM renderer (a114ca5), 1 MB thread stacks, rear-touch controls (
   PS2 advanced all of it every frame), and make the rest cheap without changing either; then the
   draw list and `present` on other cores, and the step's hot spots.
 
+### Vita race from 0.4-2 s a frame to 7.4 fps (7 Dec, about 11:40-13:20Z, races B-S)
+
+All on hardware, race.py (autopilot, seed 20261202), the picture checked on screenshots.
+Commits 60a4875, f3e430d, 197c703. Per presented frame:
+
+| step | wall ms | fps |
+|---|---|---|
+| before (RelWithDebInfo) | 580-1270 | 0.8-1.7 |
+| scene jobs on 3 cores, lag limit | 330 | 3.0 |
+| resident solid strips (GXM) | 191 | 5.2 |
+| per-draw state reuse, texture keys, decode | 156 | 6.4 |
+| render thread | 135 | 7.4 |
+
+- **Scene jobs.** VitaSDK reports no core count, so the scene jobs ran serially. They now
+  use the 3 application cores (`serial_jobs.txt` for an A/B).
+- **Lost wakeups.** With the jobs on, the race hung within seconds: the game thread was
+  waiting on the pool's completion with both workers asleep, which is a lost wakeup in
+  VitaSDK's pthread condition variable. On the Vita, the pool, draw-list, movie and render
+  waits now wake every 2 ms (`hp2::NativeSceneWait`).
+- **Lag limit.** As on the PS3, at most 4 steps of simulation debt are kept
+  (`MaximumSimulationLag`). Without it, the race showed no frame for 5 s and more.
+- **Resident strips.** The GXM resident path is the PS3's vertex program unchanged (`hp2_rv`:
+  same lighting, same truncation; the CPU path stays behind `cpu_strips.txt`). It brought the
+  draw list from 151 to 14 ms.
+- **Per-draw state.** Each draw reuses the fragment program, texture and default uniform
+  blocks when they are unchanged; a reservation serves the draws after it. No artefacts.
+- **Texture keys.** Textures are keyed by (texture, pixels, palette) for read-only storage, as
+  on the PS3. A 12-buffer frame-swap animation had decoded a frame every frame (5-10 ms).
+- **Texture decode.** `DecodeTextureMipRgba` divided the pixel index per texel, and the
+  Cortex-A9 has no divide. It now counts rows and columns: loads 2x faster, with 0 differences
+  in 3257 decodes (every level of every texture) of the old and new decoder in one headless
+  run. 4-bit textures still cost about 80 cycles a texel through the preconverted-layout
+  maths: up to 150 ms for 512x1024 at a screen change.
+- **Render thread.** As on the PS3: the GXM commands are built after the frame is retired,
+  overlapping the next frame (`serial_render.txt` for an A/B).
+- **Power.** The tick is SCE_KERNEL_POWER_TICK_DEFAULT. With DISABLE_AUTO_SUSPEND alone, the
+  screen turned off during a race without input: screenshots went black and the foreground
+  read home.
+- **Now, per presented frame:**
+  - On the game thread: `present` 27 ms (waiting for the render thread's build and
+    retirement), model_vis 13, model_cap 11, superseded captures 30 (capture 8, envmap 7,
+    scn_walk 5), steps about 15.
+  - On the render thread: build 15-19, submit 26-36 ms (about 4000 draws).
+- **Next:**
+  - the LTO/O3 build (`HP2_VITA_LTO`) A/B;
+  - the model visibility and capture hot spots;
+  - superseded captures;
+  - fewer GXM calls per draw.
+
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
 It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,
