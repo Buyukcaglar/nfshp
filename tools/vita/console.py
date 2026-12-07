@@ -51,10 +51,22 @@ def status(a):
 
 def eboot(a, path=None):
     path = path or os.path.join(BUILD, 'eboot.bin')
-    if TITLE in (a.running() or ''):
-        a.close(TITLE)
-        time.sleep(2)
-    a.upload(path, APP + '/eboot.bin')
+    # The game holds its eboot open: close it (always: a hung game may be missing from
+    # `running`), wait until it is gone, and retry while the system still releases the file
+    # (550 "Cannot create file").
+    a.close(TITLE)
+    for _ in range(20):
+        if TITLE not in (a.running() or ''):
+            break
+        time.sleep(1)
+    for attempt in range(6):
+        try:
+            a.upload(path, APP + '/eboot.bin')
+            break
+        except Exception as error:
+            if attempt == 5 or '550' not in str(error):
+                raise
+            time.sleep(3)
     os.makedirs(ELFS, exist_ok=True)
     elf = os.path.join(os.path.dirname(path), 'NFSHP2Vita')
     if os.path.exists(elf):

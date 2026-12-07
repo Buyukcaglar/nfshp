@@ -3,6 +3,10 @@
 
 #include <array>
 #include <cstddef>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#define HP2_MV3_NEON 1
+#endif
 #include <limits>
 #include <stdexcept>
 
@@ -205,6 +209,106 @@ void recordButterflyRange(const std::array<std::int32_t, 8>& x,
     range.Include(middleC); range.Include(middleB); range.Include(middleA);
     for (auto value : transformed) range.Include(value);
 }
+
+#if HP2_MV3_NEON
+// ARM NEON (PS Vita): the same full 8x8 transform, four columns or rows per vector. Every lane
+// operation is the scalar one above: a wrapping 32-bit add/subtract (vadd/vsub), the low 32 bits
+// of the product (vmul), an arithmetic shift (vshr), so the results are identical bit for bit.
+struct Block32 {
+    int32x4_t row[8][2]; // [row][columns 0-3, 4-7]
+};
+inline int32x4_t rotate(int32x4_t value, int32_t cosine) { return vshrq_n_s32(vmulq_n_s32(value, cosine), 8); }
+
+// eightFrequencies over four independent lanes: f[0..7] in, t[0..7] out.
+inline void eightFrequencies4(const int32x4_t f[8], int32x4_t t[8]) {
+    const auto evenSum = vaddq_s32(f[2], f[6]);
+    const auto evenRotation = rotate(vsubq_s32(f[2], f[6]), 362);
+    const auto evenDifference = vsubq_s32(evenRotation, evenSum);
+    const auto oddDifferenceA = vsubq_s32(f[5], f[3]);
+    const auto oddDifferenceB = vsubq_s32(f[1], f[7]);
+    const auto oddSumA = vaddq_s32(f[5], f[3]);
+    const auto oddSumB = vaddq_s32(f[1], f[7]);
+    const auto coupled = rotate(vaddq_s32(oddDifferenceA, oddDifferenceB), 473);
+    const auto oddRotatedA = vaddq_s32(rotate(oddDifferenceA, -669), coupled);
+    const auto oddRotatedB = vsubq_s32(rotate(oddDifferenceB, 277), coupled);
+    const auto oddRotation = rotate(vsubq_s32(oddSumB, oddSumA), 362);
+    const auto oddTotal = vaddq_s32(oddSumA, oddSumB);
+    const auto oddMiddleA = vsubq_s32(oddRotatedA, oddTotal);
+    const auto oddMiddleB = vsubq_s32(oddRotation, oddMiddleA);
+    const auto oddMiddleC = vaddq_s32(oddRotatedB, oddMiddleB);
+    const auto baseSum = vaddq_s32(f[0], f[4]);
+    const auto baseDifference = vsubq_s32(f[0], f[4]);
+    const auto even0 = vaddq_s32(baseSum, evenSum);
+    const auto even1 = vaddq_s32(baseDifference, evenDifference);
+    const auto even2 = vsubq_s32(baseDifference, evenDifference);
+    const auto even3 = vsubq_s32(baseSum, evenSum);
+    t[0] = vaddq_s32(even0, oddTotal); t[1] = vaddq_s32(even1, oddMiddleA);
+    t[2] = vaddq_s32(even2, oddMiddleB); t[3] = vsubq_s32(even3, oddMiddleC);
+    t[4] = vaddq_s32(even3, oddMiddleC); t[5] = vsubq_s32(even2, oddMiddleB);
+    t[6] = vsubq_s32(even1, oddMiddleA); t[7] = vsubq_s32(even0, oddTotal);
+}
+
+// 4x4 transpose of a[0..3] in place.
+inline void transpose4(int32x4_t& a0, int32x4_t& a1, int32x4_t& a2, int32x4_t& a3) {
+    const auto p01 = vtrnq_s32(a0, a1), p23 = vtrnq_s32(a2, a3);
+    a0 = vcombine_s32(vget_low_s32(p01.val[0]), vget_low_s32(p23.val[0]));
+    a1 = vcombine_s32(vget_low_s32(p01.val[1]), vget_low_s32(p23.val[1]));
+    a2 = vcombine_s32(vget_high_s32(p01.val[0]), vget_high_s32(p23.val[0]));
+    a3 = vcombine_s32(vget_high_s32(p01.val[1]), vget_high_s32(p23.val[1]));
+}
+
+// Both passes of the full transform (fullFirstPass, then eightFrequencies of each row), then the
+// >> 5 of both callers: out.row[r][h] holds row r, columns 4h..4h+3, already shifted.
+inline void fullTransform4(const std::int16_t* coefficients, const std::int16_t* quantizer, Block32& out) {
+    Block32 first;
+    for (int half = 0; half < 2; ++half) {
+        int32x4_t f[8], t[8];
+        for (int row = 0; row < 8; ++row)
+            f[row] = vmulq_s32(vmovl_s16(vld1_s16(coefficients + row * 8 + half * 4)),
+                               vmovl_s16(vld1_s16(quantizer + row * 8 + half * 4)));
+        eightFrequencies4(f, t);
+        for (int row = 0; row < 8; ++row) first.row[row][half] = t[row];
+    }
+    // Second pass along each row: transpose so each vector holds one column of four rows.
+    for (int rows = 0; rows < 8; rows += 4) {
+        int32x4_t f[8], t[8];
+        for (int half = 0; half < 2; ++half) {
+            int32x4_t a0 = first.row[rows][half], a1 = first.row[rows + 1][half], a2 = first.row[rows + 2][half],
+                      a3 = first.row[rows + 3][half];
+            transpose4(a0, a1, a2, a3);
+            f[half * 4] = a0; f[half * 4 + 1] = a1; f[half * 4 + 2] = a2; f[half * 4 + 3] = a3;
+        }
+        eightFrequencies4(f, t);
+        for (int half = 0; half < 2; ++half) {
+            int32x4_t a0 = vshrq_n_s32(t[half * 4], 5), a1 = vshrq_n_s32(t[half * 4 + 1], 5),
+                      a2 = vshrq_n_s32(t[half * 4 + 2], 5), a3 = vshrq_n_s32(t[half * 4 + 3], 5);
+            transpose4(a0, a1, a2, a3);
+            out.row[rows][half] = a0; out.row[rows + 1][half] = a1;
+            out.row[rows + 2][half] = a2; out.row[rows + 3][half] = a3;
+        }
+    }
+}
+
+// True when every value lies in [low, high]: the clamp table's range, outside which the scalar
+// path throws.
+inline bool withinClamp(const Block32& block, std::int32_t low, std::int32_t high) {
+    int32x4_t minimum = block.row[0][0], maximum = block.row[0][0];
+    for (int row = 0; row < 8; ++row)
+        for (int half = 0; half < 2; ++half) {
+            minimum = vminq_s32(minimum, block.row[row][half]);
+            maximum = vmaxq_s32(maximum, block.row[row][half]);
+        }
+    const auto lo = vpmin_s32(vget_low_s32(minimum), vget_high_s32(minimum));
+    const auto hi = vpmax_s32(vget_low_s32(maximum), vget_high_s32(maximum));
+    return std::min(vget_lane_s32(lo, 0), vget_lane_s32(lo, 1)) >= low &&
+           std::max(vget_lane_s32(hi, 0), vget_lane_s32(hi, 1)) <= high;
+}
+
+// The clamp table's entries, by saturation: index in range gives clamp(value, 0, 255).
+inline uint8x8_t clampRow(int32x4_t low, int32x4_t high) {
+    return vqmovun_s16(vcombine_s16(vmovn_s32(low), vmovn_s32(high)));
+}
+#endif
 } // namespace
 
 // PAL232498..2328B0. Every input and quantizer is read before the first
@@ -248,6 +352,20 @@ void DCTImage::IDCT(std::int16_t* coefficients, const std::int16_t* quantizer,
             IDCTColReference(coefficients + column, output + column, pitch);
         return;
     }
+#if HP2_MV3_NEON
+    if (mode != 0) {
+        // Centered clamp: dctClampZero is clamp + 384, so the table covers [-384, 383] and maps v
+        // to clamp(v + 128, 0, 255).
+        Block32 block;
+        fullTransform4(coefficients, quantizer, block);
+        if (withinClamp(block, -384, 383)) {
+            const auto bias = vdupq_n_s32(128);
+            for (int row = 0; row < 8; ++row, output += pitch)
+                vst1_u8(output, clampRow(vaddq_s32(block.row[row][0], bias), vaddq_s32(block.row[row][1], bias)));
+            return;
+        }
+    }
+#endif
     std::array<std::array<std::int32_t, 8>, 8> intermediate;
     ButterflyRange range;
     for (std::size_t column = 0; column < 8; ++column) {
@@ -331,6 +449,23 @@ void DCTImage::IDCTAdd4(const std::int16_t* coefficients, const std::int16_t* qu
 void DCTImage::IDCTAdd(const std::int16_t* coefficients, const std::int16_t* quantizer,
                        std::uint8_t* output, std::int32_t pitch) const {
     requireBlock(coefficients, quantizer, output, pitch);
+#if HP2_MV3_NEON
+    {
+        // Non-centered clamp: clampZero is clamp + 256, covering [-256, 511] as clamp(v, 0, 255).
+        Block32 block;
+        fullTransform4(coefficients, quantizer, block);
+        for (int row = 0; row < 8; ++row) {
+            const auto pixels = vmovl_u8(vld1_u8(output + static_cast<std::ptrdiff_t>(row) * pitch));
+            block.row[row][0] = vaddq_s32(block.row[row][0], vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(pixels))));
+            block.row[row][1] = vaddq_s32(block.row[row][1], vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(pixels))));
+        }
+        if (withinClamp(block, -256, 511)) {
+            for (int row = 0; row < 8; ++row, output += pitch)
+                vst1_u8(output, clampRow(block.row[row][0], block.row[row][1]));
+            return;
+        }
+    }
+#endif
     const auto intermediate = fullFirstPass(coefficients, quantizer);
     for (const auto& row : intermediate) {
         const auto residual = eightFrequencies(row);

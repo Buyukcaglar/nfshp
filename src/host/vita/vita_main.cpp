@@ -473,12 +473,42 @@ private:
             }
             if (++still < 20 || reported) continue;
             reported = true;
-            char detail[160];
-            std::snprintf(detail, sizeof(detail), "frames=%llu input_polls=%llu audio_grains=%llu still_ms=%d",
+            char detail[256];
+            std::snprintf(detail, sizeof(detail),
+                "frames=%llu input_polls=%llu audio_grains=%llu still_ms=%d stage=%d detail=%d render=%d movie_frames=%llu",
                 static_cast<unsigned long long>(frames),
                 static_cast<unsigned long long>(g_inputPolls.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(g_audioGrains.load(std::memory_order_relaxed)), still * 250);
+                static_cast<unsigned long long>(g_audioGrains.load(std::memory_order_relaxed)), still * 250,
+                hp2::hp2MainStage.load(std::memory_order_relaxed), hp2::hp2StageDetail.load(std::memory_order_relaxed),
+                hp2::hp2RenderDetail.load(std::memory_order_relaxed),
+                static_cast<unsigned long long>(hp2::hp2ProfileCounts[hp2::kCountMovieFrames].load(std::memory_order_relaxed)));
             LogEvent("watchdog.stall", detail);
+            // Progress while stalled: the same fields once a second for ten seconds, and where the
+            // time went: each profile section's milliseconds in that second (NativeProfile.hpp).
+            std::uint64_t sections[hp2::kProfileSectionCount];
+            for (int k = 0; k < hp2::kProfileSectionCount; ++k)
+                sections[k] = hp2::hp2ProfileTicks[0][k].load(std::memory_order_relaxed);
+            for (int i = 0; i < 10 && running_; ++i) {
+                sceKernelDelayThread(1000000);
+                char spent[1200];
+                int used = 0;
+                for (int k = 0; k < hp2::kProfileSectionCount; ++k) {
+                    const std::uint64_t now = hp2::hp2ProfileTicks[0][k].load(std::memory_order_relaxed);
+                    const double ms = static_cast<double>(now - sections[k]) / 1000.0;
+                    sections[k] = now;
+                    if (ms >= 5.0 && used >= 0 && used < static_cast<int>(sizeof(spent)))
+                        used += std::snprintf(spent + used, sizeof(spent) - used, "%s%s=%.0f", used ? " " : "",
+                            hp2::kProfileSectionNames[k], ms);
+                }
+                LogEvent("watchdog.profile_ms", used ? spent : "none");
+                std::snprintf(detail, sizeof(detail), "stage=%d detail=%d render=%d movie_frames=%llu input_polls=%llu frames=%llu",
+                    hp2::hp2MainStage.load(std::memory_order_relaxed), hp2::hp2StageDetail.load(std::memory_order_relaxed),
+                    hp2::hp2RenderDetail.load(std::memory_order_relaxed),
+                    static_cast<unsigned long long>(hp2::hp2ProfileCounts[hp2::kCountMovieFrames].load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_inputPolls.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(g_frames.load(std::memory_order_relaxed)));
+                LogEvent("watchdog.progress", detail);
+            }
             struct stat st{};
             if (::stat(kStallDumpFile, &st) == 0) {
                 LogEvent("watchdog.dump", "faulting for a core dump");

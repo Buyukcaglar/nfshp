@@ -1351,6 +1351,37 @@ elmnt22/vita-nfshp2 (another Vita port) may be used for its techniques, never fo
   the game is in front. Judge a stuck state with a fresh screenshot plus the log, and ask the
   owner if they disagree.
 
+### Vita hardware session g9-g11 (7 Dec, 23:47-00:11Z)
+
+Build: the new GXM renderer (a114ca5), 1 MB thread stacks, rear-touch controls (0de13a6).
+- The three Cg programs compile on the console (`ur0:data/libshacccg.suprx`) and are cached
+  in `ux0:data/nfshp2/shaders`. GXM is ready in 1.4 s.
+- The freeze in the intro is not a hang. The watchdog, which now reports the runtime's
+  `HP2_STAGE` (enabled for the Vita) and each profile section's time while frames stop, shows
+  the menu tick running, the intro movie decoding about 27 frames a second, and no frame
+  presented. The MV3 decode costs about 33 ms a movie frame (blocks 21-22 ms, Huffman 6-7 ms,
+  the rest 6-7 ms). The intro (512x256, about 30 fps) therefore takes the whole main thread.
+  Every step is late, and the runtime does not present while the simulation is behind
+  (main.cpp, `simulationBehind`), so the screen keeps the frame from 15 s. The earlier
+  "black screen" and save-dialog stops were most likely the same spiral.
+- First speed-up: the full 8x8 transform and its residual form (`IDCT`, `IDCTAdd`) have a
+  NEON path. It uses the same wrapping 32-bit products, sums and arithmetic shifts, four lanes
+  at a time, and clamps by saturation when the block is inside the clamp table's range (the
+  scalar path, which throws, otherwise). Checked bit for bit: 400,000 random blocks through
+  both paths (x86 scalar against ARM NEON under qemu-arm) give the same bytes and the same
+  148,675 exceptions. On the console the block stage went from 21.8 to 16.8 ms a movie frame,
+  not enough: the intro still spirals.
+- With the intro skipped (Start presses through `test_hold.txt`), the menus run at 42-44 ms
+  a frame (`present` 15-16 ms of it: texture uploads 5-7 ms, submit 8-11 ms). A quick race
+  loads (all offscreen targets: the environment faces, the 256x256 environment image, the
+  256x64 mirror), renders correctly (world, sky, cars, HUD, mirror; screenshot g11), and runs
+  at about 2-3 fps. Its simulation steps (sim, collision, effects, audio) take more than their
+  16.7 ms, so it also spirals for seconds at a time and then recovers.
+- Next: performance is now the work. The menu/movie path needs the decode well under real time:
+  the block stage on worker cores, NEON for the small transforms and the RGBA conversion. The
+  race needs the three-core pipeline and the simulation's hot spots. Both need the Vita's other
+  two cores, and the step costs measured per section on hardware.
+
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
 It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,

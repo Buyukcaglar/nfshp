@@ -1661,9 +1661,9 @@ struct NativeSceneFloatingPointState {
 // drains jobs. A nested dispatch executes inline in its existing worker:
 // it cannot create an oversubscribed per-worker pool or re-enter an active
 // batch. Every worker drains before borrowed scene data can be unwound.
-// PS3 bring-up: marks how far the current frame got, for the host's watchdog
+// Console bring-up: marks how far the current frame got, for the host's watchdog
 // (defined in indep/src/main.cpp). Compiles to nothing on other platforms.
-#if defined(__PPU__)
+#if defined(__PPU__) || defined(__vita__)
 extern std::atomic<int> hp2MainStage,hp2StageDetail;
 // The render thread's own marker (HP2_RENDER_DETAIL): the game thread writes the stage
 // detail too, and would overwrite the render thread's while that waits without marking.

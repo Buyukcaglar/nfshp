@@ -1135,8 +1135,8 @@ void ApplicationRuntime::Initialize(const std::filesystem::path& configFile)
     ChangeGameFlow(s.flow,1,0);s.initialized=true;
 }
 
-// PS3 bring-up: the last frame stage reached (HP2_STAGE), reported by the host's watchdog.
-#if defined(__PPU__)
+// Console bring-up: the last frame stage reached (HP2_STAGE), reported by the host's watchdog.
+#if defined(__PPU__) || defined(__vita__)
 std::atomic<int> hp2MainStage{0},hp2StageDetail{0},hp2RenderDetail{0};
 std::atomic<std::uintptr_t> hp2StackLow{0};
 #endif
