@@ -1377,6 +1377,11 @@ Build: the new GXM renderer (a114ca5), 1 MB thread stacks, rear-touch controls (
   256x64 mirror), renders correctly (world, sky, cars, HUD, mirror; screenshot g11), and runs
   at about 2-3 fps. Its simulation steps (sim, collision, effects, audio) take more than their
   16.7 ms, so it also spirals for seconds at a time and then recovers.
+- The race session ended on its own about 117 s after launch. The log stops mid-line (it is
+  flushed every 250 ms), with no terminate line, no error file and no core dump. The screen
+  stayed black while AppMgr listed no app (VitaWorks, vwagent 6b3802b). This looks like the
+  system ending the process from outside (a GPU fault?). Open: next time run `vwa.py fbdiag`
+  at once, and log GXM's state before each frame's submit to find the last good one.
 - Next: performance is now the work. The menu/movie path needs the decode well under real time:
   the block stage on worker cores, NEON for the small transforms and the RGBA conversion. The
   race needs the three-core pipeline and the simulation's hot spots. Both need the Vita's other
