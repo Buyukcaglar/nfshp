@@ -548,9 +548,35 @@ private:
         LogEvent(event, line);
         samples.clear();
     }
+    // The game thread's profile sections by name (-1: outside every scope).
+    // Keys: section, or stage * 1000 + section (pairs).
+    static void ReportSections(const char* event, std::map<int, unsigned>& samples)
+    {
+        unsigned total = 0;
+        std::vector<std::pair<unsigned, int>> top;
+        for (const auto& entry : samples) {
+            total += entry.second;
+            top.emplace_back(entry.second, entry.first);
+        }
+        if (!total) return;
+        std::sort(top.rbegin(), top.rend());
+        char line[800];
+        int n = std::snprintf(line, sizeof(line), "samples=%u", total);
+        for (std::size_t i = 0; i < top.size() && i < 32 && n < 740; ++i) {
+            const int key = top[i].second;
+            const int id = key >= 0 ? key % 1000 : -1, stage = key >= 0 ? key / 1000 : 0;
+            const char* name = id >= 0 && id < hp2::kProfileSectionCount ? hp2::kProfileSectionNames[id] : "none";
+            if (stage)
+                n += std::snprintf(line + n, sizeof(line) - n, " %d/%s:%.1f", stage, name, top[i].first * 100.0 / total);
+            else
+                n += std::snprintf(line + n, sizeof(line) - n, " %s:%.1f", name, top[i].first * 100.0 / total);
+        }
+        LogEvent(event, line);
+        samples.clear();
+    }
     void Run()
     {
-        std::map<int, unsigned> game, render;
+        std::map<int, unsigned> game, render, section;
         auto last = sceKernelGetProcessTimeWide();
         while (running_) {
             sceKernelDelayThread(997);
@@ -558,11 +584,16 @@ private:
             const int detail = hp2::hp2StageDetail.load(std::memory_order_relaxed);
             ++game[stage == 408 && detail >= 4100 && detail < 4200 ? 408 * 10000 + detail : stage];
             ++render[hp2::hp2RenderDetail.load(std::memory_order_relaxed)];
+            const int sampledSection = hp2::hp2SampledSection.load(std::memory_order_relaxed);
+            ++section[sampledSection];
+            // EcstasyDisplayFrame's own time (capture) by stage: 9000000 + stage.
+            if (sampledSection == hp2::kProfileCapture) ++game[9000000 + stage];
             const auto now = sceKernelGetProcessTimeWide();
             if (now - last >= 10000000) {
                 last = now;
                 Report("sample.game", game);
                 Report("sample.render", render);
+                ReportSections("sample.section", section);
             }
         }
     }
@@ -697,7 +728,11 @@ int main()
     std::unique_ptr<Sampler> sampler;
     {
         struct stat st{};
-        if (::stat(kSampleFile, &st) == 0) sampler = std::make_unique<Sampler>();
+        if (::stat(kSampleFile, &st) == 0) {
+            hp2::ProfileSampledThread() = true; // the game thread (this one)
+            hp2::hp2SectionSampling.store(true, std::memory_order_relaxed);
+            sampler = std::make_unique<Sampler>();
+        }
     }
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");

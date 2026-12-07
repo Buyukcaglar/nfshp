@@ -384,10 +384,25 @@ inline std::atomic<bool> hp2ProfileEnabled{
 #endif
 };
 
+// Section sampling (the PS Vita's sampler, sample.txt): the sampled thread (the game thread)
+// publishes the section it is in, with no clock read; nothing is done while it is off.
+inline std::atomic<bool> hp2SectionSampling{false};
+inline std::atomic<int> hp2SampledSection{-1};
+inline bool& ProfileSampledThread() noexcept
+{
+    static thread_local bool sampled = false;
+    return sampled;
+}
+
 class ProfileScope final {
 public:
     explicit ProfileScope(int section) noexcept : parent_(nullptr), section_(section), start_(0)
     {
+        if (hp2SectionSampling.load(std::memory_order_relaxed) && ProfileSampledThread()) {
+            sampled_ = true;
+            previous_ = hp2SampledSection.load(std::memory_order_relaxed);
+            hp2SampledSection.store(section, std::memory_order_relaxed);
+        }
         if (!hp2ProfileEnabled.load(std::memory_order_relaxed)) return;
         active_ = true;
         parent_ = Current();
@@ -396,6 +411,7 @@ public:
     }
     ~ProfileScope()
     {
+        if (sampled_) hp2SampledSection.store(previous_, std::memory_order_relaxed);
         if (!active_) return;
         const std::uint64_t total = ProfileNow() - start_;
         hp2ProfileTicks[ProfileBucket()][section_].fetch_add(total - children_, std::memory_order_relaxed);
@@ -404,6 +420,8 @@ public:
     }
     static void Switch(int section) noexcept
     {
+        if (hp2SectionSampling.load(std::memory_order_relaxed) && ProfileSampledThread())
+            hp2SampledSection.store(section, std::memory_order_relaxed);
         auto* scope = Current();
         if (!scope) return;
         const std::uint64_t now = ProfileNow();
@@ -427,7 +445,8 @@ private:
     int section_;
     std::uint64_t start_;
     std::uint64_t children_{};
-    bool active_{};
+    int previous_{-1};
+    bool active_{}, sampled_{};
 };
 
 } // namespace hp2
