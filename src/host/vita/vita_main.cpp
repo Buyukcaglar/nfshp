@@ -74,6 +74,9 @@ constexpr const char* kMovieThreadsFile = "ux0:data/nfshp2/movie_threads.txt";
 // Test switch, read at start: while serial_jobs.txt exists the scene jobs run on the game
 // thread alone (hp2::nativeSceneSerialJobs), for an A/B against the three cores.
 constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
+// Test switch, read at start: while cpu_strips.txt exists, solid strips stay on the CPU path
+// instead of the resident one (GxmDevice::Create), for an A/B.
+constexpr const char* kCpuStripsFile = "ux0:data/nfshp2/cpu_strips.txt";
 // Extra threads decoding movie frames with the game thread (rows of macroblocks, the RGBA
 // conversion): the intro's 512x256 frames take about 30 ms on one core, more than a frame
 // of a 30 frames-a-second movie. Same pixels for every count.
@@ -522,10 +525,10 @@ private:
         while (running_) {
             sceKernelDelayThread(250000);
             if (g_log) g_log->Flush();
-            // Once a second, as every Vita game does while it plays: no automatic suspend
-            // during movies, attract scenes or races without input (the system otherwise
-            // suspends an app that sees no input for a while). The screen still dims as set.
-            if (++ticks % 4 == 0) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+            // Once a second, as every Vita game does while it plays: no automatic suspend and
+            // no screen-off during movies, attract scenes or races without input (the system
+            // otherwise blanks the screen, then suspends an app that sees no input for a while).
+            if (++ticks % 4 == 0) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
             const auto frames = g_frames.load(std::memory_order_relaxed);
             if (frames != lastFrames) {
                 if (reported) LogEvent("watchdog.resumed", "");
@@ -671,7 +674,8 @@ int main()
         LogMemory("resources_open");
 
         VitaHost host;
-        host.AttachRenderer(hp2::render::gxm::GxmDevice::Create(SessionSink));
+        struct stat cpuStrips{};
+        host.AttachRenderer(hp2::render::gxm::GxmDevice::Create(SessionSink, ::stat(kCpuStripsFile, &cpuStrips) != 0));
         LogMemory("renderer");
         hp2::ApplicationRuntime application(*files, host, std::filesystem::path(kDataDirectory) / "save");
         LogEvent("startup.phase", "initialize_application");

@@ -4077,50 +4077,61 @@ std::vector<std::uint8_t> DecodeTextureMipRgba(const TextureInfo& texture,
     // rectangle is smaller. Preserve the retained texels before extending
     // only repeated axes below; clamp-only padding remains transparent.
     std::vector<std::uint8_t> rgba(static_cast<std::size_t>(width)*height*4);
-    for (std::size_t pixel=0;pixel<count;++pixel) {
-        const std::uint8_t* color{};
-        if (psm==0 || psm==1) color=source+pixel*4;
-        else {
-            std::size_t byteOffset=psm==0x13 ? pixel:pixel/2;
-            unsigned shift=psm==0x13 ? 0u:static_cast<unsigned>(pixel&1u)*4u;
-            if(converted) {
-                const auto x=static_cast<std::uint32_t>(pixel%authoredWidth);
-                const auto y=static_cast<std::uint32_t>(pixel/authoredWidth);
-                const auto pages=static_cast<std::uint32_t>(bufferWidth)/2u;
-                const auto pageHeight=psm==0x14 ? 128u:64u;
-                const auto blockWidth=psm==0x14 ? 32u:16u;
-                const auto page=x/128u+(y/pageHeight)*pages;
-                const auto block=psm==0x14 ? blocks4[(y%128u)/16u][(x%128u)/32u]:
-                    blocks8[(y%64u)/16u][(x%128u)/16u];
-                const auto column=(y%16u)/4u,cx=x%blockWidth,cy=y%4u;
-                const auto word=(cx&1u)+((cy&1u)<<1u)+((cx&2u)<<1u)+
-                    ((((cx>>2u)&1u)^(cy>>1u)^(column&1u))<<3u);
-                const auto lane=(cx/8u)*2u+cy/2u;
-                // Invert the32-bit layout to address the retained export
-                // stream directly. This is a format conversion, not VRAM.
-                const auto blockX=(block&1u)|((block>>1u)&2u)|((block>>2u)&4u);
-                const auto blockY=((block>>1u)&1u)|((block>>2u)&2u);
-                const auto sourceX=(page%pages)*64u+blockX*8u+(word&1u)+((word>>1u)&6u);
-                const auto sourceY=(page/pages)*32u+blockY*8u+column*2u+((word>>1u)&1u);
-                byteOffset=(static_cast<std::size_t>(sourceY)*(authoredWidth/2u)+sourceX)*4u+
-                    (psm==0x14 ? lane/2u:lane);
-                shift=psm==0x14 ? (lane&1u)*4u:0u;
-                Require(byteOffset<required,"Preconverted texture addresses outside its actual authored mip");
+    // Rows and columns are counted, not divided out of the pixel index: the Vita's Cortex-A9
+    // has no integer divide, and the divisions per texel made a 512x512 PSMT4 texture take
+    // over 100 ms. Every texel's address is the same expression of (x, y) as before.
+    const auto pages=converted ? static_cast<std::uint32_t>(bufferWidth)/2u:1u;
+    const auto pageHeight=psm==0x14 ? 128u:64u;
+    const auto blockWidth=psm==0x14 ? 32u:16u;
+    std::size_t pixel=0;
+    for (std::uint32_t y=0;y<authoredHeight;++y) {
+        auto* row=rgba.data()+static_cast<std::size_t>(y)*width*4;
+        // page%pages and page/pages for the 128-texel column of pages x is in.
+        std::uint32_t pageColumn=~0u,pageX=0,pageY=0;
+        for (std::uint32_t x=0;x<authoredWidth;++x,++pixel) {
+            const std::uint8_t* color{};
+            if (psm==0 || psm==1) color=source+pixel*4;
+            else {
+                std::size_t byteOffset=psm==0x13 ? pixel:pixel/2;
+                unsigned shift=psm==0x13 ? 0u:static_cast<unsigned>(pixel&1u)*4u;
+                if(converted) {
+                    if(x/128u!=pageColumn) {
+                        pageColumn=x/128u;
+                        const auto page=pageColumn+(y/pageHeight)*pages;
+                        pageX=page%pages;pageY=page/pages;
+                    }
+                    const auto block=psm==0x14 ? blocks4[(y%128u)/16u][(x%128u)/32u]:
+                        blocks8[(y%64u)/16u][(x%128u)/16u];
+                    const auto column=(y%16u)/4u,cx=x&(blockWidth-1u),cy=y%4u; // blockWidth: 16 or 32
+                    const auto word=(cx&1u)+((cy&1u)<<1u)+((cx&2u)<<1u)+
+                        ((((cx>>2u)&1u)^(cy>>1u)^(column&1u))<<3u);
+                    const auto lane=(cx/8u)*2u+cy/2u;
+                    // Invert the32-bit layout to address the retained export
+                    // stream directly. This is a format conversion, not VRAM.
+                    const auto blockX=(block&1u)|((block>>1u)&2u)|((block>>2u)&4u);
+                    const auto blockY=((block>>1u)&1u)|((block>>2u)&2u);
+                    const auto sourceX=pageX*64u+blockX*8u+(word&1u)+((word>>1u)&6u);
+                    const auto sourceY=pageY*32u+blockY*8u+column*2u+((word>>1u)&1u);
+                    byteOffset=(static_cast<std::size_t>(sourceY)*(authoredWidth/2u)+sourceX)*4u+
+                        (psm==0x14 ? lane/2u:lane);
+                    shift=psm==0x14 ? (lane&1u)*4u:0u;
+                    Require(byteOffset<required,"Preconverted texture addresses outside its actual authored mip");
+                }
+                std::uint32_t index=(source[byteOffset]>>shift)&(psm==0x13 ? 255u:15u);
+                // Imported PSMT8 palettes retain their on-disk CLUT layout;
+                // native-generated movie palettes have no console permutation.
+                if(psm==0x13 && !texture.palette.nativeLinearPalette)
+                    index=(index&~24u)|((index&8u)<<1)|((index&16u)>>1);
+                Require(index<paletteColors,"Vulkan indexed pixel exceeds its authored palette");
+                color=palette+index*4;
             }
-            std::uint32_t index=(source[byteOffset]>>shift)&(psm==0x13 ? 255u:15u);
-            // Imported PSMT8 palettes retain their on-disk CLUT layout;
-            // native-generated movie palettes have no console permutation.
-            if(psm==0x13 && !texture.palette.nativeLinearPalette)
-                index=(index&~24u)|((index&8u)<<1)|((index&16u)>>1);
-            Require(index<paletteColors,"Vulkan indexed pixel exceeds its authored palette");
-            color=palette+index*4;
+            auto* out=row+static_cast<std::size_t>(x)*4;
+            std::copy_n(color,3,out);
+            // Retain the original alpha byte. Expanding it to UNORM unity here
+            // rounds authored48 upward and loses all values above128. The shader
+            // converts the sampled byte to the GS128-unit scale before TFX.
+            out[3]=psm==1 ? 128u:color[3];
         }
-        const auto destination=(pixel/authoredWidth*width+pixel%authoredWidth)*4;
-        std::copy_n(color,3,rgba.data()+destination);
-        // Retain the original alpha byte. Expanding it to UNORM unity here
-        // rounds authored48 upward and loses all values above128. The shader
-        // converts the sampled byte to the GS128-unit scale before TFX.
-        rgba[destination+3]=psm==1 ? 128u:color[3];
     }
     // Native PC texture conversion: bilinear/mip sampling at a repeated
     // NPOT edge must not mix the last authored texel with fabricated RGBA0.
@@ -4130,12 +4141,19 @@ std::vector<std::uint8_t> DecodeTextureMipRgba(const TextureInfo& texture,
     // it does not reconstruct GS memory or change UVs/filter/material state.
     const bool repeatS=authoredWidth<width && (wire[0x4c]&1u)!=0;
     const bool repeatT=authoredHeight<height && (wire[0x4c]&2u)!=0;
-    if(repeatedPadding && (repeatS || repeatT))for(std::uint32_t y=0;y<height;++y)for(std::uint32_t x=0;x<width;++x) {
-        const bool outsideS=x>=authoredWidth,outsideT=y>=authoredHeight;
-        if((!outsideS && !outsideT) || (outsideS && !repeatS) || (outsideT && !repeatT))continue;
-        const auto sourcePixel=(static_cast<std::size_t>(y%authoredHeight)*width+x%authoredWidth)*4u;
-        const auto destination=(static_cast<std::size_t>(y)*width+x)*4u;
-        std::copy_n(rgba.data()+sourcePixel,4,rgba.data()+destination);
+    // (x % authoredWidth is counted along the row, y % authoredHeight taken once per row.)
+    if(repeatedPadding && (repeatS || repeatT))for(std::uint32_t y=0;y<height;++y) {
+        const bool outsideT=y>=authoredHeight;
+        if(outsideT && !repeatT)continue;
+        const auto sourceRow=static_cast<std::size_t>(y%authoredHeight)*width;
+        std::uint32_t sourceX=0;
+        for(std::uint32_t x=0;x<width;++x,sourceX=sourceX+1u==authoredWidth ? 0u:sourceX+1u) {
+            const bool outsideS=x>=authoredWidth;
+            if((!outsideS && !outsideT) || (outsideS && !repeatS))continue;
+            const auto sourcePixel=(sourceRow+sourceX)*4u;
+            const auto destination=(static_cast<std::size_t>(y)*width+x)*4u;
+            std::copy_n(rgba.data()+sourcePixel,4,rgba.data()+destination);
+        }
     }
     return rgba;
 }

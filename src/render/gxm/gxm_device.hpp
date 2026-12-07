@@ -23,7 +23,9 @@ class GxmDevice {
 public:
     // Returns null (after logging why) when GXM or the shaders are unavailable;
     // the host then keeps running without a picture.
-    static std::unique_ptr<GxmDevice> Create(LogFunction log);
+    // residentStrips: solid strips are uploaded once and transformed and lit by a vertex
+    // program (the PS3's path); false keeps every strip on the CPU path (an A/B).
+    static std::unique_ptr<GxmDevice> Create(LogFunction log, bool residentStrips = true);
     ~GxmDevice();
     GxmDevice(const GxmDevice&) = delete;
     GxmDevice& operator=(const GxmDevice&) = delete;

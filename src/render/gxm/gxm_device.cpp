@@ -54,6 +54,12 @@ constexpr unsigned kFramesInFlight = 2;
 constexpr unsigned kGeometryBytes = 12u * 1024u * 1024u;   // per frame slot: vertices, indices, palettes
 constexpr unsigned kMaxPalettes = 16;                       // fog palettes per frame
 constexpr unsigned kTexturePoolBytes = 72u * 1024u * 1024u; // CDRAM for textures
+// Resident solid strips (DrawBatch::resident, the PS3's path): 11 floats per vertex (position,
+// normal, uv, authored colour), then 32-bit indices, uploaded once per strip and drawn by
+// hp2_rv, which transforms and lights them as the CPU path does.
+constexpr unsigned kResidentVertexBytes = 20u * 1024u * 1024u;
+constexpr unsigned kResidentIndexBytes = 4u * 1024u * 1024u;
+constexpr unsigned kResidentStride = 11u * sizeof(float);
 constexpr unsigned kMaxMipLevels = 7;
 constexpr const char* kShaderCache = "ux0:data/nfshp2/shaders";
 
@@ -67,6 +73,76 @@ void main(float4 aPosition, float3 aTexcoord, float4 aColor,
     vPosition = aPosition;
     vTexcoord = float4(aTexcoord, aPosition.w);
     vColor = aColor;
+}
+)cg";
+
+// Resident solid strips: the PS3's resident path (src/render/rsx/shaders/hp2_v.vcg, uResident.x
+// = 1) unchanged: transform, diffuse and specular lighting follow the CPU path
+// (EvaluateNativeVertexColor through EcstasyGpuLighting), including its truncation; specular
+// uses pow where the CPU interpolates a 1025-sample table of the same curve. Same outputs as
+// hp2_v. aPosition local position, aNormal normal, aTexcoord uv, aColor the authored colour
+// (5-bit channel / 16). The uniforms are hp2_v.vcg's (described there).
+constexpr char kResidentVertexSource[] = R"cg(
+void main(float3 aPosition, float3 aNormal, float2 aTexcoord, float3 aColor,
+    uniform float4 uResident, uniform float4 uColumn0, uniform float4 uColumn1, uniform float4 uColumn2,
+    uniform float4 uColumn3, uniform float4 uUnit, uniform float4 uLight, uniform float4 uAmbient,
+    uniform float4 uDiffuse0, uniform float4 uDiffuse1, uniform float4 uDiffuse2,
+    uniform float4 uDirection0, uniform float4 uDirection1, uniform float4 uDirection2,
+    uniform float4 uSpecular0, uniform float4 uSpecular1, uniform float4 uSpecular2,
+    uniform float4 uEye, uniform float4 uShine, uniform float4 uShine2,
+    uniform float4 uReflect, uniform float4 uEnvironment0, uniform float4 uEnvironment1,
+    uniform float4 uEnvironment2, uniform float4 uEnvironmentAlpha,
+    out float4 vPosition : POSITION, out float4 vTexcoord : TEXCOORD0, out float4 vColor : TEXCOORD1)
+{
+    float4 local = float4(aPosition + uUnit.xyz, uUnit.w);
+    float4 position = uColumn0 * local.x;
+    position = position + uColumn1 * local.y;
+    position = position + uColumn2 * local.z;
+    position = position + uColumn3 * local.w;
+    float3 texcoord = float3(aTexcoord + uResident.zw, 1.0);
+
+    float3 relative = aPosition - uEye.xyz;
+    float twice = 2.0 * dot(relative, aNormal);
+    float3 reflection = relative - aNormal * twice;
+    float squared = dot(reflection, reflection);
+    reflection = reflection * (squared > 0.0 ? rsqrt(squared) : 0.0);
+    float3 reflected = float3(dot(uDirection0.xyz, reflection), dot(uDirection1.xyz, reflection),
+        dot(uDirection2.xyz, reflection));
+    float3 base = max(max(reflected, uShine2.xxx), 1e-30);
+    float3 specular = uShine.y * pow(base, uShine.xxx) * uShine2.y;
+    float alphaSpecular = uShine.w * pow(base.x, uShine.z) * uShine2.z;
+
+    float4 value = uAmbient;
+    value = value + uDiffuse0 * max(dot(uDirection0.xyz, aNormal), 0.0);
+    value = value + uDiffuse1 * max(dot(uDirection1.xyz, aNormal), 0.0);
+    value = value + uDiffuse2 * max(dot(uDirection2.xyz, aNormal), 0.0);
+    value = value + uSpecular0 * specular.x;
+    value = value + uSpecular1 * specular.y;
+    value = value + uSpecular2 * specular.z;
+    value.rgb = value.rgb * (1.0 + (aColor * 128.0 - 255.0) * uLight.z);
+    float4 litColour = floor(clamp(value, 0.0, 255.0)) / 128.0;
+    float alpha = floor(clamp(uShine2.w + uLight.w * alphaSpecular, 0.0, 255.0)) / 128.0;
+
+    float4 colour = float4(aColor, 1.0);
+    colour = lerp(colour, litColour, uLight.x);
+    colour.a = lerp(colour.a, alpha, uLight.y) * uResident.y;
+
+    if (uReflect.x > 0.5) {
+        float3 mapped = float3(dot(uEnvironment0.xyz, reflection), dot(uEnvironment1.xyz, reflection),
+            dot(uEnvironment2.xyz, reflection));
+        float lifted = mapped.z + 1.0;
+        float sphere = mapped.x * mapped.x + mapped.y * mapped.y + lifted * lifted;
+        float inverse = sphere > 0.0 ? rsqrt(sphere) : 0.0;
+        texcoord = float3(0.5 + mapped.x * inverse * 0.5, 0.5 + mapped.y * inverse * 0.5, 1.0);
+        float wrapped = uEnvironmentAlpha.x + uEnvironmentAlpha.y * mapped.z;
+        wrapped = sign(wrapped) * floor(abs(wrapped));
+        wrapped = wrapped - 256.0 * floor(wrapped * (1.0 / 256.0));
+        colour.rgb = lerp(float3(1.0, 1.0, 1.0), colour.rgb, uReflect.y);
+        colour.a = wrapped / 128.0 * uReflect.z;
+    }
+    vPosition = position;
+    vTexcoord = float4(texcoord, position.w);
+    vColor = colour;
 }
 )cg";
 
@@ -433,9 +509,28 @@ struct GxmDevice::Impl {
     std::uint64_t completedFrame{};
 
     enum ProgramKind : std::uint32_t { kMainProgram = 0, kFogProgram = 1 };
-    std::vector<std::uint8_t> vertexGxp, fragmentGxp, fogGxp;
-    SceGxmShaderPatcherId vertexId{}, fragmentId{}, fogId{};
+    std::vector<std::uint8_t> vertexGxp, fragmentGxp, fogGxp, residentGxp;
+    SceGxmShaderPatcherId vertexId{}, fragmentId{}, fogId{}, residentId{};
     SceGxmVertexProgram* vertexProgram{};
+    // Resident solid strips (see kResidentVertexSource): the program, its default uniform
+    // buffer's layout (word offsets of each uniform, as named in kResidentNames) and a staging
+    // copy that each resident draw copies whole into the buffer it reserves.
+    bool residentStrips{true};
+    SceGxmVertexProgram* residentProgram{};
+    enum ResidentConstant { kResident, kColumn0, kUnit = 5, kLight, kAmbient, kDiffuse0, kDirection0 = 11, kSpecular0 = 14,
+        kEye = 17, kShine, kShine2, kReflect, kEnvironment0, kEnvironmentAlpha = 24, kResidentConstants };
+    std::array<unsigned, kResidentConstants> residentWords{};
+    std::vector<float> residentUniforms;
+    MemoryBlock residentBlock;
+    // Which strips are in residentBlock: Strip::residency, valid in this generation (a reset
+    // starts a new one).
+    std::uint32_t residentGeneration{1};
+    unsigned residentVertices{}, residentIndices{};
+    std::uint32_t residentUploadsThisPeriod{}, residentResets{}, residentDrawsThisPeriod{};
+    // Textures compared by content (not trusted as immutable) and their bytes, this period.
+    std::uint32_t hashedThisPeriod{};
+    std::uint64_t hashedBytesThisPeriod{};
+    void PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing);
     const SceGxmProgramParameter* modeParameter{};
     const SceGxmProgramParameter* blendParameter{};
     const SceGxmProgramParameter* lodParameter{};
@@ -453,13 +548,33 @@ struct GxmDevice::Impl {
         SceGxmTexture gxm{};
         std::uint64_t validatedFrame{}, usedFrame{};
     };
-    std::unordered_map<const TextureInfo*, Texture> textures;
+    // Keyed as on the PS3: storage published read-only is also keyed by its pixels and palette,
+    // so a texture animated by swapping frames (a cycle of a dozen buffers) keeps a copy of
+    // each frame instead of decoding the next one every frame.
+    struct TextureKey {
+        const TextureInfo* info{};
+        const void* pixels{};
+        const void* palette{};
+        bool operator==(const TextureKey& o) const noexcept
+        {
+            return info == o.info && pixels == o.pixels && palette == o.palette;
+        }
+    };
+    struct TextureKeyHash {
+        std::size_t operator()(const TextureKey& k) const noexcept
+        {
+            const auto mix = [](std::size_t h, const void* p) {
+                return (h ^ reinterpret_cast<std::uintptr_t>(p)) * static_cast<std::size_t>(0x9e3779b9u);
+            };
+            return mix(mix(mix(0, k.info), k.pixels), k.palette);
+        }
+    };
+    std::unordered_map<TextureKey, Texture, TextureKeyHash> textures;
     PoolAllocator pool;
     unsigned poolUsed{};
     // Pool blocks a queued frame may still read: released once completedFrame reaches .first.
     std::deque<std::pair<std::uint64_t, std::pair<unsigned, unsigned>>> pendingReleases;
     SceGxmTexture whiteTexture{};
-    unsigned plainChecks = 8; // Upload: plain uploads still compared with the general path
     unsigned whiteOffset{};
 
     // Offscreen targets 7..14: colour (sampled as a texture by later passes) and depth.
@@ -480,12 +595,20 @@ struct GxmDevice::Impl {
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{};
     std::uint32_t scenesThisPeriod{}, fogSplitsThisPeriod{}, waitsThisPeriod{}, offscreenThisPeriod{};
     double buildMs{}, uploadMs{}, drawMs{}, frameMs{}, waitMs{};
+    // The upload phase's parts: residents, geometry copy, texture resolve, frame retirement.
+    double prepareMs{}, copyMs{}, resolveMs{}, retireMs{};
+    unsigned periodFrames{};
+    unsigned slowUploadsLogged{}, reuploadsLogged{};
+    std::uint32_t resolveCallsThisPeriod{};
+    double uploadTimeMs{}, decodeTimeMs{};
+    std::chrono::steady_clock::time_point periodStart{};
     std::chrono::steady_clock::time_point lastFrame{};
 
     void Initialize();
     void Shutdown();
     void CreateFragmentProgram(std::uint32_t key, const BlendState& blend, bool enabled);
-    SceGxmFragmentProgram* FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha);
+    SceGxmFragmentProgram* FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha,
+        bool resident = false);
     SceGxmTexture* ResolveTexture(const TextureInfo& texture);
     bool Upload(const TextureInfo& texture, Texture& entry);
     void ReleaseLater(unsigned offset, unsigned bytes);
@@ -595,6 +718,10 @@ void GxmDevice::Impl::Initialize()
         !AcquireShader("hp2_f", kFragmentSource, true, fragmentGxp, log) ||
         !AcquireShader("hp2_fog_f", kFogSource, true, fogGxp, log))
         throw std::runtime_error("GXM shaders unavailable");
+    if (residentStrips && !AcquireShader("hp2_rv", kResidentVertexSource, false, residentGxp, log)) {
+        log("gxm.resident", "hp2_rv unavailable: strips are transformed on the CPU");
+        residentStrips = false;
+    }
     const auto* vertexProgramGxp = reinterpret_cast<const SceGxmProgram*>(vertexGxp.data());
     const auto* fragmentProgramGxp = reinterpret_cast<const SceGxmProgram*>(fragmentGxp.data());
     const auto* fogProgramGxp = reinterpret_cast<const SceGxmProgram*>(fogGxp.data());
@@ -627,6 +754,49 @@ void GxmDevice::Impl::Initialize()
     fogParameter = sceGxmProgramFindParameterByName(fogProgramGxp, "uFog");
     if (!modeParameter || !blendParameter || !lodParameter || !fogParameter)
         throw std::runtime_error("Fragment shaders lack their uniforms");
+    if (residentStrips) {
+        const auto* residentProgramGxp = reinterpret_cast<const SceGxmProgram*>(residentGxp.data());
+        if (sceGxmShaderPatcherRegisterProgram(patcher, residentProgramGxp, &residentId) < 0)
+            throw std::runtime_error("sceGxmShaderPatcherRegisterProgram (hp2_rv) failed");
+        const char* residentAttributes[] = {"aPosition", "aNormal", "aTexcoord", "aColor"};
+        const unsigned residentComponents[] = {3, 3, 2, 3};
+        const unsigned residentOffsets[] = {0, 12, 24, 32};
+        SceGxmVertexAttribute residentAttribute[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const auto* parameter = sceGxmProgramFindParameterByName(residentProgramGxp, residentAttributes[i]);
+            if (!parameter) throw std::runtime_error(std::string("hp2_rv lacks ") + residentAttributes[i]);
+            residentAttribute[i].streamIndex = 0;
+            residentAttribute[i].offset = static_cast<unsigned short>(residentOffsets[i]);
+            residentAttribute[i].format = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+            residentAttribute[i].componentCount = static_cast<unsigned char>(residentComponents[i]);
+            residentAttribute[i].regIndex = static_cast<unsigned short>(sceGxmProgramParameterGetResourceIndex(parameter));
+        }
+        SceGxmVertexStream residentStream{};
+        residentStream.stride = kResidentStride;
+        residentStream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_32BIT;
+        if (sceGxmShaderPatcherCreateVertexProgram(patcher, residentId, residentAttribute, 4, &residentStream, 1,
+                &residentProgram) < 0)
+            throw std::runtime_error("sceGxmShaderPatcherCreateVertexProgram (hp2_rv) failed");
+        static const char* const kResidentNames[kResidentConstants] = {"uResident", "uColumn0", "uColumn1", "uColumn2",
+            "uColumn3", "uUnit", "uLight", "uAmbient", "uDiffuse0", "uDiffuse1", "uDiffuse2", "uDirection0", "uDirection1",
+            "uDirection2", "uSpecular0", "uSpecular1", "uSpecular2", "uEye", "uShine", "uShine2", "uReflect",
+            "uEnvironment0", "uEnvironment1", "uEnvironment2", "uEnvironmentAlpha"};
+        unsigned words = 0;
+        for (int i = 0; i < kResidentConstants; ++i) {
+            const auto* parameter = sceGxmProgramFindParameterByName(residentProgramGxp, kResidentNames[i]);
+            if (!parameter) throw std::runtime_error(std::string("hp2_rv lacks ") + kResidentNames[i]);
+            residentWords[i] = sceGxmProgramParameterGetResourceIndex(parameter);
+            words = std::max(words, residentWords[i] + 4);
+        }
+        words = std::max(words, static_cast<unsigned>(sceGxmProgramGetDefaultUniformBufferSize(residentProgramGxp) / 4));
+        residentUniforms.assign(words, 0.0f);
+        residentBlock = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kResidentVertexBytes + kResidentIndexBytes,
+            SCE_GXM_MEMORY_ATTRIB_READ, "gxm_resident");
+        char residentDetail[96];
+        std::snprintf(residentDetail, sizeof(residentDetail), "uniform_words=%u block_kb=%u", words,
+            (kResidentVertexBytes + kResidentIndexBytes) / 1024u);
+        log("gxm.resident", residentDetail);
+    }
 
     for (unsigned i = 0; i < kFramesInFlight; ++i)
         geometry[i] = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kGeometryBytes, SCE_GXM_MEMORY_ATTRIB_READ,
@@ -663,6 +833,8 @@ void GxmDevice::Impl::Shutdown()
         for (auto& entry : fragmentPrograms) sceGxmShaderPatcherReleaseFragmentProgram(patcher, entry.second);
         fragmentPrograms.clear();
         if (vertexProgram) sceGxmShaderPatcherReleaseVertexProgram(patcher, vertexProgram);
+        if (residentProgram) sceGxmShaderPatcherReleaseVertexProgram(patcher, residentProgram);
+        if (residentId) sceGxmShaderPatcherUnregisterProgram(patcher, residentId);
         if (vertexId) sceGxmShaderPatcherUnregisterProgram(patcher, vertexId);
         if (fragmentId) sceGxmShaderPatcherUnregisterProgram(patcher, fragmentId);
         if (fogId) sceGxmShaderPatcherUnregisterProgram(patcher, fogId);
@@ -675,6 +847,7 @@ void GxmDevice::Impl::Shutdown()
         target = Offscreen{};
     }
     FreeGpu(texturePool);
+    FreeGpu(residentBlock);
     FreeGpu(clearGeometry);
     for (auto& slot : geometry) FreeGpu(slot);
     FreeUsse(patcherFragmentUsse, true);
@@ -701,7 +874,8 @@ void GxmDevice::Impl::Shutdown()
 }
 
 // One fragment program per (program, blend state): GXM bakes blending into the program.
-SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha)
+SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha,
+    bool resident)
 {
     BlendState blend;
     constantAlpha = false;
@@ -715,7 +889,8 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const 
     constantAlpha = blend.enabled && blend.factor == BlendAlphaSource::Constant &&
         (blend.source == BlendFactor::Factor || blend.source == BlendFactor::InverseFactor ||
             blend.destination == BlendFactor::Factor || blend.destination == BlendFactor::InverseFactor);
-    const std::uint32_t key = (static_cast<std::uint32_t>(kind) << 16) |
+    // Linked to the vertex program whose outputs it reads: hp2_rv's resident draws get their own.
+    const std::uint32_t key = (static_cast<std::uint32_t>(kind) << 16) | (resident ? 1u << 20 : 0u) |
         (blend.enabled ? 1u | (static_cast<std::uint32_t>(blend.source) << 1) | (static_cast<std::uint32_t>(blend.destination) << 3) |
                 (static_cast<std::uint32_t>(blend.operation) << 5) | (static_cast<std::uint32_t>(blend.factor) << 7)
                        : 0u);
@@ -737,10 +912,81 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const 
     SceGxmFragmentProgram* program{};
     if (sceGxmShaderPatcherCreateFragmentProgram(patcher, kind == kFogProgram ? fogId : fragmentId,
             SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, blend.enabled ? &info : nullptr,
-            reinterpret_cast<const SceGxmProgram*>(vertexGxp.data()), &program) < 0)
+            reinterpret_cast<const SceGxmProgram*>(resident ? residentGxp.data() : vertexGxp.data()), &program) < 0)
         throw std::runtime_error("sceGxmShaderPatcherCreateFragmentProgram failed");
     fragmentPrograms.emplace(key, program);
     return program;
+}
+
+// The builder filled in the strips already resident in this generation; upload the others
+// (the RSX's PrepareResidents). New strips go to memory no strip uses yet, which the frames
+// still on the GPU do not read; only a reset rewrites strips they may draw, after waiting for it.
+void GxmDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing)
+{
+    if (missing.empty()) return;
+    constexpr unsigned vertexCapacity = kResidentVertexBytes / kResidentStride, indexCapacity = kResidentIndexBytes / 4u;
+    std::uint64_t vertices = 0, indices = 0; // an upper bound: a strip drawn twice is counted twice
+    for (const auto index : missing) {
+        const auto& strip = *residents[index].strip;
+        vertices += strip.positions.size();
+        indices += strip.nativeTriangleOrder.size();
+    }
+    bool reset = false;
+    if (residentVertices + vertices > vertexCapacity || residentIndices + indices > indexCapacity) {
+        sceGxmFinish(context);
+        ++residentGeneration; // the strips the builder found resident are not any more
+        residentVertices = residentIndices = 0;
+        ++residentResets;
+        reset = true;
+    }
+    auto* memory = static_cast<std::uint8_t*>(residentBlock.base);
+    std::array<float, 48 * 11> stagedVertices;
+    std::array<std::uint32_t, 138> stagedIndices;
+    const auto prepare = [&](ResidentStrip& r) {
+        const auto& strip = *r.strip;
+        auto& residency = strip.residency;
+        if (residency.generation == residentGeneration && residency.revision == r.revision && residency.indexCount) {
+            r.indexOffset = residency.indexOffset; // uploaded for an earlier batch of this frame
+            r.indexCount = residency.indexCount;
+            return;
+        }
+        r.indexCount = 0;
+        std::array<std::uint8_t, 48> order{};
+        std::array<std::uint8_t, 138> local{};
+        std::uint32_t count = 0;
+        const auto unique = SolidStripTopology(strip, false, order, local, count);
+        if (!count || residentVertices + unique > vertexCapacity || residentIndices + count > indexCapacity) return;
+        const bool normals = strip.normals.size() == strip.positions.size();
+        auto* out = stagedVertices.data();
+        for (std::uint32_t k = 0; k < unique; ++k) {
+            const auto index = order[k];
+            const auto& position = strip.positions[index];
+            const auto packed = strip.colors[index];
+            const float vertex[11] = {position[0], position[1], position[2], normals ? strip.normals[index][0] : 0.0f,
+                normals ? strip.normals[index][1] : 0.0f, normals ? strip.normals[index][2] : 0.0f,
+                strip.textureCoordinates[index][0], strip.textureCoordinates[index][1],
+                static_cast<float>(packed & 31u) / 16.0f, static_cast<float>((packed >> 5) & 31u) / 16.0f,
+                static_cast<float>((packed >> 10) & 31u) / 16.0f};
+            std::memcpy(out, vertex, sizeof(vertex));
+            out += 11;
+        }
+        for (std::uint32_t k = 0; k < count; ++k) stagedIndices[k] = residentVertices + local[k];
+        std::memcpy(memory + residentVertices * kResidentStride, stagedVertices.data(), unique * kResidentStride);
+        std::memcpy(memory + kResidentVertexBytes + residentIndices * 4u, stagedIndices.data(), count * 4u);
+        residency.revision = r.revision;
+        residency.generation = residentGeneration;
+        residency.indexOffset = kResidentVertexBytes + residentIndices * 4u;
+        residency.indexCount = count;
+        r.indexOffset = residency.indexOffset;
+        r.indexCount = count;
+        residentVertices += unique;
+        residentIndices += count;
+        ++residentUploadsThisPeriod;
+    };
+    if (reset)
+        for (auto& r : residents) prepare(r);
+    else
+        for (const auto index : missing) prepare(residents[index]);
 }
 
 // A frame slot is reused only after the GPU finished the frame that used it last.
@@ -774,10 +1020,10 @@ void GxmDevice::Impl::RetireReleases()
 void GxmDevice::Impl::Evict(unsigned needed)
 {
     // Least recently used first; never a texture a queued frame may still sample.
-    std::vector<std::pair<std::uint64_t, const TextureInfo*>> order;
+    std::vector<std::pair<std::uint64_t, TextureKey>> order;
     for (const auto& entry : textures)
         if (entry.second.bytes && entry.second.usedFrame <= completedFrame) order.emplace_back(entry.second.usedFrame, entry.first);
-    std::sort(order.begin(), order.end());
+    std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     unsigned freed = 0;
     for (const auto& victim : order) {
         auto it = textures.find(victim.second);
@@ -795,6 +1041,8 @@ void GxmDevice::Impl::Evict(unsigned needed)
 // textures keep their levels one after another, each row padded to 8 texels.
 bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
 {
+    const auto uploadStart = std::chrono::steady_clock::now();
+    const bool reupload = entry.bytes != 0;
     const auto* wire = texture.descriptor->authoredRecord;
     const auto baseBytes = static_cast<std::size_t>(ReadU32(wire + 0x44));
     const unsigned authoredLevels = std::min(static_cast<unsigned>(wire[0x6e]) + 1u, kMaxMipLevels);
@@ -833,6 +1081,8 @@ bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
             break;
         sourceOffset += bytes;
     }
+    const auto decoded = std::chrono::steady_clock::now();
+    decodeTimeMs += std::chrono::duration<double, std::milli>(decoded - uploadStart).count();
     std::array<unsigned, kMaxMipLevels> levelOffset{};
     unsigned bytes = 0;
     for (unsigned level = 0; level < levels; ++level) {
@@ -880,20 +1130,6 @@ bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
                 }
             }
         }
-        if (plainChecks) {
-            // Bring-up: the first plain uploads are compared texel by texel with the general path.
-            --plainChecks;
-            std::uint32_t checkWidth{}, checkHeight{};
-            const auto expected = DecodeTextureMipRgba(texture, 0, 0, baseBytes, checkWidth, checkHeight, true);
-            std::size_t differing = 0;
-            for (std::uint32_t row = 0; row < height && checkWidth == width && checkHeight == height; ++row)
-                differing += std::memcmp(base + static_cast<std::size_t>(row) * stride,
-                    expected.data() + static_cast<std::size_t>(row) * width * 4, static_cast<std::size_t>(width) * 4) != 0;
-            char detail[160];
-            std::snprintf(detail, sizeof(detail), "psm=%u size=%ux%u authored=%ux%u differing_rows=%zu shape=%d",
-                psm, width, height, plainWidth, plainHeight, differing, checkWidth == width && checkHeight == height ? 1 : 0);
-            log("gxm.plain_check", detail);
-        }
     }
     for (unsigned level = 0; level < levels && !plain; ++level) {
         const unsigned w = width >> level, h = height >> level, stride = AlignUp(w, 8) * 4;
@@ -913,6 +1149,21 @@ bool GxmDevice::Impl::Upload(const TextureInfo& texture, Texture& entry)
     sceGxmTextureSetUAddrMode(&entry.gxm, (wire[0x4c] & 1u) ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetVAddrMode(&entry.gxm, (wire[0x4c] & 2u) ? SCE_GXM_TEXTURE_ADDR_REPEAT : SCE_GXM_TEXTURE_ADDR_CLAMP);
     ++uploadsThisPeriod;
+    const double uploadMilliseconds =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - uploadStart).count();
+    uploadTimeMs += uploadMilliseconds;
+    if (!plain && ((uploadMilliseconds >= 1.0 && slowUploadsLogged < 20) || (reupload && reuploadsLogged < 40))) {
+        ++(reupload ? reuploadsLogged : slowUploadsLogged);
+        char detail[300];
+        std::snprintf(detail, sizeof(detail), "pixels=%p palette=%p hash=%016llx texture=%p reupload=%d frame=%llu psm=%u size=%ux%u levels=%u plain=%d bytes=%zu palette=%zu ms=%.2f",
+            static_cast<const void*>(texture.pixels.Data()), static_cast<const void*>(texture.palette.Data()),
+            static_cast<unsigned long long>(Fnv1a64(texture.palette.Data() ? texture.palette.Data() : texture.pixels.Data(),
+                texture.palette.Data() ? texture.palette.size : 0,
+                Fnv1a64(texture.pixels.Data(), texture.pixels.size, 1469598103934665603ull))),
+            static_cast<const void*>(&texture), reupload ? 1 : 0, static_cast<unsigned long long>(frameNumber), psm, width, height, levels,
+            plain ? 1 : 0, texture.pixels.size, texture.palette.size, uploadMilliseconds);
+        log("gxm.slow_upload", detail);
+    }
     return true;
 }
 
@@ -921,10 +1172,7 @@ SceGxmTexture* GxmDevice::Impl::ResolveTexture(const TextureInfo& texture)
     const auto* descriptor = texture.descriptor;
     if (!descriptor || !descriptor->authoredRecord || descriptor->authoredRecordSize < 164 || !texture.pixels.Data())
         return nullptr;
-    auto& entry = textures[&texture];
-    entry.usedFrame = frameNumber;
-    if (entry.bytes && entry.validatedFrame == frameNumber) return &entry.gxm;
-
+    ++resolveCallsThisPeriod;
     // Same rule as the Vulkan cache: an unchanged descriptor and storage published
     // read-only by its pack is trusted; anything else (movies, CLUT animation,
     // reloaded packs) is compared by content.
@@ -932,12 +1180,18 @@ SceGxmTexture* GxmDevice::Impl::ResolveTexture(const TextureInfo& texture)
     const auto* palette = texture.palette.Data();
     const bool immutable = !texture.pixels.borrowed && texture.pixels.owner && texture.pixels.owner->PublishedReadOnly() &&
         (!palette || (!texture.palette.borrowed && texture.palette.owner && texture.palette.owner->PublishedReadOnly()));
+    const TextureKey key{&texture, immutable ? pixels : nullptr, immutable ? palette : nullptr};
+    auto& entry = textures[key];
+    entry.usedFrame = frameNumber;
+    if (entry.bytes && entry.validatedFrame == frameNumber) return &entry.gxm;
     const bool sameShape = entry.bytes && std::memcmp(entry.descriptor.data(), descriptor->authoredRecord, 164) == 0 &&
         entry.pixels == pixels && entry.palette == palette && entry.pixelBytes == texture.pixels.size &&
         entry.paletteBytes == texture.palette.size;
     std::uint64_t hash = 0;
     bool valid = sameShape && immutable && entry.immutable;
     if (!valid) {
+        ++hashedThisPeriod;
+        hashedBytesThisPeriod += texture.pixels.size + (palette ? texture.palette.size : 0);
         hash = Fnv1a64(pixels, texture.pixels.size, 1469598103934665603ull);
         if (palette) hash = Fnv1a64(palette, texture.palette.size, hash);
         valid = sameShape && hash == entry.contentHash;
@@ -945,7 +1199,7 @@ SceGxmTexture* GxmDevice::Impl::ResolveTexture(const TextureInfo& texture)
     if (!valid) {
         if (!Upload(texture, entry)) {
             if (entry.bytes) ReleaseLater(entry.offset, entry.bytes);
-            textures.erase(&texture);
+            textures.erase(key);
             return nullptr;
         }
         std::memcpy(entry.descriptor.data(), descriptor->authoredRecord, 164);
@@ -1042,6 +1296,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     options.logicalWidth = kWidth;
     options.logicalHeight = kHeight;
     options.textureLod = true;
+    options.residentSolidStrips = residentStrips && residentProgram;
+    options.residentGeneration = residentGeneration;
     // The offscreen targets this frame draws into or samples.
     for (const auto& draw : frame.Commands())
         for (const auto* target : {draw.target, draw.sampledTarget})
@@ -1050,6 +1306,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
     builder.Build(frame, options);
     const auto built = Clock::now();
+    if (options.residentSolidStrips) PrepareResidents(builder.Residents(), builder.MissingResidents());
+    const auto prepared = Clock::now();
 
     const auto& vertices = builder.Vertices();
     const auto& indices = builder.Indices();
@@ -1081,17 +1339,29 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         ++overflow;
     }
     const auto* indexBase = reinterpret_cast<const std::uint32_t*>(slotBase + indexStart);
+    const auto copied = Clock::now();
 
     // Resolve every texture while the frame still lends its bytes, and note the passes used.
     std::vector<SceGxmTexture*> batchTextures(batches.size(), nullptr);
     std::array<bool, 15> passUsed{};
-    if (fits)
+    if (fits) {
+        // Neighbouring batches mostly share their texture: each is resolved once in a row.
+        const TextureInfo* lastTexture = nullptr;
+        SceGxmTexture* lastResolved = nullptr;
         for (std::size_t i = 0; i < batches.size(); ++i) {
             const auto& batch = batches[i];
             if (batch.target < 0 || batch.target > 14) continue;
             passUsed[static_cast<std::size_t>(batch.target)] = true;
-            if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) batchTextures[i] = ResolveTexture(*batch.texture);
+            if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) {
+                if (batch.texture != lastTexture) {
+                    lastTexture = batch.texture;
+                    lastResolved = ResolveTexture(*batch.texture);
+                }
+                batchTextures[i] = lastResolved;
+            }
         }
+    }
+    const auto resolved = Clock::now();
     frame.MarkSubmitted();
     frame.Complete();
     const auto uploaded = Clock::now();
@@ -1104,7 +1374,22 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         std::array<unsigned, 4> region{};
         int depthFunc{-1}, depthWrite{-1};
         const void* stream{};
+        bool resident{};
+        std::uint32_t transform{~0u}, lighting{~0u};
+        // The default uniform buffers last reserved: a reservation serves the draws after it
+        // until the next one, so an unchanged block is not reserved again.
+        bool fragmentUniformsValid{}, vertexUniformsValid{};
+        std::array<float, 12> fragmentUniforms{};
+        std::array<float, 8> residentFlags{};
+        // FragmentProgram's last answer (the GS blend reduction and the program cache lookup).
+        std::uint32_t programBlend{};
+        bool programShowcase{}, programResident{}, programAlpha{};
+        SceGxmFragmentProgram* programFound{};
+        bool programKnown{};
     } bound;
+    // The stream of the draw-list vertices in use (the slot's, or the clear quad's): resident
+    // draws switch to the resident block, and the next plain draw switches back.
+    const void* plainStream = nullptr;
     unsigned surfaceWidth = kWidth, surfaceHeight = kHeight;
     const auto beginScene = [&](SceGxmRenderTarget* target, SceGxmSyncObject* sync, const SceGxmColorSurface* color,
                                 const SceGxmDepthStencilSurface* depthSurfaceUsed, unsigned w, unsigned h) {
@@ -1118,6 +1403,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         ++scenesThisPeriod;
     };
     const auto setStream = [&](const void* stream) {
+        plainStream = stream;
+        if (bound.resident) return; // set by the next plain draw
         if (stream != bound.stream) {
             sceGxmSetVertexStream(context, 0, stream);
             bound.stream = stream;
@@ -1157,6 +1444,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         if (program != bound.program) {
             sceGxmSetFragmentProgram(context, program);
             bound.program = program;
+            bound.fragmentUniformsValid = false;
         }
     };
     // The GS level of detail coefficients (the PS3 rule): x * log2|w| + y * log2|q| + z.
@@ -1174,31 +1462,120 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         }
         return lod;
     };
+    const auto& residents = builder.Residents();
+    const auto& residentTransforms = builder.ResidentTransforms();
+    const auto& residentLightings = builder.ResidentLightings();
+    const auto setUniform = [&](int constant, const float* values) {
+        std::memcpy(residentUniforms.data() + residentWords[static_cast<std::size_t>(constant)], values, 4 * sizeof(float));
+    };
+    // A resident strip's transform and lighting into the staging uniforms (the strips of one
+    // model share theirs), then the whole block into the buffer this draw reserves.
+    const auto setResident = [&](const ResidentStrip& strip) {
+        const std::array<float, 8> flags{{1.0f, strip.alphaScale, strip.scroll[0], strip.scroll[1],
+            strip.reflection ? 1.0f : 0.0f, strip.reflectionColour ? 1.0f : 0.0f, strip.reflectionAlphaScale, 0.0f}};
+        bool changed = !bound.vertexUniformsValid || flags != bound.residentFlags;
+        if (changed) {
+            setUniform(kResident, flags.data());
+            setUniform(kReflect, flags.data() + 4);
+            bound.residentFlags = flags;
+        }
+        if (strip.transform != bound.transform) {
+            changed = true;
+            const auto& transform = residentTransforms[strip.transform];
+            for (int c = 0; c < 4; ++c) setUniform(kColumn0 + c, transform.modelToClip.data() + c * 4);
+            setUniform(kUnit, transform.unit.data());
+            bound.transform = strip.transform;
+        }
+        if (strip.lighting != bound.lighting) {
+            changed = true;
+            const auto& l = residentLightings[strip.lighting];
+            const float light[4] = {l.lit ? 1.0f : 0.0f, l.alphaLit ? 1.0f : 0.0f, l.colourScale, l.alphaSpecularScale};
+            setUniform(kLight, light);
+            setUniform(kAmbient, l.ambient.data());
+            for (int k = 0; k < 3; ++k) {
+                setUniform(kDiffuse0 + k, l.diffuse[k].data());
+                setUniform(kDirection0 + k, l.direction[k].data());
+                setUniform(kSpecular0 + k, l.specular[k].data());
+            }
+            setUniform(kEye, l.eye.data());
+            const float shine[4] = {l.exponent, l.amplitude, l.alphaExponent, l.alphaAmplitude};
+            setUniform(kShine, shine);
+            const float shine2[4] = {l.minimumBase, l.litSpecular ? 1.0f : 0.0f, l.alphaSpecular ? 1.0f : 0.0f, l.alphaBase};
+            setUniform(kShine2, shine2);
+            for (int k = 0; k < 3; ++k) setUniform(kEnvironment0 + k, l.environment[k].data());
+            const float environmentAlpha[4] = {l.environmentAlphaBase, l.environmentAlphaScale, 0.0f, 0.0f};
+            setUniform(kEnvironmentAlpha, environmentAlpha);
+            bound.lighting = strip.lighting;
+        }
+        if (!changed) return;
+        void* uniforms{};
+        sceGxmReserveVertexDefaultUniformBuffer(context, &uniforms);
+        std::memcpy(uniforms, residentUniforms.data(), residentUniforms.size() * sizeof(float));
+        bound.vertexUniformsValid = true;
+    };
+    const auto useResident = [&](bool resident) {
+        if (resident == bound.resident) return;
+        bound.resident = resident;
+        sceGxmSetVertexProgram(context, resident ? residentProgram : vertexProgram);
+        bound.vertexUniformsValid = false;
+        const void* stream = resident ? residentBlock.base : plainStream;
+        if (stream && stream != bound.stream) {
+            sceGxmSetVertexStream(context, 0, stream);
+            bound.stream = stream;
+        }
+    };
     const auto drawBatch = [&](const DrawBatch& batch, const SceGxmTexture* texture, const std::uint32_t* indexAt,
                                unsigned count) {
+        const ResidentStrip* resident = batch.resident >= 0 ? &residents[static_cast<std::size_t>(batch.resident)] : nullptr;
+        if (resident && !resident->indexCount) return; // not uploaded (the block is full)
         bool constantAlpha = false;
-        SceGxmFragmentProgram* program = FragmentProgram(kMainProgram, batch, constantAlpha);
+        SceGxmFragmentProgram* program;
+        if (bound.programKnown && batch.blend == bound.programBlend && batch.showcaseEnvironmentBlend == bound.programShowcase &&
+            (resident != nullptr) == bound.programResident) {
+            program = bound.programFound;
+            constantAlpha = bound.programAlpha;
+        } else {
+            program = FragmentProgram(kMainProgram, batch, constantAlpha, resident != nullptr);
+            bound.programKnown = true;
+            bound.programBlend = batch.blend;
+            bound.programShowcase = batch.showcaseEnvironmentBlend;
+            bound.programResident = resident != nullptr;
+            bound.programFound = program;
+            bound.programAlpha = constantAlpha;
+        }
         if (!program) {
             ++skippedBlends;
             return;
         }
         if (!setRaster(batch)) return;
+        useResident(resident != nullptr);
         setProgram(program);
         const SceGxmTexture* bind = texture ? texture : &whiteTexture;
         if (bind != bound.texture) {
             sceGxmSetFragmentTexture(context, 0, bind);
             bound.texture = bind;
         }
-        void* uniforms{};
-        sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
         const bool untextured = batch.untextured || !texture;
-        const float mode[4] = {static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
-            untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f};
-        const float blendValues[4] = {constantAlpha ? 1.0f : 0.0f, std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f};
         const auto lod = untextured ? std::array<float, 4>{} : lodOf(batch);
-        sceGxmSetUniformDataF(uniforms, modeParameter, 0, 4, mode);
-        sceGxmSetUniformDataF(uniforms, blendParameter, 0, 4, blendValues);
-        sceGxmSetUniformDataF(uniforms, lodParameter, 0, 4, lod.data());
+        const std::array<float, 12> fragment{{static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
+            untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f, constantAlpha ? 1.0f : 0.0f,
+            std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f, lod[0], lod[1], lod[2], lod[3]}};
+        if (!bound.fragmentUniformsValid || fragment != bound.fragmentUniforms) {
+            void* uniforms{};
+            sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
+            sceGxmSetUniformDataF(uniforms, modeParameter, 0, 4, fragment.data());
+            sceGxmSetUniformDataF(uniforms, blendParameter, 0, 4, fragment.data() + 4);
+            sceGxmSetUniformDataF(uniforms, lodParameter, 0, 4, fragment.data() + 8);
+            bound.fragmentUniforms = fragment;
+            bound.fragmentUniformsValid = true;
+        }
+        if (resident) {
+            setResident(*resident);
+            ++residentDrawsThisPeriod;
+            sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32,
+                static_cast<const std::uint8_t*>(residentBlock.base) + resident->indexOffset, resident->indexCount);
+            return;
+        }
         sceGxmDraw(context, batch.lines ? SCE_GXM_PRIMITIVE_LINES : SCE_GXM_PRIMITIVE_TRIANGLES,
             SCE_GXM_INDEX_FORMAT_U32, indexAt, count);
     };
@@ -1274,6 +1651,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 setStream(slotBase);
                 ++fogSplitsThisPeriod;
                 if (!setRaster(batch)) continue;
+                useResident(false);
                 setProgram(program);
                 sceGxmSetFragmentTexture(context, 0, &depthTexture);
                 sceGxmSetFragmentTexture(context, 1, &paletteTextures[static_cast<std::size_t>(at - palettes.begin())]);
@@ -1312,23 +1690,44 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     waitMs += ms(waited - start);
     buildMs += ms(built - waited);
     uploadMs += ms(uploaded - built);
+    prepareMs += ms(prepared - built);
+    copyMs += ms(copied - prepared);
+    resolveMs += ms(resolved - copied);
+    retireMs += ms(uploaded - resolved);
     drawMs += ms(end - uploaded);
     if (lastFrame.time_since_epoch().count()) frameMs += ms(start - lastFrame);
     lastFrame = start;
-    if (frameNumber % 300 == 0) {
+    // Every 300 frames or 10 s, whichever comes first (a slow race takes minutes for 300);
+    // times and per-frame counts are averaged over the period's frames.
+    ++periodFrames;
+    if (periodStart.time_since_epoch().count() == 0) periodStart = start;
+    if (periodFrames >= 300 || end - periodStart >= std::chrono::seconds(10)) {
+        const double n = static_cast<double>(periodFrames);
         const auto& s = builder.Statistics();
-        char detail[480];
+        char detail[720];
         std::snprintf(detail, sizeof(detail),
-            "frames=%llu avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
+            "frames=%llu period=%u avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u scenes=%u fog_splits=%u offscreen=%u gpu_waits=%u skipped_passes=%u skipped_targets=%u "
             "skipped_samples=%u skipped_blends=%u overflow=%u textures=%u pool_used_kb=%u uploads=%u evictions=%u "
-            "geometry_kb=%u",
-            static_cast<unsigned long long>(frameNumber), frameMs / 300.0, waitMs / 300.0, buildMs / 300.0, uploadMs / 300.0,
-            drawMs / 300.0, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
+            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f",
+            static_cast<unsigned long long>(frameNumber), periodFrames, frameMs / n, waitMs / n, buildMs / n, uploadMs / n,
+            drawMs / n, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
             waitsThisPeriod, s.skippedPasses, s.skippedTargets, skippedSamples, skippedBlends, overflow,
             static_cast<unsigned>(textures.size()), poolUsed / 1024, uploadsThisPeriod, evictionsThisPeriod,
-            (paletteStart + paletteCount * 1024u) / 1024u);
+            (paletteStart + paletteCount * 1024u) / 1024u, residentDrawsThisPeriod, residentUploadsThisPeriod,
+            residentResets, (residentVertices * kResidentStride + residentIndices * 4u) / 1024u, static_cast<unsigned>(hashedThisPeriod / n),
+            static_cast<unsigned>(hashedBytesThisPeriod / n / 1024.0), prepareMs / n, copyMs / n, resolveMs / n,
+            retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n);
+        decodeTimeMs = 0;
+        resolveCallsThisPeriod = 0;
+        uploadTimeMs = 0;
+        prepareMs = copyMs = resolveMs = retireMs = 0;
+        periodFrames = 0;
+        periodStart = end;
+        hashedThisPeriod = 0;
+        hashedBytesThisPeriod = 0;
         log("gxm.stats", detail);
+        residentDrawsThisPeriod = residentUploadsThisPeriod = 0;
         buildMs = uploadMs = drawMs = frameMs = waitMs = 0;
         uploadsThisPeriod = evictionsThisPeriod = skippedSamples = skippedBlends = overflow = 0;
         scenesThisPeriod = fogSplitsThisPeriod = offscreenThisPeriod = waitsThisPeriod = 0;
@@ -1342,10 +1741,11 @@ GxmDevice::~GxmDevice()
     if (impl_) impl_->Shutdown();
 }
 
-std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log)
+std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log, bool residentStrips)
 {
     auto impl = std::make_unique<Impl>();
     impl->log = log;
+    impl->residentStrips = residentStrips;
     try {
         impl->Initialize();
     } catch (const std::exception& error) {
