@@ -18,6 +18,7 @@
 #include <psp2/ctrl.h>
 #include <psp2/display.h>
 #include <psp2/io/stat.h>
+#include <psp2/kernel/cpu.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -186,6 +187,15 @@ void MapButtons(unsigned buttons, hp2::platform::ControllerState& state)
 // ---------------------------------------------------------------- host
 class VitaHost final : public hp2::NativeApplicationHost {
 public:
+    // The test switches are files on ux0; opening one takes long enough to show in a race at
+    // 60 input polls a second. A thread of their own reads them (every 100 ms; the others every
+    // 500 ms) and publishes the held input as one word, so the game thread does no file IO.
+    VitaHost() : switchThread_([this] { SwitchLoop(); }) {}
+    ~VitaHost() override
+    {
+        switchRunning_ = false;
+        if (switchThread_.joinable()) switchThread_.join();
+    }
     bool PollEvents() override { return true; }
     bool RuntimePublishesVideoBlanks() const noexcept override { return true; }
     void RecordSessionEvent(const char* event, const char* detail) noexcept override { LogEvent(event, detail); }
@@ -204,7 +214,6 @@ public:
     {
         if (port != 0) return 0;
         g_inputPolls.fetch_add(1, std::memory_order_relaxed);
-        if ((inputPolls_++ % 5) == 0) ReadTestHold();
         SceCtrlData pad{};
         if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0 && sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return 0;
         hp2::platform::ControllerState state;
@@ -212,12 +221,15 @@ public:
         MapButtons(pad.buttons, state);
         MapRearTouch(state);
         state.sticks = {pad.rx, pad.ry, pad.lx, pad.ly};
-        if (testHoldActive_) {
+        const std::uint64_t held = heldInput_.load(std::memory_order_relaxed);
+        if (held >> 63) {
             for (unsigned button = 0; button < 16; ++button)
-                if (testHold_ & (1u << button))
+                if (held & (1u << button))
                     hp2::platform::SetButton(state, static_cast<hp2::platform::Ps2Button>(button), true);
-            for (std::size_t stick = 0; stick < 4; ++stick)
-                if (testSticks_[stick] >= 0) state.sticks[stick] = static_cast<std::uint8_t>(testSticks_[stick]);
+            for (std::size_t stick = 0; stick < 4; ++stick) {
+                const auto value = static_cast<unsigned>((held >> (16 + 9 * stick)) & 511u);
+                if (value) state.sticks[stick] = static_cast<std::uint8_t>(value - 1);
+            }
         }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
@@ -240,8 +252,9 @@ public:
         }
         ++frames_;
         g_frames.store(frames_, std::memory_order_relaxed);
-        if ((frames_ % 30) == 0) ReadTestSwitches();
-        if ((frames_ % 300) == 0) LogProfile();
+        // Every 300 frames, or every 5 s when frames are slow (races while the port is young).
+        const auto profileNow = std::chrono::steady_clock::now();
+        if ((frames_ % 300) == 0 || profileNow - profileStart_ >= std::chrono::seconds(5)) LogProfile();
         if ((frames_ % 600) == 0) {
             LogMemory("frame");
             if (g_log) g_log->Flush();
@@ -373,29 +386,53 @@ private:
         for (char* c = detail; *c; ++c)
             if (*c == '\n' || *c == '\r') *c = ' ';
         LogEvent("test.hold", detail);
+        // Published: bit 63 active, bits 0-15 buttons, then each stick's value + 1 in 9 bits.
+        std::uint64_t held = present ? (std::uint64_t{1} << 63) | testHold_ : 0;
+        for (std::size_t stick = 0; stick < 4; ++stick)
+            if (testSticks_[stick] >= 0) held |= static_cast<std::uint64_t>(testSticks_[stick] + 1) << (16 + 9 * stick);
+        heldInput_.store(held, std::memory_order_relaxed);
+    }
+    void SwitchLoop()
+    {
+        for (unsigned tick = 0; switchRunning_; ++tick) {
+            ReadTestHold();
+            if (tick % 5 == 0) ReadTestSwitches();
+            sceKernelDelayThread(100000);
+        }
     }
 
     // profile.ms: each section's milliseconds per frame over the last window (NativeProfile.hpp;
     // ticks are microseconds here); profile.counts: the counters' mean per frame / largest.
+    // wall: the window's real time per frame; the sections' total leaves out time spent outside
+    // every profile scope.
     void LogProfile()
     {
         const auto frames = static_cast<double>(frames_ - profileFrames_);
         profileFrames_ = frames_;
+        const auto now = std::chrono::steady_clock::now();
+        const double wall = std::chrono::duration<double, std::milli>(now - profileStart_).count();
+        profileStart_ = now;
         if (frames <= 0) return;
         char line[2000];
-        int used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
-        double total = 0;
-        for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
-            const std::uint64_t now = hp2::hp2ProfileTicks[0][i].load(std::memory_order_relaxed);
-            const double ms = static_cast<double>(now - profileLast_[i]) / 1000.0 / frames;
-            profileLast_[i] = now;
-            total += ms;
-            if (ms >= 0.05 && used > 0 && used < static_cast<int>(sizeof(line)))
-                used += std::snprintf(line + used, sizeof(line) - used, " %s=%.2f", hp2::kProfileSectionNames[i], ms);
+        int used = 0;
+        // Bucket 0: the presented captures' work; bucket 2 (profile.ms_s): superseded captures
+        // while the simulation catches up (NativeProfile.hpp), per frame of the window.
+        for (int bucket : {0, 2}) {
+            used = bucket == 0 ? std::snprintf(line, sizeof(line), "frames=%.0f wall=%.1f", frames, wall / frames)
+                               : std::snprintf(line, sizeof(line), "frames=%.0f", frames);
+            double total = 0;
+            for (int i = 0; i < hp2::kProfileSectionCount; ++i) {
+                const std::uint64_t now = hp2::hp2ProfileTicks[bucket][i].load(std::memory_order_relaxed);
+                const double ms = static_cast<double>(now - profileLast_[bucket][i]) / 1000.0 / frames;
+                profileLast_[bucket][i] = now;
+                total += ms;
+                if (ms >= 0.05 && used > 0 && used < static_cast<int>(sizeof(line)))
+                    used += std::snprintf(line + used, sizeof(line) - used, " %s=%.2f", hp2::kProfileSectionNames[i], ms);
+            }
+            if (used > 0 && used < static_cast<int>(sizeof(line)))
+                std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
+            if (bucket == 0 || total > 0) LogEvent(bucket ? "profile.ms_s" : "profile.ms", line);
         }
-        if (used > 0 && used < static_cast<int>(sizeof(line)))
-            std::snprintf(line + used, sizeof(line) - used, " total=%.1f", total);
-        LogEvent("profile.ms", line);
         used = std::snprintf(line, sizeof(line), "frames=%.0f", frames);
         for (int i = 0; i < hp2::kCountCount; ++i) {
             const std::uint64_t now = hp2::hp2ProfileCounts[i].load(std::memory_order_relaxed);
@@ -415,13 +452,16 @@ private:
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     bool menuInput_{};
     std::uint64_t frames_{};
-    std::uint64_t inputPolls_{};
     bool testHoldActive_{};
     std::uint16_t testHold_{};
     std::array<int, 4> testSticks_{{-1, -1, -1, -1}};
     char testHoldText_[160]{};
+    std::atomic<std::uint64_t> heldInput_{0};
+    std::atomic<bool> switchRunning_{true};
+    std::thread switchThread_; // after the members SwitchLoop uses: it starts when constructed
     std::uint64_t profileFrames_{};
-    std::uint64_t profileLast_[hp2::kProfileSectionCount]{};
+    std::chrono::steady_clock::time_point profileStart_{std::chrono::steady_clock::now()};
+    std::uint64_t profileLast_[hp2::kProfileBuckets][hp2::kProfileSectionCount]{};
     std::uint64_t countLast_[hp2::kCountCount]{};
 };
 
@@ -467,9 +507,14 @@ private:
         std::uint64_t lastFrames = 0;
         int still = 0;
         bool reported = false;
+        unsigned ticks = 0;
         while (running_) {
             sceKernelDelayThread(250000);
             if (g_log) g_log->Flush();
+            // Once a second, as every Vita game does while it plays: no automatic suspend
+            // during movies, attract scenes or races without input (the system otherwise
+            // suspends an app that sees no input for a while). The screen still dims as set.
+            if (++ticks % 4 == 0) sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
             const auto frames = g_frames.load(std::memory_order_relaxed);
             if (frames != lastFrames) {
                 if (reported) LogEvent("watchdog.resumed", "");
@@ -503,7 +548,7 @@ private:
                     const std::uint64_t now = hp2::hp2ProfileTicks[0][k].load(std::memory_order_relaxed);
                     const double ms = static_cast<double>(now - sections[k]) / 1000.0;
                     sections[k] = now;
-                    if (ms >= 5.0 && used >= 0 && used < static_cast<int>(sizeof(spent)))
+                    if (ms >= 1.0 && used >= 0 && used < static_cast<int>(sizeof(spent)))
                         used += std::snprintf(spent + used, sizeof(spent) - used, "%s%s=%.0f", used ? " " : "",
                             hp2::kProfileSectionNames[k], ms);
                 }
@@ -561,13 +606,6 @@ int main()
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     // No analog triggers: layouts E-H (accelerator on R2) are not offered; layout A is the default.
     joystickSetNativeTriggerLayouts(0);
-    int movieThreads = kMovieDecodeThreads;
-    if (std::FILE* file = std::fopen(kMovieThreadsFile, "r")) {
-        int value = 0;
-        if (std::fscanf(file, "%d", &value) == 1 && value >= 0 && value <= 3) movieThreads = value;
-        std::fclose(file);
-    }
-    hp2::movie::SetMovieDecodeThreads(movieThreads);
 
     sceIoMkdir(kDataDirectory, 0777);
     sceIoMkdir("ux0:data/nfshp2/save", 0777);
@@ -578,7 +616,30 @@ int main()
     auto watchdog = std::make_unique<Watchdog>();
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");
-    LogEvent("movie.decode_threads", std::to_string(movieThreads).c_str());
+    int movieThreads = kMovieDecodeThreads;
+    if (std::FILE* file = std::fopen(kMovieThreadsFile, "r")) {
+        int value = 0;
+        if (std::fscanf(file, "%d", &value) == 1 && value >= 0 && value <= 3) movieThreads = value;
+        std::fclose(file);
+    }
+    // The movie workers take cores 1 and 2 (the game thread's own mask is logged, unchanged).
+    const int mainDefaultMask = sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId());
+    hp2::movie::SetMovieDecodeThreads(movieThreads, [](std::int32_t index) {
+        const SceUID self = sceKernelGetThreadId();
+        const int defaultMask = sceKernelGetThreadCpuAffinityMask(self);
+        const int mask = index % 2 == 0 ? SCE_KERNEL_CPU_MASK_USER_1 : SCE_KERNEL_CPU_MASK_USER_2;
+        const int result = sceKernelChangeThreadCpuAffinityMask(self, mask);
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "index=%d default_mask=0x%x mask=0x%x result=0x%x",
+            static_cast<int>(index), defaultMask, mask, result);
+        LogEvent("movie.worker", detail);
+    });
+    {
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "count=%d main_default_mask=0x%x main_mask=0x%x", movieThreads,
+            mainDefaultMask, sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()));
+        LogEvent("movie.decode_threads", detail);
+    }
 
     int exitCode = 0;
     try {

@@ -104,7 +104,7 @@ public:
     }
     ~DecodeWorkers() { Resize(0); }
 
-    void Resize(std::int32_t count) {
+    void Resize(std::int32_t count, void (*onStart)(std::int32_t) = nullptr) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             quit_ = true;
@@ -113,7 +113,10 @@ public:
         for (auto& thread : threads_) thread.join();
         threads_.clear();
         quit_ = false;
-        for (std::int32_t i = 0; i < count; ++i) threads_.emplace_back([this] { Loop(); });
+        for (std::int32_t i = 0; i < count; ++i) threads_.emplace_back([this, onStart, i] {
+            if (onStart) onStart(i);
+            Loop();
+        });
         count_ = count;
     }
     std::int32_t Count() const noexcept { return count_; }
@@ -189,8 +192,8 @@ private:
 };
 } // namespace
 
-void SetMovieDecodeThreads(std::int32_t count) {
-    DecodeWorkers::Get().Resize(std::max<std::int32_t>(count, 0));
+void SetMovieDecodeThreads(std::int32_t count, void (*onStart)(std::int32_t index)) {
+    DecodeWorkers::Get().Resize(std::max<std::int32_t>(count, 0), onStart);
 }
 
 struct DCTImage::Storage {

@@ -37,8 +37,9 @@ extern DCTBlockState movieDctBlockState;
 
 // Native addition: how many extra threads decode MV3 frames with the calling thread (rows of
 // macroblocks and the RGBA conversion). Zero, the default, decodes on the caller alone. The
-// decoded bytes are the same for every count. Set it while no movie is decoding.
-void SetMovieDecodeThreads(std::int32_t count);
+// decoded bytes are the same for every count. Set it while no movie is decoding. onStart, if
+// given, runs first on each new thread with its index (0..count-1): CPU affinity and the like.
+void SetMovieDecodeThreads(std::int32_t count, void (*onStart)(std::int32_t index) = nullptr);
 
 extern std::array<std::uint32_t, 4> movieBlockCoefficientCounts;
 
