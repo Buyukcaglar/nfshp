@@ -34,6 +34,17 @@ if(PS3)
 else()
     set(CMAKE_CXX_EXTENSIONS OFF)
 endif()
+if(VITA)
+    # Code scheduled for the Vita's Cortex-A9 (VitaSDK's default tuning is generic ARMv7-A).
+    # Instruction choice and results are unchanged: VFPv3 has no fused multiply-add.
+    add_compile_options(-mtune=cortex-a9)
+    # Link-time optimization: small helpers inline across source files. No FP contraction
+    # anywhere then (as on the PS3), so inlined game code keeps separately rounded operations.
+    option(HP2_VITA_LTO "PS Vita: link-time optimization" OFF)
+    if(HP2_VITA_LTO)
+        add_compile_options(-ffp-contract=off)
+    endif()
+endif()
 
 if(MSVC)
     # C++ implementations behind the retained C ABI propagate exceptions.
@@ -419,6 +430,13 @@ if(VITA)
         -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
         # Threads created without attributes get a 1 MB stack (src/host/vita/vita_threads.c).
         -Wl,--wrap=pthread_create)
+    if(HP2_VITA_LTO)
+        set_property(TARGET NFSHP2Core NFSHP2Engine NFSHP2Vita PROPERTY INTERPROCEDURAL_OPTIMIZATION ON)
+        # The --wrap implementations stay ordinary objects.
+        set_source_files_properties(src/host/newlib_printf.c src/host/vita/vita_threads.c
+            PROPERTIES COMPILE_OPTIONS -fno-lto)
+        target_link_options(NFSHP2Vita PRIVATE -ffp-contract=off -mtune=cortex-a9)
+    endif()
     vita_create_self(eboot.bin NFSHP2Vita UNSAFE)
     # GXM shaders compiled on a real Vita (ux0:data/nfshp2/shaders) and copied into
     # the repository ship in the package, so the renderer also runs where the console's

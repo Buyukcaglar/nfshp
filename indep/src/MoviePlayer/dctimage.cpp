@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -84,6 +85,17 @@ void packPlaneTiles(std::uint8_t* output, const std::uint8_t* input,
     }
 }
 
+// Waits for pred under the lock; on the PS Vita in slices of 2 ms, since its pthread condition
+// variable can lose a wakeup (see NativeSceneWait in Ecstasy.hpp).
+template<class Predicate>
+void waitFor(std::condition_variable& condition, std::unique_lock<std::mutex>& lock, Predicate pred) {
+#if defined(__vita__)
+    while (!pred()) condition.wait_for(lock, std::chrono::milliseconds(2));
+#else
+    condition.wait(lock, pred);
+#endif
+}
+
 // Native addition (Vita): decode work spread over spare cores. A job is a number of rows; the
 // caller makes rows available in order (Publish) and takes part itself, so a row may run on any
 // thread, but only once every byte it reads has been produced. Rows write disjoint output.
@@ -149,7 +161,7 @@ public:
         Take(job);
         std::unique_lock<std::mutex> lock(mutex_);
         job_ = nullptr;
-        done_.wait(lock, [&] { return active_ == 0; });
+        waitFor(done_, lock, [&] { return active_ == 0; });
     }
 
 private:
@@ -159,7 +171,7 @@ private:
             if (row >= job.rows) return;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                ready_.wait(lock, [&] { return job.ready > row || job.stopped; });
+                waitFor(ready_, lock, [&] { return job.ready > row || job.stopped; });
                 if (job.ready <= row) return;
             }
             job.run(row);
@@ -169,7 +181,7 @@ private:
         std::uint64_t seen = 0;
         std::unique_lock<std::mutex> lock(mutex_);
         for (;;) {
-            work_.wait(lock, [&] { return quit_ || (job_ && generation_ != seen); });
+            waitFor(work_, lock, [&] { return quit_ || (job_ && generation_ != seen); });
             if (quit_) return;
             seen = generation_;
             auto& job = *job_;

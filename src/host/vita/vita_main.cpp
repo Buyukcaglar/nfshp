@@ -8,6 +8,7 @@
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NativeRenderSettings.hpp"
 #include "bsound/include/bSound.h"
 #include "bware/inc/bFile.hpp"
 #include "bware/inc/bWare.hpp"
@@ -70,6 +71,9 @@ constexpr const char* kTestHoldFile = "ux0:data/nfshp2/test_hold.txt";
 constexpr const char* kStallDumpFile = "ux0:data/nfshp2/stall_dump.txt";
 // Test switch: a number in movie_threads.txt replaces kMovieDecodeThreads (read at start).
 constexpr const char* kMovieThreadsFile = "ux0:data/nfshp2/movie_threads.txt";
+// Test switch, read at start: while serial_jobs.txt exists the scene jobs run on the game
+// thread alone (hp2::nativeSceneSerialJobs), for an A/B against the three cores.
+constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
 // Extra threads decoding movie frames with the game thread (rows of macroblocks, the RGBA
 // conversion): the intro's 512x256 frames take about 30 ms on one core, more than a frame
 // of a 30 frames-a-second movie. Same pixels for every count.
@@ -197,6 +201,13 @@ public:
         if (switchThread_.joinable()) switchThread_.join();
     }
     bool PollEvents() override { return true; }
+    // As on the PS3: race steps can take longer than 1/60 s here; at most 4 steps of debt are
+    // kept, so a slow stretch slows the game down instead of starving presentation (without it,
+    // the race showed no frame for 5 s and more while the steps caught up).
+    hp2::NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept override
+    {
+        return std::chrono::microseconds(66667);
+    }
     bool RuntimePublishesVideoBlanks() const noexcept override { return true; }
     void RecordSessionEvent(const char* event, const char* detail) noexcept override { LogEvent(event, detail); }
 
@@ -634,6 +645,14 @@ int main()
             static_cast<int>(index), defaultMask, mask, result);
         LogEvent("movie.worker", detail);
     });
+    {
+        struct stat st{};
+        hp2::nativeSceneSerialJobs.store(::stat(kSerialJobsFile, &st) == 0, std::memory_order_relaxed);
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), "reported=%u effective=%u serial=%d", std::thread::hardware_concurrency(),
+            hp2::NativeSceneEffectiveHardwareConcurrency(), hp2::nativeSceneSerialJobs.load() ? 1 : 0);
+        LogEvent("scene.jobs", detail);
+    }
     {
         char detail[96];
         std::snprintf(detail, sizeof(detail), "count=%d main_default_mask=0x%x main_mask=0x%x", movieThreads,

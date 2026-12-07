@@ -134,6 +134,10 @@ unsigned NativeSceneEffectiveHardwareConcurrency() noexcept
     // lv2 reports no processor count (hardware_concurrency() is 0); the Cell PPU
     // has two hardware threads. rsx_debug j: one (no scene jobs; an A/B).
     return nativeSceneSerialJobs.load(std::memory_order_relaxed) ? 1u:2u;
+#elif defined(__vita__)
+    // VitaSDK reports no processor count either; applications get three Cortex-A9 cores
+    // (the fourth belongs to the system). The same switch runs the jobs serially for an A/B.
+    return nativeSceneSerialJobs.load(std::memory_order_relaxed) ? 1u:3u;
 #elif defined(__linux__)
     // Test override, e.g. to reproduce a console's core count under an emulator.
     if(const char* forced=std::getenv("HP2_CPU_COUNT")) {

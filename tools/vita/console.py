@@ -36,7 +36,7 @@ BUILD = os.environ.get('HP2_VITA_BUILD', os.path.join(ROOT, 'build', 'vita', 'cm
 RUNS = os.path.join(ROOT, 'build', 'vita', 'runs')
 ELFS = os.path.join(ROOT, 'build', 'vita', 'elf')
 SWITCHES = {'autopilot': 'autopilot.txt', 'race_seed': 'race_seed.txt', 'test_hold': 'test_hold.txt',
-            'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt'}
+            'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt', 'serial_jobs': 'serial_jobs.txt'}
 
 
 def agent():

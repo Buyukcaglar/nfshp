@@ -1524,6 +1524,7 @@ void graphicsNotifyPresentationComplete() noexcept;
 #include <cfenv>
 #endif
 #include <cmath>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -1687,6 +1688,20 @@ inline void hp2NoteStack(const void* frame) noexcept {
 #define HP2_RENDER_DETAIL(n) ((void)0)
 #endif
 
+// Waits for pred under the lock. On the PS Vita, in slices of 2 ms: VitaSDK's pthread condition
+// variable (pthreads-embedded) can lose a wakeup, and this pool, run hundreds of times a frame,
+// then hung within seconds of a race (2026-12-07: the game thread waiting for the job's end, both
+// workers asleep with a new job posted). A lost wakeup now costs at most one slice.
+template<class Predicate>
+inline void NativeSceneWait(std::condition_variable& condition,std::unique_lock<std::mutex>& guard,Predicate pred)
+{
+#if defined(__vita__)
+    while(!pred())condition.wait_for(guard,std::chrono::milliseconds(2));
+#else
+    condition.wait(guard,pred);
+#endif
+}
+
 class NativeSceneWorkerPool final {
 public:
     NativeSceneWorkerPool()=default;
@@ -1740,7 +1755,7 @@ public:
         std::exception_ptr failure;
         {
             std::unique_lock<std::mutex> guard(mutex_);
-            completed_.wait(guard,[this] {return remaining_==0;});
+            NativeSceneWait(completed_,guard,[this] {return remaining_==0;});
             failure=failure_;
             function_=nullptr;
             context_=nullptr;
@@ -1785,7 +1800,7 @@ private:
             bool assigned=false;
             {
                 std::unique_lock<std::mutex> guard(mutex_);
-                wake_.wait(guard,[this,&seen] {return stopping_ || generation_!=seen;});
+                NativeSceneWait(wake_,guard,[this,&seen] {return stopping_ || generation_!=seen;});
                 if(stopping_)return;
                 seen=generation_;
                 assigned=slot<active_;

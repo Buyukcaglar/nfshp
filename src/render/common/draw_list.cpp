@@ -1533,7 +1533,7 @@ void DrawListBuilder::WorkerLoop()
 {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
-        wake_.wait(lock, [this] { return stop_ || job_.pending; });
+        hp2::NativeSceneWait(wake_, lock, [this] { return stop_ || job_.pending; });
         if (stop_) return;
         const auto job = job_;
         lock.unlock();
@@ -1769,7 +1769,7 @@ std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawLis
     {
         HP2_PROFILE(hp2::kProfileDrawListWait);
         std::unique_lock<std::mutex> lock(mutex_);
-        done_.wait(lock, [this] { return !job_.pending; });
+        hp2::NativeSceneWait(done_, lock, [this] { return !job_.pending; });
         if (!failure) failure = workerFailure_;
     }
     {
