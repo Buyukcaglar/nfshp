@@ -1530,6 +1530,12 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   seed with and without: all 94 sim.check points (loops 0-2580) agree, but fx_sim and the
   frame rate did not improve (7.90 against 7.97 fps); the gather and hand-off cost what the
   second core saves at about 1,700 particles.
+- **Section timing off by default on the Vita** (544fb1f): the profile scopes read a 0.7 us
+  clock and cost about 7 ms of a race frame (seeded race, first 30 s: 112.9 ms compiled out,
+  120.3 ms on, 115.6 ms with the new flag off). `profile.txt` turns them on; race.py sets it
+  unless `--no-profile`. Compare frame times with `--no-profile` (gxm.stats avg_frame_ms).
+- **Headless callgrind again (7 Dec):** the attract cycle spends its window in menus (flailer
+  text), never long in a race, so it cannot rank simulation costs either.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
