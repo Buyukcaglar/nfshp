@@ -1478,11 +1478,19 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
     retirement), model_vis 13, model_cap 11, superseded captures 30 (capture 8, envmap 7,
     scn_walk 5), steps about 15.
   - On the render thread: build 15-19, submit 26-36 ms (about 4000 draws).
+- **Release build.** `build_vita.ps1 -Release` builds O3 + LTO (`build/vita/cmake-fast`,
+  `NFSHP2Vita-release.vpk`).
+  - Race: 8.4 against 7.3 fps for the default build (119 against 136 ms a frame).
+  - sim.check hashes agree through loop 2640.
+  - Its link takes about 25 minutes, so day-to-day builds stay on the default.
+- **Texture decode, second step.** Preconverted texel addresses are tabled per row (b935a26).
+  - Against the original decoder: 3271 decodes (625 preconverted levels), 0 differences.
+  - Load time on the Vita: a 512x512 4-bit texture 124 -> 45 ms, 512x1024 246 -> 91 ms.
 - **Next:**
-  - the LTO/O3 build (`HP2_VITA_LTO`) A/B;
-  - the model visibility and capture hot spots;
-  - superseded captures;
-  - fewer GXM calls per draw.
+  - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
+    on the Vita asked of VitaWorks);
+  - then the model visibility and capture hot spots, superseded captures, and fewer GXM
+    calls per draw.
 
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
