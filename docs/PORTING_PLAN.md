@@ -1525,6 +1525,11 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   + copy + texture resolve 2.5 ms, about 21 ms of each frame on the game thread. The build
   already uses a worker (two cores); overlapping it with the next tick would need copies of
   the borrowed objects (see the PS3 note, 1 Dec).
+- **Particle step on the job threads: tried, reverted (7 Dec).** A Vita stepper handed ranges of
+  the gathered particles to the engine's own step (`help`) on the scene job threads. Same
+  seed with and without: all 94 sim.check points (loops 0-2580) agree, but fx_sim and the
+  frame rate did not improve (7.90 against 7.97 fps); the gather and hand-off cost what the
+  second core saves at about 1,700 particles.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
