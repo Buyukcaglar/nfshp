@@ -1486,6 +1486,10 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
 - **Texture decode, second step.** Preconverted texel addresses are tabled per row (b935a26).
   - Against the original decoder: 3271 decodes (625 preconverted levels), 0 differences.
   - Load time on the Vita: a 512x512 4-bit texture 124 -> 45 ms, 512x1024 246 -> 91 ms.
+- **Clock cost on the Vita** (startup probe, 7 Dec): `sceKernelGetProcessTimeWide` 0.7 µs a
+  read, `std::chrono::steady_clock::now` 6.4 µs. The profile scopes use the former; the
+  frame timing and a few dozen per-frame measurements use the latter (well under 1 ms a frame,
+  so not yet worth a clock of our own).
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
