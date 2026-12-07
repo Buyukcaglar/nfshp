@@ -32,10 +32,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
 #include <deque>
+#include <exception>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -617,6 +621,24 @@ struct GxmDevice::Impl {
     bool EnsureOffscreen(int id, int width, int height);
     void WaitForSlot(unsigned slot);
     void Render(EcstasyFrame& frame);
+
+    // Render thread, as on the PS3: the game thread hands each frame over (Submit) and waits
+    // only until Render has retired it (frame.Complete(), once the geometry is copied, the
+    // residents uploaded and the textures resolved); building the GXM commands and queueing
+    // the flip then overlap the game's next update and capture. Everything after retirement
+    // uses only the device's and the builder's own data. threaded false keeps the serial path.
+    bool threaded{true};
+    std::thread renderThread;
+    std::mutex renderMutex;
+    std::condition_variable renderWake, renderDone;
+    EcstasyFrame* pendingFrame{};
+    bool renderBusy{}, frameRetired{}, renderStop{};
+    std::exception_ptr renderFailure;
+    void RenderLoop();
+    void Submit(EcstasyFrame& frame);   // game thread
+    void WaitIdle();                    // game thread: the previous frame fully submitted
+    void SignalRetired();               // render thread, right after frame.Complete()
+    void StopRenderThread() noexcept;
 };
 
 void GxmDevice::Impl::Initialize()
@@ -1364,6 +1386,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     const auto resolved = Clock::now();
     frame.MarkSubmitted();
     frame.Complete();
+    SignalRetired(); // the game thread goes on with the next frame
     const auto uploaded = Clock::now();
 
     // State already set in the current scene: each piece is set only when it changes.
@@ -1736,16 +1759,106 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
 
 GxmDevice::GxmDevice(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-GxmDevice::~GxmDevice()
+void GxmDevice::Impl::RenderLoop()
 {
-    if (impl_) impl_->Shutdown();
+    std::unique_lock<std::mutex> lock(renderMutex);
+    for (;;) {
+        hp2::NativeSceneWait(renderWake, lock, [&] { return pendingFrame || renderStop; });
+        if (!pendingFrame) return;
+        auto* frame = pendingFrame;
+        pendingFrame = nullptr;
+        lock.unlock();
+        std::exception_ptr failure;
+        try {
+            Render(*frame);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        lock.lock();
+        if (failure) renderFailure = failure;
+        frameRetired = true; // also when Render failed before retiring: the caller rethrows
+        renderBusy = false;
+        renderDone.notify_all();
+    }
 }
 
-std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log, bool residentStrips)
+void GxmDevice::Impl::SignalRetired()
+{
+    if (!threaded) return;
+    std::lock_guard<std::mutex> lock(renderMutex);
+    frameRetired = true;
+    renderDone.notify_all();
+}
+
+void GxmDevice::Impl::WaitIdle()
+{
+    if (!threaded) return;
+    std::unique_lock<std::mutex> lock(renderMutex);
+    hp2::NativeSceneWait(renderDone, lock, [&] { return !renderBusy; });
+    if (renderFailure) {
+        auto failure = renderFailure;
+        renderFailure = nullptr;
+        std::rethrow_exception(failure);
+    }
+}
+
+void GxmDevice::Impl::Submit(EcstasyFrame& frame)
+{
+    if (!threaded) {
+        Render(frame);
+        return;
+    }
+    WaitIdle(); // the builder, the geometry slots and the GXM context serve one frame at a time
+    if (!renderThread.joinable()) {
+        try {
+            renderThread = std::thread([this] { RenderLoop(); });
+        } catch (const std::exception&) {
+            log("gxm.render_thread", "cannot create the render thread; rendering on the game thread");
+            threaded = false;
+            Render(frame);
+            return;
+        }
+        log("gxm.render_thread", "started");
+    }
+    std::unique_lock<std::mutex> lock(renderMutex);
+    pendingFrame = &frame;
+    renderBusy = true;
+    frameRetired = false;
+    renderWake.notify_one();
+    hp2::NativeSceneWait(renderDone, lock, [&] { return frameRetired; });
+    if (!renderBusy && renderFailure) { // failed before retiring the frame
+        auto failure = renderFailure;
+        renderFailure = nullptr;
+        std::rethrow_exception(failure);
+    }
+}
+
+void GxmDevice::Impl::StopRenderThread() noexcept
+{
+    if (!renderThread.joinable()) return;
+    {
+        std::unique_lock<std::mutex> lock(renderMutex);
+        hp2::NativeSceneWait(renderDone, lock, [&] { return !renderBusy; });
+        renderStop = true;
+        renderWake.notify_one();
+    }
+    renderThread.join();
+}
+
+GxmDevice::~GxmDevice()
+{
+    if (impl_) {
+        impl_->StopRenderThread();
+        impl_->Shutdown();
+    }
+}
+
+std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log, bool residentStrips, bool threaded)
 {
     auto impl = std::make_unique<Impl>();
     impl->log = log;
     impl->residentStrips = residentStrips;
+    impl->threaded = threaded;
     try {
         impl->Initialize();
     } catch (const std::exception& error) {
@@ -1756,7 +1869,7 @@ std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log, bool residentStrip
     return std::unique_ptr<GxmDevice>(new GxmDevice(std::move(impl)));
 }
 
-void GxmDevice::Render(EcstasyFrame& frame) { impl_->Render(frame); }
+void GxmDevice::Render(EcstasyFrame& frame) { impl_->Submit(frame); }
 
 } // namespace gxm
 } // namespace render

@@ -77,6 +77,9 @@ constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
 // Test switch, read at start: while cpu_strips.txt exists, solid strips stay on the CPU path
 // instead of the resident one (GxmDevice::Create), for an A/B.
 constexpr const char* kCpuStripsFile = "ux0:data/nfshp2/cpu_strips.txt";
+// Test switch, read at start: while serial_render.txt exists, the GXM commands are built on
+// the game thread (no render thread), for an A/B.
+constexpr const char* kSerialRenderFile = "ux0:data/nfshp2/serial_render.txt";
 // Extra threads decoding movie frames with the game thread (rows of macroblocks, the RGBA
 // conversion): the intro's 512x256 frames take about 30 ms on one core, more than a frame
 // of a 30 frames-a-second movie. Same pixels for every count.
@@ -675,7 +678,9 @@ int main()
 
         VitaHost host;
         struct stat cpuStrips{};
-        host.AttachRenderer(hp2::render::gxm::GxmDevice::Create(SessionSink, ::stat(kCpuStripsFile, &cpuStrips) != 0));
+        struct stat serialRender{};
+        host.AttachRenderer(hp2::render::gxm::GxmDevice::Create(SessionSink, ::stat(kCpuStripsFile, &cpuStrips) != 0,
+            ::stat(kSerialRenderFile, &serialRender) != 0));
         LogMemory("renderer");
         hp2::ApplicationRuntime application(*files, host, std::filesystem::path(kDataDirectory) / "save");
         LogEvent("startup.phase", "initialize_application");

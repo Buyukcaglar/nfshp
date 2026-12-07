@@ -25,13 +25,16 @@ public:
     // the host then keeps running without a picture.
     // residentStrips: solid strips are uploaded once and transformed and lit by a vertex
     // program (the PS3's path); false keeps every strip on the CPU path (an A/B).
-    static std::unique_ptr<GxmDevice> Create(LogFunction log, bool residentStrips = true);
+    // threaded: the GXM commands of a frame are built on a render thread after the frame is
+    // retired, overlapping the game's next frame (the PS3's design); false renders serially.
+    static std::unique_ptr<GxmDevice> Create(LogFunction log, bool residentStrips = true, bool threaded = true);
     ~GxmDevice();
     GxmDevice(const GxmDevice&) = delete;
     GxmDevice& operator=(const GxmDevice&) = delete;
 
-    // Draws and presents one frame. Retires the frame (MarkSubmitted + Complete)
-    // once its geometry and textures are copied to GPU memory. Paced to vblank.
+    // Draws and presents one frame. Returns once the frame is retired (MarkSubmitted +
+    // Complete: its geometry and textures copied to GPU memory); with the render thread the
+    // rest of the frame's GPU work is queued while the caller goes on. Paced to vblank.
     void Render(EcstasyFrame& frame);
 
     struct Impl;
