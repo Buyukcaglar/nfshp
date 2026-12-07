@@ -1559,6 +1559,14 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   frame (1,200-2,900 per 10 s); the caller waits 145-300 ms per 10 s for the workers after
   its own share, about 90 us a run and 2-3 ms a frame. One wait in 40 s needed a 2 ms slice:
   lost wakeups are rare. The pool's hand-off is not where the frame goes.
+- **Callgrind of the seeded race (8 Dec, 140bf5b):** the headless host walks the menus by
+  application state (`HP2_MENU_STEPS="Start,Start,Cross,Cross,Cross*"`, as race.py) into the
+  same quick race as the Vita (same sim.check hashes). 15 min of instrumented race (x64,
+  virtual clock, one step a frame), instructions inclusive: EcstasyDisplayFrame 68 %, scenery
+  33 %, strip visibility 20 % (bounds tests 19 %, nearly all per-strip tests of models across
+  the view's edge), cars 11 %, CaptureStrip 11 %, worldDoTimestep 12 %, particle drawing 7 %
+  (RenderWorldParticles 5 % exclusive), Seal and AttachSolidPolys 7-9 %, collision 3 %.
+  No single hot spot; the frame is spread over visibility, capture and ordering.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
