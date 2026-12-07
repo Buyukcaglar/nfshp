@@ -3845,7 +3845,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
         // CompleteSubmissions must not erase newly generated clipped text.
         scene.frontendFrame->Clear();
     }
-    HP2_STAGE(404);
+    HP2_STAGE(404);HP2_STAGE_DETAIL(4200);
     render.BeginFrame(*scene.ui.resources,scene.ui.language,
         static_cast<float>(scene.clock->realTimer)*0.0002500000118743628f);
     HP2_STAGE(405);
@@ -4079,6 +4079,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
             // and calls Player::RenderTrackMap181C08 for every live Player.
             // TrackMap's native immediate polygons use the same layer transport;
             // flush those newly submitted polygons before retiring this frame.
+            HP2_STAGE(453);
             if(auto* players=scene.track ? scene.track->Players():nullptr) {
                 Require(players->count>=0 && players->count<=2,"TrackMap player count is outside the original table");
                 for(std::int32_t index=0;index<players->count;++index) {

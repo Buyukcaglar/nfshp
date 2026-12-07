@@ -1737,6 +1737,7 @@ void FlailerStripPool::Discard(FlailerObjectChunk& object)
 
 void FlailerStripPool::Release(FlailerStrip* strip)
 {
+    HP2_STAGE_DETAIL_SCOPE(4206);
     const auto found=std::find_if(strips_.begin(),strips_.end(),
         [strip](const auto& owned){return owned.get()==strip;});
     Require(found!=strips_.end(),"Flailer strip cache owner is absent");
@@ -2038,6 +2039,7 @@ void FlailerRenderManager::AddFlailerStrip(FlailerObjectChunk& object)
     Require(depth>=0 && static_cast<std::size_t>(depth)<layers.size(),
         "Flailer strip depth is outside the original29 layers");
     auto& destination=layers[static_cast<std::size_t>(depth)];
+    HP2_STAGE_DETAIL_SCOPE(4207);
     std::vector<FlailerStrip*>* source=nullptr;
     std::size_t sourceIndex=0;
     for (auto& layer:layers) {
@@ -2295,6 +2297,7 @@ void FlailerRenderManager::BeginFrame(FlailerResources& resources,const Language
 std::int32_t FlailerRenderManager::RenderObjectList(FlailerResources& resources,
     FlailerObjectChunk& root,const LanguageManager* language,float textureTime)
 {
+    HP2_STAGE_DETAIL(4201);
     bool changed;
     do {
         changed=false;
@@ -2328,6 +2331,7 @@ std::int32_t FlailerRenderManager::RenderObjectList(FlailerResources& resources,
         if (object->visible!=1)continue;
         ++count;
         if (object->kind==1) {
+            HP2_STAGE_DETAIL(4202);
             auto& text=static_cast<FlailerTextChunk&>(*object);
             auto* clip=text.clipObjectKey && (text.formatOptions&0x10u) ? find(text.clipObjectKey):nullptr;
             if (clip) {
@@ -2338,6 +2342,7 @@ std::int32_t FlailerRenderManager::RenderObjectList(FlailerResources& resources,
                 RenderFlailerText(resources,text,language,minimum,maximum,1.0f);
             } else RenderFlailerText(resources,text,language,nullptr,nullptr,1.0f);
         } else if (object->kind==2) {
+            HP2_STAGE_DETAIL(4203);
             auto& bitmap=static_cast<FlailerBitmapChunk&>(*object);
             if (auto* clip=bitmap.clipObjectKey ? find(bitmap.clipObjectKey):nullptr) {
                 float left,top;resources.GetTopLeft(*clip,left,top,language);

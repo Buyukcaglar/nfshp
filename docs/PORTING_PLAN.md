@@ -1545,6 +1545,16 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   in all (col_movers 3-4 %, col_capture 2 %, col_find 1.4-2 %), fx_sim 1-4 %.
 - **Headless callgrind again (7 Dec):** the attract cycle spends its window in menus (flailer
   text), never long in a race, so it cannot rank simulation costs either.
+- **Capture by stage and the HUD (8 Dec, races at 23:29-00:20Z):** the sampler counts the
+  capture section's samples by stage (9000000+stage) and splits the UI frame start, the HUD
+  layers and the track map (details 42xx at stages 404/417/450/451/453; the track map is now
+  stage 453, it ran under 452 before). Race: UI frame start 1.5-1.8 % of the game thread (text
+  0.8-1.0), HUD layers 1.2-1.4, track map 1.3 (its markers 1.0). The UI is about 4 % in all,
+  with no single hot spot.
+- **Scenery capture thresholds (8 Dec, no gain, reverted):** same-solid runs of scenery
+  draws go to the job workers from 64 draws and 1024 strips. Lowered to 16/256 and 8/128
+  (32 to 4-8 draws a worker): 120.2 and 119.2 ms against 120.6 ms a frame, the same sim.check
+  hashes. Runs that short do not pay for the hand-off.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);

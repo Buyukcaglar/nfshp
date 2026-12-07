@@ -1,5 +1,6 @@
 #include "indep/inc/TrackMap.hpp"
 #include "indep/inc/FlailerDB.hpp"
+#include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/Player.hpp"
 #include "indep/inc/Pursuit.hpp"
 #include "indep/inc/Race.hpp"
@@ -235,6 +236,7 @@ void TrackMap::DrawMarker(const float position[3],const TrackMapPoint& center,st
     const EditorMarkerTexture* texture,float width,float height,std::uint16_t rotation)
 {
     const auto& mode=CurrentMode();if (!mode.mapEnabled)return;
+    HP2_STAGE_DETAIL(4212);
     const auto uv=GetCarUVPosition(position);float rawBounds[4][2];
     for (std::size_t i=0;i<4;++i) {rawBounds[i][0]=bounds[i][0];rawBounds[i][1]=bounds[i][1];}
     if (!pursuitPointInPolygon(uv.data(),rawBounds,4))return;
@@ -252,6 +254,7 @@ void TrackMap::DrawMarker(const float position[3],const TrackMapPoint& center,st
 void TrackMap::ClipPolygon(const frontend::FlailerPoly& polygon,const EditorMarkerTexture* texture,std::int32_t depth)
 {
     const auto& mode=CurrentMode();const float halfX=mode.clipWidth*0.5f,halfY=mode.clipHeight*0.5f;
+    HP2_STAGE_DETAIL(4215);
     const TrackMapQuad clip{{{mode.clipX-halfX,mode.clipY-halfY},{mode.clipX+halfX,mode.clipY-halfY},
         {mode.clipX+halfX,mode.clipY+halfY},{mode.clipX-halfX,mode.clipY+halfY}}};
     std::vector<frontend::FlailerPolyVertex> input(polygon.vertices.begin(),polygon.vertices.end()),output;
@@ -297,6 +300,7 @@ void TrackMap::ClipPolygon(const frontend::FlailerPoly& polygon,const EditorMark
         if (y<best || (std::fabs(y-best)<=0.0010000000474974513f &&
             input[i].position[0]<input[anchor].position[0]))anchor=i;
     }
+    HP2_STAGE_DETAIL(4216);
     for (std::size_t first=1;first<input.size()-1;) {
         auto rendered=MakePolygon();rendered.rasterState[2]=1;
         std::size_t last=first;
@@ -318,6 +322,7 @@ void TrackMap::Render()
     auto* services=registry?registry->services:nullptr;
     auto* race=services?services->race:nullptr;
     if (!valid_)return;
+    HP2_STAGE_DETAIL(4210);
     Require(world && race,"TrackMap render has no actual World/Race owners");
     const bool followedCamera=CurrentMode().followCamera;
     target_=nullptr;activeMode_=configuredMode_;
@@ -336,7 +341,9 @@ void TrackMap::Render()
     if (!CurrentMode().mapEnabled)return;
     std::uint16_t angle{};if (!GetAngle(angle))return;
     DrawOverOrUnderLay(background_,15);
+    HP2_STAGE_DETAIL(4211);
     TrackMapPoint center{};TrackMapQuad bounds{};DrawMap(center,bounds,angle);
+    HP2_STAGE_DETAIL(4212);
     const auto& mode=CurrentMode();
     float start[3]{race->startPosition[0],race->startPosition[1],0};
     DrawMarker(start,center,angle,bounds,markerColors[6],13,startLine_,mode.markerWidth,mode.markerHeight,
@@ -398,6 +405,8 @@ void TrackMap::Render()
         if (MarkerVisible(first->car))drawCar(first->car,playerColor(*first->car,0),firstDepth,true);
         if (MarkerVisible(second->car))drawCar(second->car,playerColor(*second->car,1),secondDepth,true);
     }
+    HP2_STAGE_DETAIL(4213);
     DrawOverOrUnderLay(frame_,0);
+    HP2_STAGE_DETAIL(4214);
 }
 }

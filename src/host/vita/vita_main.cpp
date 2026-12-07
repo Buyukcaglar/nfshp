@@ -582,7 +582,10 @@ private:
             sceKernelDelayThread(997);
             const int stage = hp2::hp2MainStage.load(std::memory_order_relaxed);
             const int detail = hp2::hp2StageDetail.load(std::memory_order_relaxed);
-            ++game[stage == 408 && detail >= 4100 && detail < 4200 ? 408 * 10000 + detail : stage];
+            // Stage details: 41xx scenery (stage 408), 42xx UI and track map (404, 417, 450, 451, 453).
+            const bool detailed = (stage == 408 && detail >= 4100 && detail < 4200) ||
+                ((stage == 404 || stage == 417 || stage == 450 || stage == 451 || stage == 453) && detail >= 4200 && detail < 4300);
+            ++game[detailed ? stage * 10000 + detail : stage];
             ++render[hp2::hp2RenderDetail.load(std::memory_order_relaxed)];
             const int sampledSection = hp2::hp2SampledSection.load(std::memory_order_relaxed);
             ++section[sampledSection];

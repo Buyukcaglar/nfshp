@@ -1687,10 +1687,19 @@ inline void hp2NoteStack(const void* frame) noexcept {
 #define HP2_STAGE(n) (::hp2::hp2MainStage.store((n),std::memory_order_relaxed),::hp2::hp2NoteStack(__builtin_frame_address(0)))
 #define HP2_STAGE_DETAIL(n) ::hp2::hp2StageDetail.store((n),std::memory_order_relaxed)
 #define HP2_RENDER_DETAIL(n) ::hp2::hp2RenderDetail.store((n),std::memory_order_relaxed)
+// A detail mark for one block, restoring the caller's detail when the block ends.
+struct Hp2StageDetailScope {
+    int previous;
+    explicit Hp2StageDetailScope(int detail) noexcept : previous(hp2StageDetail.load(std::memory_order_relaxed))
+    { hp2StageDetail.store(detail,std::memory_order_relaxed); }
+    ~Hp2StageDetailScope() { hp2StageDetail.store(previous,std::memory_order_relaxed); }
+};
+#define HP2_STAGE_DETAIL_SCOPE(n) const ::hp2::Hp2StageDetailScope hp2DetailScope_{(n)}
 #else
 #define HP2_STAGE(n) ((void)0)
 #define HP2_STAGE_DETAIL(n) ((void)0)
 #define HP2_RENDER_DETAIL(n) ((void)0)
+#define HP2_STAGE_DETAIL_SCOPE(n) ((void)0)
 #endif
 
 // Waits for pred under the lock. On the PS Vita, in slices of 2 ms: VitaSDK's pthread condition
