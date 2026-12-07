@@ -600,7 +600,10 @@ struct GxmDevice::Impl {
     std::uint32_t scenesThisPeriod{}, fogSplitsThisPeriod{}, waitsThisPeriod{}, offscreenThisPeriod{};
     double buildMs{}, uploadMs{}, drawMs{}, frameMs{}, waitMs{};
     // The upload phase's parts: residents, geometry copy, texture resolve, frame retirement.
-    double prepareMs{}, copyMs{}, resolveMs{}, retireMs{};
+    double prepareMs{}, copyMs{}, resolveMs{}, retireMs{}, releaseMs{};
+    // The frame's commands, posed strips and world polygons, handed over at retirement and
+    // destroyed after the flip, while the game thread goes on (as the PS3 renderer does).
+    EcstasyFrame::RetiredStorage retiredFrame;
     unsigned periodFrames{};
     unsigned slowUploadsLogged{}, reuploadsLogged{};
     std::uint32_t resolveCallsThisPeriod{};
@@ -1303,6 +1306,7 @@ bool GxmDevice::Impl::EnsureOffscreen(int id, int targetWidth, int targetHeight)
 void GxmDevice::Impl::Render(EcstasyFrame& frame)
 {
     using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
     const auto start = Clock::now();
     ++frameNumber;
     const unsigned slot = static_cast<unsigned>(frameNumber % kFramesInFlight);
@@ -1385,7 +1389,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     }
     const auto resolved = Clock::now();
     frame.MarkSubmitted();
-    frame.Complete();
+    frame.Complete(&retiredFrame);
     SignalRetired(); // the game thread goes on with the next frame
     const auto uploaded = Clock::now();
 
@@ -1707,9 +1711,11 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     sceGxmDisplayQueueAddEntry(displaySync[frontBuffer], displaySync[backBuffer], &data);
     frontBuffer = backBuffer;
     backBuffer = (backBuffer + 1) % kBufferCount;
+    const auto flipped = Clock::now();
+    retiredFrame.Release();
     const auto end = Clock::now();
+    releaseMs += ms(end - flipped);
 
-    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
     waitMs += ms(waited - start);
     buildMs += ms(built - waited);
     uploadMs += ms(uploaded - built);
@@ -1732,7 +1738,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             "frames=%llu period=%u avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u scenes=%u fog_splits=%u offscreen=%u gpu_waits=%u skipped_passes=%u skipped_targets=%u "
             "skipped_samples=%u skipped_blends=%u overflow=%u textures=%u pool_used_kb=%u uploads=%u evictions=%u "
-            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f bounds_checks=%u bounds_mismatches=%u",
+            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f release_ms=%.2f bounds_checks=%u bounds_mismatches=%u",
             static_cast<unsigned long long>(frameNumber), periodFrames, frameMs / n, waitMs / n, buildMs / n, uploadMs / n,
             drawMs / n, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
             waitsThisPeriod, s.skippedPasses, s.skippedTargets, skippedSamples, skippedBlends, overflow,
@@ -1740,13 +1746,13 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             (paletteStart + paletteCount * 1024u) / 1024u, residentDrawsThisPeriod, residentUploadsThisPeriod,
             residentResets, (residentVertices * kResidentStride + residentIndices * 4u) / 1024u, static_cast<unsigned>(hashedThisPeriod / n),
             static_cast<unsigned>(hashedBytesThisPeriod / n / 1024.0), prepareMs / n, copyMs / n, resolveMs / n,
-            retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n,
+            retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n, releaseMs / n,
             static_cast<unsigned>(hp2::ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed)),
             static_cast<unsigned>(hp2::ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed)));
         decodeTimeMs = 0;
         resolveCallsThisPeriod = 0;
         uploadTimeMs = 0;
-        prepareMs = copyMs = resolveMs = retireMs = 0;
+        prepareMs = copyMs = resolveMs = retireMs = releaseMs = 0;
         periodFrames = 0;
         periodStart = end;
         hashedThisPeriod = 0;
