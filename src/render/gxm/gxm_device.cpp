@@ -659,26 +659,33 @@ void GxmDevice::Impl::Initialize()
     for (unsigned i = 0; i < kFramesInFlight; ++i) notifications[i] = 0;
 
     const unsigned rw = SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE;
-    vdmRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
+    // Rings four times the defaults: a race frame reserves a vertex uniform block (about
+    // 500 bytes) for most of its ~4000 draws, which filled the default 2 MB vertex ring once a
+    // frame; libgxm then waits inside the draw calls for the GPU to free space.
+    constexpr unsigned kVdmRing = 4 * SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
+    constexpr unsigned kVertexRing = 4 * SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE;
+    constexpr unsigned kFragmentRing = 4 * SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE;
+    constexpr unsigned kFragmentUsseRing = 4 * SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE;
+    vdmRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kVdmRing,
         SCE_GXM_MEMORY_ATTRIB_READ, "gxm_vdm");
-    vertexRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE,
+    vertexRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kVertexRing,
         SCE_GXM_MEMORY_ATTRIB_READ, "gxm_vertex_ring");
-    fragmentRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE,
+    fragmentRing = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, kFragmentRing,
         SCE_GXM_MEMORY_ATTRIB_READ, "gxm_fragment_ring");
-    fragmentUsseRing = AllocateUsse(SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE, true, fragmentUsseRingOffset);
+    fragmentUsseRing = AllocateUsse(kFragmentUsseRing, true, fragmentUsseRingOffset);
 
     contextHost = std::malloc(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE);
     SceGxmContextParams contextParams{};
     contextParams.hostMem = contextHost;
     contextParams.hostMemSize = SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE;
     contextParams.vdmRingBufferMem = vdmRing.base;
-    contextParams.vdmRingBufferMemSize = SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE;
+    contextParams.vdmRingBufferMemSize = kVdmRing;
     contextParams.vertexRingBufferMem = vertexRing.base;
-    contextParams.vertexRingBufferMemSize = SCE_GXM_DEFAULT_VERTEX_RING_BUFFER_SIZE;
+    contextParams.vertexRingBufferMemSize = kVertexRing;
     contextParams.fragmentRingBufferMem = fragmentRing.base;
-    contextParams.fragmentRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE;
+    contextParams.fragmentRingBufferMemSize = kFragmentRing;
     contextParams.fragmentUsseRingBufferMem = fragmentUsseRing.base;
-    contextParams.fragmentUsseRingBufferMemSize = SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE;
+    contextParams.fragmentUsseRingBufferMemSize = kFragmentUsseRing;
     contextParams.fragmentUsseRingBufferOffset = fragmentUsseRingOffset;
     if (sceGxmCreateContext(&contextParams, &context) < 0) throw std::runtime_error("sceGxmCreateContext failed");
 
@@ -1310,6 +1317,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     const auto start = Clock::now();
     ++frameNumber;
     const unsigned slot = static_cast<unsigned>(frameNumber % kFramesInFlight);
+    HP2_RENDER_DETAIL(1200); // waiting for the slot's previous frame, retiring its releases
     WaitForSlot(slot);
     RetireReleases();
     const auto waited = Clock::now();
@@ -1330,11 +1338,14 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             if (target && target->id >= 7 && target->id <= 14 && !options.targetSize[target->id][0] &&
                 EnsureOffscreen(target->id, target->width, target->height))
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
+    HP2_RENDER_DETAIL(1201); // the draw list (its own marks 11xx)
     builder.Build(frame, options);
     const auto built = Clock::now();
+    HP2_RENDER_DETAIL(1202); // resident strips prepared
     if (options.residentSolidStrips) PrepareResidents(builder.Residents(), builder.MissingResidents());
     const auto prepared = Clock::now();
 
+    HP2_RENDER_DETAIL(1203); // geometry copied
     const auto& vertices = builder.Vertices();
     const auto& indices = builder.Indices();
     const auto& batches = builder.Batches();
@@ -1367,6 +1378,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     const auto* indexBase = reinterpret_cast<const std::uint32_t*>(slotBase + indexStart);
     const auto copied = Clock::now();
 
+    HP2_RENDER_DETAIL(1204); // textures resolved (decode and upload included)
     // Resolve every texture while the frame still lends its bytes, and note the passes used.
     std::vector<SceGxmTexture*> batchTextures(batches.size(), nullptr);
     std::array<bool, 15> passUsed{};
@@ -1388,16 +1400,45 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         }
     }
     const auto resolved = Clock::now();
+    HP2_RENDER_DETAIL(1205); // retirement
     frame.MarkSubmitted();
     frame.Complete(&retiredFrame);
     SignalRetired(); // the game thread goes on with the next frame
     const auto uploaded = Clock::now();
+    HP2_RENDER_DETAIL(1206); // draws submitted
 
     // State already set in the current scene: each piece is set only when it changes.
+    // Per-draw state is compared through the raw bits of its inputs, which sit in memory: on
+    // the Cortex-A9 a float compare moves its flags from the FPU to the core and waits for the
+    // FPU pipeline, about 35 of them a draw. The same inputs give the same state, and a
+    // different bit pattern only sets an equal value again (+0 and -0), so nothing drawn changes.
+    // Inputs of the viewport: batch.viewport and batch.depthRange.
+    struct ViewportKey {
+        std::uint32_t bits[6];
+        bool operator==(const ViewportKey& o) const noexcept { return std::memcmp(bits, o.bits, sizeof(bits)) == 0; }
+    };
+    // Inputs of the fragment uniforms (the program's constant-alpha choice included).
+    struct FragmentKey {
+        std::int32_t textureFunction, alphaTest;
+        std::uint32_t flags; // untextured, showcase blend, constant alpha
+        std::uint32_t blendConstant, lodScale, lodK, textureQScale;
+        bool operator==(const FragmentKey& o) const noexcept { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+    };
+    // Inputs of the resident strip flags.
+    struct ResidentKey {
+        std::uint32_t alphaScale, scroll0, scroll1, reflectionAlphaScale, flags;
+        bool operator==(const ResidentKey& o) const noexcept { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+    };
+    const auto bitsOf = [](const float& v) {
+        std::uint32_t b;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+    };
     struct Bound {
         SceGxmFragmentProgram* program{};
         const SceGxmTexture* texture{};
-        std::array<float, 6> viewport{};
+        ViewportKey viewport{};
+        bool viewportValid{};
         std::array<unsigned, 4> region{};
         int depthFunc{-1}, depthWrite{-1};
         const void* stream{};
@@ -1406,8 +1447,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         // The default uniform buffers last reserved: a reservation serves the draws after it
         // until the next one, so an unchanged block is not reserved again.
         bool fragmentUniformsValid{}, vertexUniformsValid{};
-        std::array<float, 12> fragmentUniforms{};
-        std::array<float, 8> residentFlags{};
+        FragmentKey fragmentUniforms{};
+        ResidentKey residentFlags{};
         // FragmentProgram's last answer (the GS blend reduction and the program cache lookup).
         std::uint32_t programBlend{};
         bool programShowcase{}, programResident{}, programAlpha{};
@@ -1443,12 +1484,15 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         const int x1 = std::min<int>(static_cast<int>(surfaceWidth), batch.scissor[0] + batch.scissor[2]);
         const int y1 = std::min<int>(static_cast<int>(surfaceHeight), batch.scissor[1] + batch.scissor[3]);
         if (x1 <= x0 || y1 <= y0) return false;
-        const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
-        const std::array<float, 6> viewport{{batch.viewport[0] + vw, vw, batch.viewport[1] + vh, vh, batch.depthRange[0],
-            batch.depthRange[1] - batch.depthRange[0]}};
-        if (viewport != bound.viewport) {
-            sceGxmSetViewport(context, viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]);
-            bound.viewport = viewport;
+        ViewportKey key;
+        std::memcpy(key.bits, batch.viewport, 4 * sizeof(float));
+        std::memcpy(key.bits + 4, batch.depthRange, 2 * sizeof(float));
+        if (!bound.viewportValid || !(key == bound.viewport)) {
+            const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
+            sceGxmSetViewport(context, batch.viewport[0] + vw, vw, batch.viewport[1] + vh, vh, batch.depthRange[0],
+                batch.depthRange[1] - batch.depthRange[0]);
+            bound.viewport = key;
+            bound.viewportValid = true;
         }
         const std::array<unsigned, 4> region{{static_cast<unsigned>(x0), static_cast<unsigned>(y0),
             static_cast<unsigned>(x1 - 1), static_cast<unsigned>(y1 - 1)}};
@@ -1498,13 +1542,16 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     // A resident strip's transform and lighting into the staging uniforms (the strips of one
     // model share theirs), then the whole block into the buffer this draw reserves.
     const auto setResident = [&](const ResidentStrip& strip) {
-        const std::array<float, 8> flags{{1.0f, strip.alphaScale, strip.scroll[0], strip.scroll[1],
-            strip.reflection ? 1.0f : 0.0f, strip.reflectionColour ? 1.0f : 0.0f, strip.reflectionAlphaScale, 0.0f}};
-        bool changed = !bound.vertexUniformsValid || flags != bound.residentFlags;
+        const ResidentKey key{bitsOf(strip.alphaScale), bitsOf(strip.scroll[0]), bitsOf(strip.scroll[1]),
+            bitsOf(strip.reflectionAlphaScale),
+            static_cast<std::uint32_t>(strip.reflection) | static_cast<std::uint32_t>(strip.reflectionColour) << 1};
+        bool changed = !bound.vertexUniformsValid || !(key == bound.residentFlags);
         if (changed) {
+            const std::array<float, 8> flags{{1.0f, strip.alphaScale, strip.scroll[0], strip.scroll[1],
+                strip.reflection ? 1.0f : 0.0f, strip.reflectionColour ? 1.0f : 0.0f, strip.reflectionAlphaScale, 0.0f}};
             setUniform(kResident, flags.data());
             setUniform(kReflect, flags.data() + 4);
-            bound.residentFlags = flags;
+            bound.residentFlags = key;
         }
         if (strip.transform != bound.transform) {
             changed = true;
@@ -1583,17 +1630,23 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             bound.texture = bind;
         }
         const bool untextured = batch.untextured || !texture;
-        const auto lod = untextured ? std::array<float, 4>{} : lodOf(batch);
-        const std::array<float, 12> fragment{{static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
-            untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f, constantAlpha ? 1.0f : 0.0f,
-            std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f, lod[0], lod[1], lod[2], lod[3]}};
-        if (!bound.fragmentUniformsValid || fragment != bound.fragmentUniforms) {
+        // An untextured draw's LOD inputs are unused (zero LOD): left out of its key.
+        const FragmentKey key{static_cast<std::int32_t>(batch.textureFunction), static_cast<std::int32_t>(batch.alphaTest),
+            static_cast<std::uint32_t>(untextured) | static_cast<std::uint32_t>(batch.showcaseEnvironmentBlend) << 1 |
+                static_cast<std::uint32_t>(constantAlpha) << 2,
+            bitsOf(batch.blendConstant), untextured ? 0u : bitsOf(batch.lodScale), untextured ? 0u : bitsOf(batch.lodK),
+            untextured ? 0u : bitsOf(batch.textureQScale)};
+        if (!bound.fragmentUniformsValid || !(key == bound.fragmentUniforms)) {
+            const auto lod = untextured ? std::array<float, 4>{} : lodOf(batch);
+            const std::array<float, 12> fragment{{static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
+                untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f, constantAlpha ? 1.0f : 0.0f,
+                std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f, lod[0], lod[1], lod[2], lod[3]}};
             void* uniforms{};
             sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
             sceGxmSetUniformDataF(uniforms, modeParameter, 0, 4, fragment.data());
             sceGxmSetUniformDataF(uniforms, blendParameter, 0, 4, fragment.data() + 4);
             sceGxmSetUniformDataF(uniforms, lodParameter, 0, 4, fragment.data() + 8);
-            bound.fragmentUniforms = fragment;
+            bound.fragmentUniforms = key;
             bound.fragmentUniformsValid = true;
         }
         if (resident) {
@@ -1712,6 +1765,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     frontBuffer = backBuffer;
     backBuffer = (backBuffer + 1) % kBufferCount;
     const auto flipped = Clock::now();
+    HP2_RENDER_DETAIL(1207); // the frame's storage released
     retiredFrame.Release();
     const auto end = Clock::now();
     releaseMs += ms(end - flipped);
@@ -1771,6 +1825,7 @@ void GxmDevice::Impl::RenderLoop()
 {
     std::unique_lock<std::mutex> lock(renderMutex);
     for (;;) {
+        HP2_RENDER_DETAIL(0); // idle
         hp2::NativeSceneWait(renderWake, lock, [&] { return pendingFrame || renderStop; });
         if (!pendingFrame) return;
         auto* frame = pendingFrame;

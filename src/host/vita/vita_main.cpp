@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <chrono>
 #include <cstdlib>
@@ -510,6 +511,63 @@ void WriteErrorFile(const char* message)
 
 void SessionSink(const char* event, const char* detail) noexcept { LogEvent(event, detail); }
 
+// Test switch, read at start: while sample.txt exists a sampling profiler runs (Sampler).
+constexpr const char* kSampleFile = "ux0:data/nfshp2/sample.txt";
+
+// Sampling profiler (test switch sample.txt): about every millisecond, the game thread's stage
+// marker (HP2_STAGE; inside the world views 408 its scenery detail) and the render thread's
+// phase marker (HP2_RENDER_DETAIL: GXM 12xx, draw list 11xx, 0 idle). Every 10 s it logs both
+// histograms (sample.game, sample.render: marker:percent, the largest first). Each sample is
+// two relaxed loads; the markers cost the marked threads a store each.
+class Sampler final {
+public:
+    Sampler() { thread_ = std::thread([this] { Run(); }); }
+    ~Sampler()
+    {
+        running_ = false;
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    static void Report(const char* event, std::map<int, unsigned>& samples)
+    {
+        unsigned total = 0;
+        std::vector<std::pair<unsigned, int>> top;
+        for (const auto& entry : samples) {
+            total += entry.second;
+            top.emplace_back(entry.second, entry.first);
+        }
+        if (!total) return;
+        std::sort(top.rbegin(), top.rend());
+        char line[600];
+        int n = std::snprintf(line, sizeof(line), "samples=%u", total);
+        for (std::size_t i = 0; i < top.size() && i < 24 && n < 560; ++i)
+            n += std::snprintf(line + n, sizeof(line) - n, " %d:%.1f", top[i].second, top[i].first * 100.0 / total);
+        LogEvent(event, line);
+        samples.clear();
+    }
+    void Run()
+    {
+        std::map<int, unsigned> game, render;
+        auto last = sceKernelGetProcessTimeWide();
+        while (running_) {
+            sceKernelDelayThread(997);
+            const int stage = hp2::hp2MainStage.load(std::memory_order_relaxed);
+            const int detail = hp2::hp2StageDetail.load(std::memory_order_relaxed);
+            ++game[stage == 408 && detail >= 4100 && detail < 4200 ? 408 * 10000 + detail : stage];
+            ++render[hp2::hp2RenderDetail.load(std::memory_order_relaxed)];
+            const auto now = sceKernelGetProcessTimeWide();
+            if (now - last >= 10000000) {
+                last = now;
+                Report("sample.game", game);
+                Report("sample.render", render);
+            }
+        }
+    }
+    std::atomic<bool> running_{true};
+    std::thread thread_;
+};
+
 // Flushes the log four times a second and reports a stall: no frame for 5 s (once per stall,
 // with the entry points' counters, so a hang shows where the game stopped calling the host).
 class Watchdog final {
@@ -634,6 +692,11 @@ int main()
     hp2::platform::BindSessionSink(SessionSink);
     std::set_terminate(Terminate);
     auto watchdog = std::make_unique<Watchdog>();
+    std::unique_ptr<Sampler> sampler;
+    {
+        struct stat st{};
+        if (::stat(kSampleFile, &st) == 0) sampler = std::make_unique<Sampler>();
+    }
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");
     int movieThreads = kMovieDecodeThreads;

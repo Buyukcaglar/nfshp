@@ -38,7 +38,7 @@ ELFS = os.path.join(ROOT, 'build', 'vita', 'elf')
 SWITCHES = {'autopilot': 'autopilot.txt', 'race_seed': 'race_seed.txt', 'test_hold': 'test_hold.txt',
             'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt', 'serial_jobs': 'serial_jobs.txt',
             'cpu_strips': 'cpu_strips.txt', 'serial_render': 'serial_render.txt',
-            'bounds_check': 'bounds_check.txt'}
+            'bounds_check': 'bounds_check.txt', 'sample': 'sample.txt'}
 
 
 def agent():
