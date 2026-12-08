@@ -9,6 +9,7 @@ extern "C" std::size_t hp2LargeDescribe(char* out,std::size_t size);
 #endif
 #include "bware/inc/bChunk.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "indep/inc/FrameRetireBarrier.hpp"
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/AcidFX.hpp"
 #include "indep/inc/FlailerDB.hpp"
@@ -764,6 +765,7 @@ void ResourceLoader::CancelResourceFile(ResourceFile* file)
 void ResourceLoader::RetireResourceFile(ResourceFile* file,bool terminal)
 {
     if (!file)return;
+    SettleBorrowedResources();
     auto& service=*storage_;
     const auto found=std::find_if(service.ordered.begin(),service.ordered.end(),
         [file](const auto& owner){return owner.get()==file;});

@@ -16,6 +16,7 @@
 #include "src/render/common/draw_list.hpp"
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/Texture.hpp"
+#include "indep/inc/FlailerChunks.hpp"
 
 #include <psp2/display.h>
 #include <psp2/gxm.h>
@@ -47,6 +48,115 @@ namespace hp2 {
 namespace render {
 namespace gxm {
 namespace {
+
+// Overlap check (deferred retirement): digests of the objects a frame's commands borrow, by
+// kind, taken at the hand-off and again at retirement. A kind whose digest changed was
+// written by the game thread while the render thread read the frame.
+enum BorrowKind : unsigned {
+    kBorrowPolygon, kBorrowParticles, kBorrowWorldStrip, kBorrowStrip, kBorrowTexture, kBorrowPixels,
+    kBorrowPalette, kBorrowDepthPalette, kBorrowFocus, kBorrowLightMaterial, kBorrowTarget, kBorrowGlobals,
+    kBorrowKinds
+};
+constexpr const char* kBorrowNames[kBorrowKinds] = {"polygon", "particles", "world_strip", "strip", "texture",
+    "pixels", "palette", "depth_palette", "focus", "light_material", "target", "globals"};
+using BorrowDigest = std::array<std::uint64_t, kBorrowKinds>;
+
+void DigestBytes(std::uint64_t& hash, const void* data, std::size_t size)
+{
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < size; ++i) hash = (hash ^ bytes[i]) * 0x100000001B3ull;
+}
+template <typename T>
+void DigestValue(std::uint64_t& hash, const T& value) { DigestBytes(hash, &value, sizeof(value)); }
+template <typename T>
+void DigestVector(std::uint64_t& hash, const std::vector<T>& values)
+{
+    DigestValue(hash, values.size());
+    if (!values.empty()) DigestBytes(hash, values.data(), values.size() * sizeof(T));
+}
+// Pixel bytes are sampled (4 KB from the start, middle and end): a view that moves shows in
+// the texture's own digest, content written in place in the samples.
+void DigestSampled(std::uint64_t& hash, const std::uint8_t* data, std::size_t size)
+{
+    constexpr std::size_t kPiece = 4096;
+    if (size <= 3 * kPiece) {
+        DigestBytes(hash, data, size);
+        return;
+    }
+    DigestBytes(hash, data, kPiece);
+    DigestBytes(hash, data + size / 2 - kPiece / 2, kPiece);
+    DigestBytes(hash, data + size - kPiece, kPiece);
+}
+std::uint64_t DigestTexture(BorrowDigest& digest, const TextureInfo& texture)
+{
+    std::uint64_t own = 0xCBF29CE484222325ull;
+    auto& info = digest[kBorrowTexture];
+    DigestValue(info, texture.descriptor);
+    DigestValue(info, texture.linkedTexture);
+    DigestValue(info, texture.pixelBytes);
+    DigestValue(info, texture.paletteBytes);
+    DigestValue(info, texture.requiresDepthSort);
+    DigestValue(info, texture.drawFlag4Enabled);
+    if (texture.descriptor) DigestValue(info, *texture.descriptor);
+    const auto view = [&](const TextureByteView& bytes, std::uint64_t& hash) {
+        const auto* data = bytes.Data();
+        DigestValue(info, data);
+        DigestValue(info, bytes.size);
+        DigestValue(info, bytes.nativeLinearPalette);
+        DigestValue(own, data);
+        DigestValue(own, bytes.size);
+        if (data) {
+            std::uint64_t sampled = 0xCBF29CE484222325ull;
+            DigestSampled(sampled, data, bytes.size);
+            DigestValue(hash, sampled);
+            DigestValue(own, sampled);
+        }
+    };
+    view(texture.pixels, digest[kBorrowPixels]);
+    view(texture.palette, digest[kBorrowPalette]);
+    DigestValue(own, info);
+    return own;
+}
+using TextureDigests = std::unordered_map<const TextureInfo*, std::uint64_t>;
+// Each borrowed object is digested once (the first command that names it); textures also
+// one by one, so that a changed texture can be named.
+BorrowDigest DigestBorrowed(const EcstasyFrame& frame, TextureDigests& textures)
+{
+    BorrowDigest digest;
+    digest.fill(0xCBF29CE484222325ull);
+    textures.clear();
+    std::unordered_map<const void*, bool> seen;
+    const auto first = [&](const void* object) { return seen.emplace(object, true).second; };
+    for (const auto& draw : frame.Commands()) {
+        if (draw.polygon && first(draw.polygon)) DigestValue(digest[kBorrowPolygon], *draw.polygon);
+        if (draw.particleGroup && first(draw.particleGroup)) DigestVector(digest[kBorrowParticles], *draw.particleGroup);
+        if (draw.worldStrip && first(draw.worldStrip)) DigestVector(digest[kBorrowWorldStrip], *draw.worldStrip);
+        if (draw.strip && first(draw.strip)) {
+            auto& hash = digest[kBorrowStrip];
+            DigestVector(hash, draw.strip->positions);
+            DigestVector(hash, draw.strip->normals);
+            DigestVector(hash, draw.strip->textureCoordinates);
+            DigestVector(hash, draw.strip->colors);
+            DigestValue(hash, draw.strip->flags);
+            DigestValue(hash, draw.strip->drawDisableMask);
+        }
+        for (const auto* texture : {draw.texture, draw.orderingTexture})
+            if (texture && first(texture)) textures[texture] = DigestTexture(digest, *texture);
+        if (draw.depthPalette && first(draw.depthPalette)) DigestValue(digest[kBorrowDepthPalette], *draw.depthPalette);
+        if (draw.focus && first(draw.focus)) DigestValue(digest[kBorrowFocus], *draw.focus);
+        if (draw.lightMaterial && first(draw.lightMaterial)) {
+            auto& hash = digest[kBorrowLightMaterial];
+            DigestValue(hash, draw.lightMaterial->key);
+            DigestValue(hash, draw.lightMaterial->coefficients);
+            DigestValue(hash, draw.lightMaterial->nativeDomain);
+        }
+        if (draw.target && first(draw.target)) DigestValue(digest[kBorrowTarget], *draw.target);
+        if (draw.sampledTarget && first(draw.sampledTarget)) DigestValue(digest[kBorrowTarget], *draw.sampledTarget);
+    }
+    DigestValue(digest[kBorrowGlobals], fogSettings);
+    DigestValue(digest[kBorrowGlobals], focusSettings);
+    return digest;
+}
 
 constexpr unsigned kWidth = 960;
 constexpr unsigned kHeight = 544;
@@ -636,6 +746,15 @@ struct GxmDevice::Impl {
     std::condition_variable renderWake, renderDone;
     EcstasyFrame* pendingFrame{};
     bool renderBusy{}, frameRetired{}, renderStop{};
+    // Deferred retirement (SetDeferredRetirement): Submit returns at the hand-off and
+    // WaitRetired waits for the retirement; retirePending is the game thread's own.
+    bool deferRetire{}, overlapCheck{}, retirePending{};
+    BorrowDigest handoffDigest{};
+    TextureDigests handoffTextures, retiredTextures;
+    unsigned changedTexturesLogged{};
+    std::array<unsigned, kBorrowKinds> overlapChanges{};
+    unsigned overlapChecks{};
+    void WaitRetired();
     std::exception_ptr renderFailure;
     void RenderLoop();
     void Submit(EcstasyFrame& frame);   // game thread
@@ -1401,6 +1520,22 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     }
     const auto resolved = Clock::now();
     HP2_RENDER_DETAIL(1205); // retirement
+    if (overlapCheck && threaded) {
+        const auto now = DigestBorrowed(frame, retiredTextures);
+        for (unsigned kind = 0; kind < kBorrowKinds; ++kind)
+            if (now[kind] != handoffDigest[kind]) ++overlapChanges[kind];
+        for (const auto& [texture, digest] : retiredTextures) {
+            const auto before = handoffTextures.find(texture);
+            if (before == handoffTextures.end() || before->second == digest || changedTexturesLogged >= 40) continue;
+            ++changedTexturesLogged;
+            char detail[160];
+            std::snprintf(detail, sizeof(detail), "key=%08x pixel_bytes=%d animated_view=%d",
+                texture->descriptor ? static_cast<unsigned>(texture->descriptor->key) : 0u, texture->pixelBytes,
+                texture->pixels.borrowed != nullptr);
+            log("gxm.overlap_texture", detail);
+        }
+        ++overlapChecks;
+    }
     frame.MarkSubmitted();
     frame.Complete(&retiredFrame);
     SignalRetired(); // the game thread goes on with the next frame
@@ -1803,6 +1938,16 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n, releaseMs / n,
             static_cast<unsigned>(hp2::ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed)),
             static_cast<unsigned>(hp2::ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed)));
+        if (overlapCheck) {
+            char changes[400];
+            int used = std::snprintf(changes, sizeof(changes), "checks=%u", overlapChecks);
+            for (unsigned kind = 0; kind < kBorrowKinds && used > 0 && used < static_cast<int>(sizeof(changes)); ++kind)
+                used += std::snprintf(changes + used, sizeof(changes) - used, " %s=%u", kBorrowNames[kind], overlapChanges[kind]);
+            log("gxm.overlap", changes);
+            overlapChanges = {};
+            overlapChecks = 0;
+            changedTexturesLogged = 0;
+        }
         decodeTimeMs = 0;
         resolveCallsThisPeriod = 0;
         uploadTimeMs = 0;
@@ -1872,6 +2017,7 @@ void GxmDevice::Impl::Submit(EcstasyFrame& frame)
         return;
     }
     WaitIdle(); // the builder, the geometry slots and the GXM context serve one frame at a time
+    retirePending = false; // the previous frame is retired too
     if (!renderThread.joinable()) {
         try {
             renderThread = std::thread([this] { RenderLoop(); });
@@ -1883,11 +2029,29 @@ void GxmDevice::Impl::Submit(EcstasyFrame& frame)
         }
         log("gxm.render_thread", "started");
     }
+    if (overlapCheck && deferRetire) handoffDigest = DigestBorrowed(frame, handoffTextures);
     std::unique_lock<std::mutex> lock(renderMutex);
     pendingFrame = &frame;
     renderBusy = true;
     frameRetired = false;
     renderWake.notify_one();
+    if (deferRetire) {
+        retirePending = true;
+        return;
+    }
+    hp2::NativeSceneWait(renderDone, lock, [&] { return frameRetired; });
+    if (!renderBusy && renderFailure) { // failed before retiring the frame
+        auto failure = renderFailure;
+        renderFailure = nullptr;
+        std::rethrow_exception(failure);
+    }
+}
+
+void GxmDevice::Impl::WaitRetired()
+{
+    if (!retirePending) return;
+    retirePending = false;
+    std::unique_lock<std::mutex> lock(renderMutex);
     hp2::NativeSceneWait(renderDone, lock, [&] { return frameRetired; });
     if (!renderBusy && renderFailure) { // failed before retiring the frame
         auto failure = renderFailure;
@@ -1933,6 +2097,17 @@ std::unique_ptr<GxmDevice> GxmDevice::Create(LogFunction log, bool residentStrip
 }
 
 void GxmDevice::Render(EcstasyFrame& frame) { impl_->Submit(frame); }
+
+void GxmDevice::SetDeferredRetirement(bool deferred, bool check)
+{
+    impl_->WaitRetired();
+    impl_->deferRetire = deferred && impl_->threaded;
+    impl_->overlapCheck = check && impl_->deferRetire;
+}
+
+bool GxmDevice::DeferredRetirement() const noexcept { return impl_->deferRetire && impl_->threaded; }
+
+void GxmDevice::WaitRetired() { impl_->WaitRetired(); }
 
 } // namespace gxm
 } // namespace render

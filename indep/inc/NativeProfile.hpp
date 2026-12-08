@@ -73,6 +73,8 @@ enum TestSwitch : int {
     kTestPerformance, // 0: Graphics: Performance whatever the player chose (GraphicsPerformance)
     // Vita only (test.txt names the switches, all on; see vita_main.cpp kTestSwitchNames):
     kTestFullSuperseded, // full_superseded: superseded captures walk every view's scenery, as before 8 Dec
+    kTestNoOverlap,      // no_overlap: the game thread waits for the frame's retirement in SubmitFrame (as before 8 Dec)
+    kTestOverlapCheck,   // overlap_check: overlap, and the frame's borrowed objects digested (gxm.overlap)
     kTestSwitchCount
 };
 inline std::atomic<int> hp2TestModes[kTestSwitchCount]{};

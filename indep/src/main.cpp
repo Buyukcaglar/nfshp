@@ -56,6 +56,7 @@
 #include "indep/src/net/Online.hpp"
 #include "indep/inc/NetRace.hpp"
 #include "indep/inc/NativePerfTrace.hpp"
+#include "indep/inc/FrameRetireBarrier.hpp"
 
 // Native terminal lifetime API in the proven weatherman.cpp definition path.
 // WeatherMan.hpp retains its inherited scope; no new header identity is claimed.
@@ -227,6 +228,13 @@ struct ApplicationRuntime::Storage {
     NativeFrameTiming frameTiming;
     NativeSimulationClock simulationClock;
     bool pendingClockAdvance{},pendingLegacyRealClock{},sourceJoylogTiming{};
+    // The submitted frame may still be read by the host's renderer (SubmitRetiresLater).
+    bool retirePending{};
+    // The texture animation step held back while the renderer reads the frame (the step's
+    // animated views are what the frame borrows); applied as the frame settles, with the clock
+    // values of the step that scheduled it. Nothing in the logical step reads these views.
+    bool deferredAnimations{};
+    std::int32_t deferredAnimationWorldFrames{},deferredAnimationRealFrames{};
     std::uint32_t scheduledStepQuanta{60};
     float replayStepSeconds{1.0f/60.0f};
     std::uint64_t presentationTimingEpoch{};
@@ -772,13 +780,31 @@ struct ApplicationRuntime::Storage {
         for(const auto* pack:texturePackRegistry.packs)if(pack->HasPendingReads())return false;
         return true;
     }
+    // The renderer has retired the submitted frame: it, and what it borrows, are the game's again.
+    void SettleFrame()
+    {
+        if(!retirePending)return;
+        retirePending=false;
+        HP2_STAGE(51);HP2_PROFILE(hp2::kProfilePresent);
+        host.SettleSubmittedFrame();
+        frame->CompleteRetiredStrips();
+        if(deferredAnimations) {
+            deferredAnimations=false;
+            texturePackRegistry.UpdateAnimations(resources->Registry().Models(),deferredAnimationWorldFrames,
+                deferredAnimationRealFrames);
+        }
+    }
+    // A frame still with the renderer is submitted, never Ready.
+    bool FrameReady() const noexcept {return !retirePending && frame->State()==EcstasyFrame::Phase::Ready;}
     void InvalidatePreparedScene() noexcept
     {
-        if(frame && frame->State()==EcstasyFrame::Phase::Ready)frame->CancelBeforeSubmit();
+        if(frame && FrameReady())frame->CancelBeforeSubmit();
         preparedSceneValid=false;host.InvalidatePreparedFrame();
     }
     void ServiceFrameResources(std::uint64_t perfFrame)
     {
+        // With nothing loading the service changes nothing the renderer reads (a race).
+        if(retirePending && !PreparedSceneResourcesStable())SettleFrame();
         HP2_PROFILE(hp2::kProfileResources);
         if(perfFrame && perf::Enabled())perf::Record(perf::Lane::Game,perf::Event::ResourcesBegin,perfFrame);
         pendingFrameResources=false;
@@ -931,6 +957,9 @@ ApplicationRuntime::ApplicationRuntime(GameResources& files,NativeApplicationHos
 ApplicationRuntime::~ApplicationRuntime()
 {
     (void)ShutdownNoThrow();
+    if(hp2::frameRetireBarrierContext==storage_.get()) {
+        hp2::frameRetireBarrier=nullptr;hp2::frameRetireBarrierContext=nullptr;
+    }
     if(applicationHost==&storage_->host)applicationHost=nullptr;
     vectorDefaultRandomObserver=nullptr;drawClock=nullptr;
 }
@@ -1206,8 +1235,8 @@ bool ApplicationRuntime::Tick()
     // Network race: a due step waits for the other machine's events for it (NetPlay.hpp).
     const bool stepWaiting=s.simulationClock.UpdateDue(observed) && !hp2::net::StepReady();
     const bool updateDue=s.simulationClock.UpdateDue(observed) && !stepWaiting;
-    if(updateDue && s.frame->State()==EcstasyFrame::Phase::Ready)s.InvalidatePreparedScene();
-    const bool captureReady=s.frame->State()==EcstasyFrame::Phase::Ready;
+    if(updateDue && s.FrameReady())s.InvalidatePreparedScene();
+    const bool captureReady=s.FrameReady();
     if(!captureReady && s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
     if(!updateDue && !s.host.PresentationDue(observed)) {
         s.host.WaitUntil(stepWaiting?std::min(observed+std::chrono::milliseconds(1),s.host.PresentationDeadline()):
@@ -1217,6 +1246,7 @@ bool ApplicationRuntime::Tick()
     }
     bool reusedPreparation=false;
     if(!captureReady && !updateDue && s.PreparedSceneUnchanged()) {
+        s.SettleFrame();
         platform::ScopedNativeDuration measure(s.presentationTiming);
         reusedPreparation=s.host.TrySubmitPreparedFrame();
         // Preserve the display owner's counter for this real render. It is
@@ -1242,7 +1272,12 @@ bool ApplicationRuntime::Tick()
             if(s.pendingClockAdvance) {
                 Require(worldParticlesAdvance(&s.resources->FX().FrameParticles(),s.clock.realTimeElapsed)==WORLD_SERVICES_OK,
                     "FrameEffects lost its logical update owner");
-                texturePackRegistry.UpdateAnimations(s.resources->Registry().Models(),s.clock.worldTimeFrames,s.clock.realTimeFrames);
+                if(s.retirePending) {
+                    s.deferredAnimations=true;
+                    s.deferredAnimationWorldFrames=s.clock.worldTimeFrames;s.deferredAnimationRealFrames=s.clock.realTimeFrames;
+                } else {
+                    texturePackRegistry.UpdateAnimations(s.resources->Registry().Models(),s.clock.worldTimeFrames,s.clock.realTimeFrames);
+                }
                 if(s.pendingLegacyRealClock)gameTimeAdvanceRealTime(&s.clock);
                 else gameTimeAdvanceNativeRealTime(&s.clock);
                 gameTimeAdvanceNativeWorldTime(&s.clock);
@@ -1270,6 +1305,7 @@ bool ApplicationRuntime::Tick()
             }
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceBegin,perfFrame,
                 static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,1);
+            if(s.flow.requestedState!=s.flow.currentState)s.SettleFrame(); // a state change may retire resources
             s.ServiceFlow();
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceEnd,perfFrame,
                 static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,1);
@@ -1285,6 +1321,7 @@ bool ApplicationRuntime::Tick()
             HP2_STAGE(466);
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceBegin,perfFrame,
                 static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,2);
+            if(s.flow.requestedState!=s.flow.currentState)s.SettleFrame(); // a state change may retire resources
             s.ServiceFlow();
             if(perfTrace)perf::Record(perf::Lane::Game,perf::Event::FlowServiceEnd,perfFrame,
                 static_cast<std::uint32_t>(s.flow.currentState),s.flow.inGameFlag?1u:0u,2);
@@ -1637,6 +1674,7 @@ bool ApplicationRuntime::Tick()
         // otherwise this loop captures again and again without a step and the tick never returns
         // to Poll, which receives those events (host and client both hung, 2026-12-04).
         const bool catchingUp=s.simulationClock.UpdateDue(observed) && hp2::net::StepKnown();
+        s.SettleFrame();
         Require(s.frame->State()==EcstasyFrame::Phase::Complete || s.frame->Commands().empty(),"Previous CPU frame capture is still live");
         if(s.frame->State()==EcstasyFrame::Phase::Complete)s.frame->BeginNextFrame();
         else Require(s.frame->State()==EcstasyFrame::Phase::Building && s.frame->Commands().empty(),"Previous CPU frame capture is still live");
@@ -1726,7 +1764,13 @@ bool ApplicationRuntime::Tick()
     }
     if(!reusedPreparation) {
         HP2_STAGE(50);HP2_PROFILE_SWITCH(hp2::kProfilePresent);
+        s.frame->DeferStripCompletion(s.host.SubmitRetiresLater());
         platform::ScopedNativeDuration measure(s.presentationTiming);s.host.SubmitFrame(*s.frame);
+        s.retirePending=s.host.SubmitRetiresLater();
+        if(s.retirePending && !hp2::frameRetireBarrier) {
+            hp2::frameRetireBarrierContext=&s;
+            hp2::frameRetireBarrier=[](void* runtime) {static_cast<ApplicationRuntime::Storage*>(runtime)->SettleFrame();};
+        }
         HP2_PROFILE_SWITCH(hp2::kProfileTick);
         hp2::AdvanceAbFrame(); // PS3 A/B (rsx_debug X): the next frame's variant
     }
@@ -1792,7 +1836,7 @@ bool ApplicationRuntime::Tick()
         }
     }
 
-    Require(s.frame->State()==EcstasyFrame::Phase::Complete,"Physical presenter did not retire the CPU frame capture");
+    Require(s.retirePending || s.frame->State()==EcstasyFrame::Phase::Complete,"Physical presenter did not retire the CPU frame capture");
     if(advancedPresentation || s.pendingFrameResources)s.ServiceFrameResources(perfFrame);
     if(s.preparedSceneValid && !s.PreparedSceneUnchanged())s.InvalidatePreparedScene();
     // No PAL/NTSC wait: presentation follows the physical backend/VSync.
@@ -1834,6 +1878,7 @@ std::exception_ptr ApplicationRuntime::ShutdownNoThrow() noexcept
         return s.sound.CancelDeviceRequestsAfterClose();
     });
     s.Retire("CPU frame cancellation",[&] {
+        s.SettleFrame();
         Require(s.frame->State()!=EcstasyFrame::Phase::Submitted,
             "Shutdown precedes retirement of the submitted CPU frame capture");
         if(s.frame->State()!=EcstasyFrame::Phase::Complete)s.frame->CancelBeforeSubmit();

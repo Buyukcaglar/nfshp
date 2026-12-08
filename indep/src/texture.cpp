@@ -1,4 +1,5 @@
 #include "Texture.hpp"
+#include "indep/inc/FrameRetireBarrier.hpp"
 #include "CarLoader.hpp"
 #include "Fred.hpp"
 #include "FMenus.hpp"
@@ -247,6 +248,7 @@ TexturePack::TexturePack(TexturePackRegistry& registry,const GameResources& reso
 
 TexturePack::~TexturePack()
 {
+    SettleBorrowedResources();
     (void)Shutdown();
 }
 
@@ -567,6 +569,7 @@ bool TexturePack::RemoveLoadedTextureData(std::int32_t begin,std::int32_t bytes)
 
 void TexturePack::UnloadTextureFromFile(TextureInfo* texture)
 {
+    SettleBorrowedResources();
     Require(texture && texture->pack==this,"Texture unload has a different pack owner");
     auto* pixels=texture->pixelBytes ? FindLoadedTextureData(texture->pixelFileOffset,texture->pixelBytes):nullptr;
     auto* palette=texture->paletteBytes ? FindLoadedTextureData(texture->paletteFileOffset,texture->paletteBytes):nullptr;
@@ -581,6 +584,7 @@ void TexturePack::UnloadTextureFromFile(TextureInfo* texture)
 
 void TexturePack::UnloadTexturesFromFile(const std::uint32_t* keys,std::int32_t count)
 {
+    SettleBorrowedResources();
     Require(count<=0 || keys,"Texture unload has no input key span");
     for (std::int32_t index=0;index<count;++index)
         if (keys[index])if (auto* texture=GetTexture(keys[index]))UnloadTextureFromFile(texture);
@@ -763,6 +767,7 @@ void TexturePack::ReadCallback()
 
 void TexturePack::UnloadAllTexturesFromFile()
 {
+    SettleBorrowedResources();
     auto& s=*storage_;
     std::size_t i=0;
     while (i<s.regions.size()) {

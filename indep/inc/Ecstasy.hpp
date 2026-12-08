@@ -721,9 +721,11 @@ struct EcstasyVisibleStrip {
 
 /* One Draw caller owns this scratch list. Its entries borrow the same
  * decoded solid strips; no duplicate vertices or model state are created. */
+/* anyOnly: the caller needs only whether any strip is visible (a superseded capture): the
+ * strip classification stops at the first visible strip, and output holds at most that one. */
 bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
     const EditorMarkerModel& model,const CarCinematicScreen& screen,
-    const float localToWorld[16],bool forceVisible,std::int32_t mode);
+    const float localToWorld[16],bool forceVisible,std::int32_t mode,bool anyOnly=false);
 
 namespace hp2 {
 struct Chunk;
@@ -1072,6 +1074,16 @@ public:
         const SceneLightContext* lightContext=nullptr);
     // Transfer one already-retained manager submission; no second retain.
     void RetireStripAfterCompletion(frontend::FlailerStrip& strip);
+    // A renderer that completes the frame on its own thread while the game goes on (the Vita's
+    // overlap): Complete then keeps the retained strips for CompleteRetiredStrips, on the game
+    // thread, instead of handing them back to their pools (which the game's UI also changes).
+    void DeferStripCompletion(bool defer) noexcept {deferStripCompletion_=defer;}
+    // A superseded capture (EcstasySceneBindings::emitGeometry false): the frame is canceled
+    // before submission, so RenderModel keeps the model state changes (animation, replacement
+    // texture tables) and captures no strips, whoever calls it.
+    void SetSuperseded(bool superseded) noexcept {superseded_=superseded;}
+    bool Superseded() const noexcept {return superseded_;}
+    void CompleteRetiredStrips();
     void Seal();
     void MarkSubmitted();
     // The graphics owner calls this after synchronous CPU capture. Source
@@ -1146,6 +1158,9 @@ private:
     std::vector<std::unique_ptr<EcstasyFrame>> sceneryCaptureScratch_;
     std::vector<EcstasyDepthTransfer> depthTransfers_;
     std::vector<frontend::FlailerStrip*> retainedStrips_;
+    std::vector<frontend::FlailerStrip*> completedStrips_; // DeferStripCompletion
+    bool deferStripCompletion_{};
+    bool superseded_{};
     std::vector<std::unique_ptr<frontend::FlailerPoly>> worldPolygons_;
     // Capacity only survives completion. The next frame overwrites each used
     // group before publication, and no resource borrower lives in these quads.

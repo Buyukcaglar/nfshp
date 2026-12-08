@@ -351,6 +351,12 @@ public:
     virtual int32_t ReadInput(int32_t port,JoystickControls& destination)=0;
     virtual void SetRumble(int32_t port,uint8_t small,uint8_t large)=0;
     virtual void SubmitFrame(EcstasyFrame& frame)=0;
+    // A host may return from SubmitFrame before its renderer has retired the frame (the Vita's
+    // overlap switch): the game's next logical step then runs while the renderer still reads
+    // the frame. The runtime calls SettleSubmittedFrame before it touches the frame, captures
+    // again, services resource loads or changes the game flow's state.
+    virtual bool SubmitRetiresLater() const noexcept {return false;}
+    virtual void SettleSubmittedFrame() {}
     // A host whose renderer reads EcstasyFrame::DrawOrder() (the shared draw list) lets Seal
     // leave the commands where they were captured instead of moving them into draw order.
     virtual bool ConsumesDrawOrder() const noexcept {return false;}

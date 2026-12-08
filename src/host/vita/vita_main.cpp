@@ -142,6 +142,8 @@ void LogEvent(const char* event, const char* detail) noexcept
 constexpr const char* kTestFile = "ux0:data/nfshp2/test.txt";
 constexpr std::pair<const char*, hp2::TestSwitch> kTestSwitchNames[] = {
     {"full_superseded", hp2::kTestFullSuperseded},
+    {"no_overlap", hp2::kTestNoOverlap},
+    {"overlap_check", hp2::kTestOverlapCheck},
 };
 
 void ReadTestSwitches()
@@ -287,6 +289,11 @@ public:
 
     // The shared draw list follows the frame's draw order; Seal need not move the commands.
     bool ConsumesDrawOrder() const noexcept override { return true; }
+    bool SubmitRetiresLater() const noexcept override { return device_ && device_->DeferredRetirement(); }
+    void SettleSubmittedFrame() override
+    {
+        if (device_) device_->WaitRetired();
+    }
     void SubmitFrame(hp2::EcstasyFrame& frame) override
     {
         if (device_) {
@@ -380,7 +387,12 @@ public:
     }
     void ApplyDisplaySettings(int32_t, int32_t, bool, bool) override {}
 
-    void AttachRenderer(std::unique_ptr<hp2::render::gxm::GxmDevice> device) { device_ = std::move(device); }
+    void AttachRenderer(std::unique_ptr<hp2::render::gxm::GxmDevice> device)
+    {
+        device_ = std::move(device);
+        const bool check = hp2::TestActive(hp2::kTestOverlapCheck);
+        if (device_) device_->SetDeferredRetirement(check || !hp2::TestActive(hp2::kTestNoOverlap), check);
+    }
 
 private:
     static bool Exists(const char* path)

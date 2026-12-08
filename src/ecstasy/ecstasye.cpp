@@ -1621,7 +1621,7 @@ bool stripFacingVisible(const EditorMarkerSolidGeometry::Strip& strip,const floa
 
 void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerModel& model,
     const CarCinematicScreen& screen,const float localToClip[16],const float localToWorld[16],
-    int32_t mode,bool angular)
+    int32_t mode,bool angular,bool anyOnly=false)
 {
     const auto& strips=model.solid->geometry->strips;
     float facing[4]{};
@@ -1672,11 +1672,14 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     // The final loop never assigns its previous-class register after
     // resetting it to-1. Preserve every original one-strip run and its
     // index order; only the independent bound/cone calculations run apart.
-    if(strips.size()<512 || hp2::NativeSceneEffectiveHardwareConcurrency()<2) {
+    if(anyOnly || strips.size()<512 || hp2::NativeSceneEffectiveHardwareConcurrency()<2) {
         for(std::size_t index=0;index<strips.size();++index) {
             prefetch(index);
             const auto classification=classify(index);
-            if(classification)output.push_back({index,1,classification});
+            if(classification) {
+                output.push_back({index,1,classification});
+                if(anyOnly)return;
+            }
         }
         return;
     }
@@ -1693,7 +1696,7 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
 
 bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
     const EditorMarkerModel& model,const CarCinematicScreen& screen,
-    const float localToWorld[16],bool forceVisible,int32_t mode)
+    const float localToWorld[16],bool forceVisible,int32_t mode,bool anyOnly)
 {
     output.clear();
     if (!model.solid)return false;
@@ -1707,7 +1710,7 @@ bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
     if (mode==2) {
         if (model.solid->renderFlags&0x1000u) {
             ecstasyViewLocalToClip(&screen,clip,localToWorld);
-            classifyStrips(output,model,screen,clip,localToWorld,2,true);
+            classifyStrips(output,model,screen,clip,localToWorld,2,true,anyOnly);
         } else all(2);
     } else {
         ecstasyViewLocalToScreenClip(&screen,screenClip,localToWorld);
@@ -1720,7 +1723,7 @@ bool ecstasyDetermineVisibleStrips(std::vector<EcstasyVisibleStrip>& output,
         if (forceVisible || classification==2)all(classification);
         else if (classification==1) {
             const bool angular=(model.solid->renderFlags&0x1000u)!=0;
-            classifyStrips(output,model,screen,angular ? clip : screenClip,localToWorld,1,angular);
+            classifyStrips(output,model,screen,angular ? clip : screenClip,localToWorld,1,angular,anyOnly);
         }
     }
     return !output.empty();
@@ -3526,6 +3529,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     // is replaced by frame-owned matrix values; all geometry stays borrowed.
     if (!model.solid)return 0;
     HP2_PROFILE(kProfileModel);
+    if(superseded_ && !hp2::TestActive(hp2::kTestFullSuperseded))emitGeometry=false;
     // Sampler marks (read only inside the world views, stage 408): 4110 set-up and animation,
     // 4111 visibility, 4112 capture state and texture bindings, 4113 strip capture, 4114 the
     // scratch cleared.
@@ -3567,7 +3571,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
     HP2_PROFILE_SWITCH(kProfileModelVisible);
     if (!preparedVisibility)
         ecstasyDetermineVisibleStrips(visibleScratch_,model,view,localToWorld,boneMatrices!=nullptr,
-            boneMatrices ? 1:((flags&4u) ? 2:1));
+            boneMatrices ? 1:((flags&4u) ? 2:1),!emitGeometry);
     HP2_PROFILE_SWITCH(kProfileModel);
     if (visible.empty())return 0;
     // These are the original live model/solid mutations, once and in source
@@ -3773,6 +3777,7 @@ void EcstasyDisplayFrame(const EcstasySceneBindings& scene,EcstasyFrame& frame)
     Require(frame.State()==EcstasyFrame::Phase::Building && scene.clock &&
         scene.ui.resources && scene.ui.render,"eDisplayFrame lacks its live frame/UI owners");
     frame.SetPresentationAdvance(scene.advancePresentation);
+    frame.SetSuperseded(!scene.emitGeometry);
     HP2_STAGE(401);
     frame.CaptureDisplayOffsets(*scene.clock); // original ePutDisplayEnvironment reads both source offsets
     auto& views=scene.views;auto& render=*scene.ui.render;
@@ -4179,6 +4184,10 @@ void EcstasyFrame::Complete(RetiredStorage* retired)
         retired->animatedStrips.swap(animatedStrips_);
         retired->worldPolygons.swap(worldPolygons_);
     }
+    if(deferStripCompletion_) {
+        if(completedStrips_.empty())completedStrips_.swap(retainedStrips_);
+        else {completedStrips_.insert(completedStrips_.end(),retainedStrips_.begin(),retainedStrips_.end());retainedStrips_.clear();}
+    }
     Release();phase_=Phase::Complete;
     if(textures)texturePackRegistry.UpdateAnimations(textures->Models(),worldFrames,realFrames);
 }
@@ -4211,6 +4220,11 @@ void EcstasyFrame::BeginNextFrame()
     overlayStart_=static_cast<std::size_t>(-1);
     textureAnimationWorldFrames_=0;textureAnimationRealFrames_=0;
     phase_=Phase::Building;
+}
+void EcstasyFrame::CompleteRetiredStrips()
+{
+    for(auto* strip:completedStrips_)strip->pool->Complete(*strip);
+    completedStrips_.clear();
 }
 void EcstasyFrame::Release() noexcept
 {

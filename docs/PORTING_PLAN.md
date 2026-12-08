@@ -1579,6 +1579,32 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   selection still runs. A/B on hardware (`test` switch `full_superseded` restores the old walk;
   Vita `test.txt` names test switches): 116.1-116.4 against 119.6-119.9 ms a frame, two races
   each, all 95 shared sim.check points equal.
+- **Superseded captures, every model (8 Dec):** `EcstasyFrame::SetSuperseded` makes every
+  `RenderModel` call of a superseded capture keep only the model state changes (vertex and rigid
+  animation, replacement texture tables) and capture no strips: world objects, NIS actors and
+  frontend models captured theirs in full before. The replacement-table models ask only whether
+  any strip is visible (`ecstasyDetermineVisibleStrips` anyOnly: the classification stops at the
+  first visible strip, the same decision). With the scenery skip: 109.5-110.1 against
+  116.7-117.0 ms a frame (`full_superseded`), sim.check equal.
+- **Overlap: the next step runs while the render thread reads the frame (8 Dec, Vita default).**
+  `GxmDevice::SetDeferredRetirement`: SubmitFrame returns at the hand-off; the runtime calls
+  `Host::SettleSubmittedFrame` before it touches the frame, captures again, services pending
+  loads, changes the game flow's state or retires any resource (`FrameRetireBarrier.hpp`, called
+  by `ResourceLoader::RetireResourceFile` and the texture pack unloads). Two things the frame
+  borrows changed during a step and are now kept on the game thread:
+  - the texture animation step (`UpdateAnimations`) is held back to the settle point, with the
+    clock values of the step that scheduled it (nothing in the step reads those views);
+  - `EcstasyFrame::Complete` no longer hands the retained Flailer strips back to their pools on
+    the render thread (`DeferStripCompletion`): the HUD changes the same pools in the step. That
+    race corrupted the heap: a full race crashed in the chase camera's terrain test at loop
+    13740; with the fix the same seed ran past loop 19260 with the same sim.check hashes.
+  - Check (`test` switch `overlap_check`): every object the frame's commands borrow (polygons,
+    particle groups, world strips, strips, textures with sampled pixels, palettes, light
+    materials, targets, fog and focus settings) digested at the hand-off and again at retirement.
+    Menus, loading and a race: 0 changes in over 1,000 frames once the animations were held back.
+  - `no_overlap` restores the wait. Seeded races: 112.6-112.7 against 116.1-116.7 ms a frame,
+    all sim.check points equal. The present wait fell from 15 % of the game thread to under 5 %;
+    the rest went to contention, as the step now shares the cores with the render thread's build.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);

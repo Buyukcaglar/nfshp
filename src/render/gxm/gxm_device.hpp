@@ -37,6 +37,14 @@ public:
     // rest of the frame's GPU work is queued while the caller goes on. Paced to vblank.
     void Render(EcstasyFrame& frame);
 
+    // Deferred retirement (overlap): Render hands the frame to the render thread and returns at
+    // once; the caller must call WaitRetired before it touches the frame or anything the
+    // frame's commands borrow. check: the borrowed objects are digested at the hand-off and
+    // again at retirement, and every kind that changed in between is counted (gxm.overlap).
+    void SetDeferredRetirement(bool deferred, bool check);
+    bool DeferredRetirement() const noexcept;
+    void WaitRetired();
+
     struct Impl;
 
 private:
