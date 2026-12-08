@@ -822,6 +822,21 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             preparationWork+=std::min<std::size_t>(512-preparationWork,section.instanceCount);
         }
     }
+    // A superseded capture (no geometry) keeps only what a later frame reads: the main view's
+    // near-detail history and the replacement texture tables applied to shared solids (the
+    // !emitGeometry pass below). Another view's walk of a section without a replacement model
+    // leaves nothing behind (zone selection above still runs), so that section is skipped:
+    // its root counts as outside, as the walk would have visited it and emitted nothing.
+    if(!emitGeometry && viewId!=1 && !TestActive(kTestFullSuperseded))
+        for(std::size_t ordinal=0;ordinal<sectionScratch_.size();++ordinal) {
+            if(!rootClips[ordinal])continue;
+            const auto& section=*native_.sections[sectionScratch_[ordinal]];
+            bool replacements=false;
+            for(std::size_t model=0;model<section.modelCount && !replacements;++model)
+                for(const auto& level:section.models[model].levels)
+                    if(level.replacement){replacements=true;break;}
+            if(!replacements){rootClips[ordinal]=0;--validSections;}
+        }
     const auto prepareSection=[&](const SectionStorage& storage,std::size_t ordinal,std::int32_t rootClip,
         std::vector<RenderDraw>& output,std::vector<RenderNode>& stack,
         std::vector<std::uint8_t>& nearState,std::size_t& visited,

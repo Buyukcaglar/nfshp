@@ -137,6 +137,32 @@ void LogEvent(const char* event, const char* detail) noexcept
     if (g_log) g_log->Write(event, detail);
 }
 
+// Test switch file, read at start: test.txt names the A/B test switches to turn on (TestActive
+// in NativeProfile.hpp), separated by spaces, commas or new lines. Unknown names are logged.
+constexpr const char* kTestFile = "ux0:data/nfshp2/test.txt";
+constexpr std::pair<const char*, hp2::TestSwitch> kTestSwitchNames[] = {
+    {"full_superseded", hp2::kTestFullSuperseded},
+};
+
+void ReadTestSwitches()
+{
+    std::FILE* file = std::fopen(kTestFile, "rb");
+    if (!file) return;
+    char text[512]{};
+    const auto size = std::fread(text, 1, sizeof(text) - 1, file);
+    std::fclose(file);
+    text[size] = 0;
+    for (char* token = std::strtok(text, " ,\r\n\t"); token; token = std::strtok(nullptr, " ,\r\n\t")) {
+        bool known = false;
+        for (const auto& [name, which] : kTestSwitchNames)
+            if (!std::strcmp(token, name)) {
+                hp2::hp2TestModes[which].store(1, std::memory_order_relaxed);
+                known = true;
+            }
+        LogEvent(known ? "test.switch" : "test.unknown", token);
+    }
+}
+
 void LogMemory(const char* when)
 {
     SceKernelFreeMemorySizeInfo info{};
@@ -794,6 +820,7 @@ int main()
         hp2::nativeSceneSerialJobs.store(::stat(kSerialJobsFile, &st) == 0, std::memory_order_relaxed);
         hp2::ecstasyBoundsMode.store(::stat(kBoundsCheckFile, &st) == 0 ? 2 : 0, std::memory_order_relaxed);
         hp2::hp2ProfileEnabled.store(::stat(kProfileFile, &st) == 0, std::memory_order_relaxed);
+        ReadTestSwitches();
         if (hp2::ecstasyBoundsMode.load() == 2) {
             std::uint32_t prepared = 0;
             const auto mismatches = hp2::ecstasyBoundsSelfTest(1000000, prepared);

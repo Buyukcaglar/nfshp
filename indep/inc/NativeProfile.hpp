@@ -71,6 +71,8 @@ enum TestSwitch : int {
     kTestPpuParticleStep, // S: the particle step on the PPU, as before run 107
     kTestParticleStepCheck, // s: the particle step on the SPUs and on the PPU, compared bit for bit (the PPU's is kept)
     kTestPerformance, // 0: Graphics: Performance whatever the player chose (GraphicsPerformance)
+    // Vita only (test.txt names the switches, all on; see vita_main.cpp kTestSwitchNames):
+    kTestFullSuperseded, // full_superseded: superseded captures walk every view's scenery, as before 8 Dec
     kTestSwitchCount
 };
 inline std::atomic<int> hp2TestModes[kTestSwitchCount]{};

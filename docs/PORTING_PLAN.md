@@ -1572,6 +1572,13 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   past one plane), would skip the per-strip tests exactly (0 disagreements in 25 million
   blocks). But only 8 % of the blocks decide (1.7 % inside, 6.7 % outside): adjacent strips
   are not close enough in space to pay for the extra test.
+- **Superseded captures, other views' scenery (8 Dec):** a catch-up step's capture (no
+  geometry, canceled before submission) walked every view's scenery. Only the main view's
+  near-detail history and the replacement texture tables of shared solids outlive it, so the
+  other views (mirror, environment map) now skip sections without a replacement model; zone
+  selection still runs. A/B on hardware (`test` switch `full_superseded` restores the old walk;
+  Vita `test.txt` names test switches): 116.1-116.4 against 119.6-119.9 ms a frame, two races
+  each, all 95 shared sim.check points equal.
 - **Next:**
   - a function-level profile of a race (callgrind on the x64 headless demo race; PC sampling
     on the Vita asked of VitaWorks);
