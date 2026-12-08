@@ -1,4 +1,5 @@
 #include "indep/inc/Track.hpp"
+#include "indep/inc/StageMarks.hpp"
 #include "bware/inc/bMath.hpp"
 
 #include <float.h>
@@ -632,6 +633,7 @@ static float maximumEdgeSide(const TerrainPolygon *polygon, const float point[4]
 float terrainSurfaceElevation(TerrainSurface *surface, const float point[4],
                               int32_t *materialIndex, float normal[4], bool *found)
 {
+    HP2_STAGE_DETAIL_SCOPE(4304); // sampler: terrain elevation queries
     if (found) *found = true;
     if (surface->lastGround && maximumEdgeSide(surface->lastGround, point) < 0.0f) {
         TerrainPolygon *polygon = surface->lastGround;

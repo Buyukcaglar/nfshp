@@ -1,4 +1,5 @@
 #include "indep/inc/PhysicsCar.hpp"
+#include "indep/inc/StageMarks.hpp"
 #include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/CopDriver.hpp"
 #include "indep/inc/AICarController.hpp"
@@ -317,6 +318,7 @@ static float rangeStrength(float value, const TerrainMaterialEffect* range)
 static CarFrameResult effect(CarFrame* frame, int32_t type, int32_t key,
                               float strength, const float* velocity)
 {
+    HP2_STAGE_DETAIL_SCOPE(4301); // sampler: carTriggerEffect
     const CarEffectResult result=carTriggerEffect(frame->movement,type,strength,key,velocity);
     if(result!=CAR_EFFECT_OK)return frame->result=result==CAR_EFFECT_INVALID_BINDING ?
         CAR_FRAME_INVALID_BINDING:CAR_FRAME_PARTICLE_FAILURE;

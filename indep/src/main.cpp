@@ -1270,6 +1270,7 @@ bool ApplicationRuntime::Tick()
             // The previous logical frame stayed unchanged while additional
             // presentations borrowed it. Retire its post-draw mutations once.
             if(s.pendingClockAdvance) {
+                HP2_STAGE_DETAIL_SCOPE(4320); // the frame particles' step (sampler marks 43xx inside it)
                 Require(worldParticlesAdvance(&s.resources->FX().FrameParticles(),s.clock.realTimeElapsed)==WORLD_SERVICES_OK,
                     "FrameEffects lost its logical update owner");
                 if(s.retirePending) {

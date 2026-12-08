@@ -637,6 +637,7 @@ private:
             const int detail = hp2::hp2StageDetail.load(std::memory_order_relaxed);
             // Stage details: 41xx scenery (stage 408), 42xx UI and track map (404, 417, 450, 451, 453).
             const bool detailed = (stage == 408 && detail >= 4100 && detail < 4200) ||
+                ((stage == 10 || stage == 461) && detail >= 4300 && detail < 4400) ||
                 ((stage == 404 || stage == 417 || stage == 450 || stage == 451 || stage == 453) && detail >= 4200 && detail < 4300);
             ++game[detailed ? stage * 10000 + detail : stage];
             ++render[hp2::hp2RenderDetail.load(std::memory_order_relaxed)];
@@ -809,6 +810,15 @@ int main()
     }
     LogEvent("session.start", "NFSHP2 PS Vita host, stage 2 (GXM)");
     LogMemory("start");
+    {
+        // The game thread's VFP mode: flush-to-zero (bit 24) and default NaN (bit 25) decide
+        // whether NEON arithmetic (always both) gives the VFP's results.
+        unsigned fpscr = 0;
+        __asm__ volatile("vmrs %0, fpscr" : "=r"(fpscr));
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "fpscr=%08x fz=%u dn=%u", fpscr, (fpscr >> 24) & 1u, (fpscr >> 25) & 1u);
+        LogEvent("session.fpscr", detail);
+    }
     int movieThreads = kMovieDecodeThreads;
     if (std::FILE* file = std::fopen(kMovieThreadsFile, "r")) {
         int value = 0;

@@ -1,4 +1,5 @@
 #include "indep/inc/eMath.hpp"
+#include "indep/inc/StageMarks.hpp"
 #include "bware/inc/bMath.hpp"
 #include "indep/inc/CameraCoordinator.hpp"
 #include "CameraMover.hpp"
@@ -233,6 +234,7 @@ float motionSineRadians(float radians)
 
 void motionMatrixRotateX(float output[16], const float input[16], uint16_t angle)
 {
+    HP2_STAGE_DETAIL_SCOPE(4303); // sampler: emitter rotations
     float rotation[16], sine, cosine;
     motionAngleComponents(angle, &sine, &cosine);
     rotationMatrixIdentity(rotation);
@@ -245,6 +247,7 @@ void motionMatrixRotateX(float output[16], const float input[16], uint16_t angle
 
 void motionMatrixRotateY(float output[16], const float input[16], uint16_t angle)
 {
+    HP2_STAGE_DETAIL_SCOPE(4303);
     float rotation[16], sine, cosine;
     motionAngleComponents(angle, &sine, &cosine);
     rotationMatrixIdentity(rotation);
@@ -257,6 +260,7 @@ void motionMatrixRotateY(float output[16], const float input[16], uint16_t angle
 
 void motionMatrixRotateYaw(float output[16], const float input[16], uint16_t angle)
 {
+    HP2_STAGE_DETAIL_SCOPE(4303);
     float rotation[16];
     motionMatrixYaw(rotation, angle);
     vectorMatrixMultiply(output, rotation, input);

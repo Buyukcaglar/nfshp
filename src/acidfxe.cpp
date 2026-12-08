@@ -340,6 +340,7 @@ void particleDirection(float output[4], ChopperEffectInstance& emitter,
 WorldServicesResult worldParticlesTriggerEmitter(WorldParticleSystem* system,
     ChopperEffectInstance* emitter, float elapsed, CarMovement* car)
 {
+    HP2_STAGE_DETAIL_SCOPE(4302); // sampler: emitter triggers (new particles)
     if (!system || !system->randomState || !emitter) return WORLD_SERVICES_INVALID_BINDING;
     const WorldParticleDefinition* definition = emitter->particleDefinition;
     if (!definition) return WORLD_SERVICES_OK;
@@ -572,6 +573,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
     worldParticlesUpdateInterestPoints(system);
   {
     HP2_PROFILE(hp2::kProfileParticleSpawn);
+    HP2_STAGE_DETAIL(4311); // sampler: the emitter list and curve bases
     ChopperEffectInstance* emitter = system->firstEmitter;
     while (emitter) {
         ChopperEffectInstance* next = emitter->autoNext;
@@ -614,6 +616,7 @@ WorldServicesResult worldParticlesAdvance(WorldParticleSystem* system, float ela
     }
   }
     std::uint64_t advanced = 0;
+    HP2_STAGE_DETAIL(4312); // sampler: the particle walk (the caller's scope restores its detail)
     // Since run 107 a host may step the live particles (NativeParticleOffload.hpp; the PS3's
     // SPUs): the walk below still retires the dead ones and disposes of empty groups, in
     // order, and gathers the live ones instead of stepping them; a particle's step reads and

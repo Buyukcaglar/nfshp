@@ -1,4 +1,5 @@
 #include "indep/inc/Collision.hpp"
+#include "indep/inc/StageMarks.hpp"
 #include "indep/inc/Contact.hpp"
 #include "indep/inc/VoronoiClip.hpp"
 #include "indep/inc/Smokeable.hpp"
@@ -394,9 +395,14 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
         }
     }
     HP2_PROFILE_SWITCH(hp2::kProfileParticleAdvance);
+  {
+    HP2_STAGE_DETAIL_SCOPE(4310); // sampler (stage 10, 43xx): the world particles' step
     if (worldParticlesAdvance(simulation->particles, elapsed) != WORLD_SERVICES_OK)
         return simulation->result = WORLD_SIMULATION_SERVICE_FAILURE;
+  }
     HP2_PROFILE_SWITCH(hp2::kProfileSurfaceEffects);
+  {
+    HP2_STAGE_DETAIL_SCOPE(4300); // sampler: surface effects
     for (int32_t index = 0; index < world->totalCars; ++index) {
         const float distance = worldGetDistanceToClosestPlayer3D(world, world->carTable[index]->position);
         CarMovement* movement = carFrameMovement(simulation->frames[index]);
@@ -404,6 +410,7 @@ WorldSimulationResult worldDoTimestep(WorldSimulation* simulation, float elapsed
             carFrameUpdateSurfaceEffects(simulation->frames[index], distance) != CAR_FRAME_OK)
             return worldSimulationFailCar(simulation, index, WORLD_SIMULATION_FRAME_FAILURE);
     }
+  }
     /* PAL14E190..14E1BC visits every car for132A70. Its complete body is
      * JR RA/NOP, so this side-effect-free pass is explicitly retired (zero count).
      * PAL12A158/1D9B60/1B52D0 are likewise exact empty tails. The separate

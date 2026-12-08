@@ -11,6 +11,14 @@
 #else
 #define NFSHP2_NATIVE_SSE2 0
 #endif
+// The PS Vita's VFP runs with flush-to-zero and default NaN (FPSCR 0x03000000, logged as
+// session.fpscr), the mode NEON arithmetic always uses: NEON lanes give the VFP's results.
+#if defined(__vita__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define NFSHP2_NATIVE_NEON 1
+#else
+#define NFSHP2_NATIVE_NEON 0
+#endif
 
 void rotationMatrixIdentity(float matrix[16])
 {
@@ -73,6 +81,13 @@ void vectorMatrixTransform(float output[4], const float matrix[16], const float 
     result = _mm_add_ps(result, _mm_mul_ps(_mm_loadu_ps(matrix + 8), _mm_set1_ps(z)));
     result = _mm_add_ps(result, _mm_mul_ps(_mm_loadu_ps(matrix + 12), _mm_set1_ps(w)));
     _mm_storeu_ps(output, result);
+#elif NFSHP2_NATIVE_NEON
+    // Separate multiplies and adds in the scalar order (no fused or chained multiply-add).
+    float32x4_t result = vmulq_f32(vld1q_f32(matrix), vdupq_n_f32(x));
+    result = vaddq_f32(result, vmulq_f32(vld1q_f32(matrix + 4), vdupq_n_f32(y)));
+    result = vaddq_f32(result, vmulq_f32(vld1q_f32(matrix + 8), vdupq_n_f32(z)));
+    result = vaddq_f32(result, vmulq_f32(vld1q_f32(matrix + 12), vdupq_n_f32(w)));
+    vst1q_f32(output, result);
 #else
     float result[4];
     for (int row = 0; row < 4; ++row)

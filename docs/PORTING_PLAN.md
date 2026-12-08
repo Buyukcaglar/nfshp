@@ -1579,6 +1579,13 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   selection still runs. A/B on hardware (`test` switch `full_superseded` restores the old walk;
   Vita `test.txt` names test switches): 116.1-116.4 against 119.6-119.9 ms a frame, two races
   each, all 95 shared sim.check points equal.
+- **NEON matrix transform (8 Dec):** the Vita's VFP runs with flush-to-zero and default NaN
+  (FPSCR 0x03000000, logged at start as `session.fpscr`), the only mode NEON arithmetic has, so
+  `vectorMatrixTransform` (every matrix product and point transform in the engine) runs its four
+  rows in NEON lanes with the scalar code's separate multiplies and adds in the same order: the
+  same bits. Seeded race 106.2-106.7 against 109.5-110.1 ms a frame; all 99 sim.check points
+  equal to the x64 headless run. Sampler marks 43xx now split the step's particles (walk 5.3 %
+  of the game thread, emitter rotations 4.4 %, triggers 2.1 %).
 - **Superseded captures, every model (8 Dec):** `EcstasyFrame::SetSuperseded` makes every
   `RenderModel` call of a superseded capture keep only the model state changes (vertex and rigid
   animation, replacement texture tables) and capture no strips: world objects, NIS actors and
