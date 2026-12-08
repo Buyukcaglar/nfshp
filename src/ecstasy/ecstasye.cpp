@@ -4186,7 +4186,10 @@ void EcstasyFrame::Complete(RetiredStorage* retired)
     }
     if(deferStripCompletion_) {
         if(completedStrips_.empty())completedStrips_.swap(retainedStrips_);
-        else {completedStrips_.insert(completedStrips_.end(),retainedStrips_.begin(),retainedStrips_.end());retainedStrips_.clear();}
+        else {
+            for(auto* strip:retainedStrips_)completedStrips_.push_back(strip);
+            retainedStrips_.clear();
+        }
     }
     Release();phase_=Phase::Complete;
     if(textures)texturePackRegistry.UpdateAnimations(textures->Models(),worldFrames,realFrames);
