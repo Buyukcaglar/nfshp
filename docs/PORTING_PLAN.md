@@ -1387,7 +1387,7 @@ console build: big-endian data handling and the tighter main-memory budget.
 ## Phase 5 - Owner's queue of 4 Dec 2026 (menus, cross-play)
 
 Owner, 2026-12-04: cross-play (PC, PS3, Vita when done), local like NFSSE/NFS3 and over the internet
-through nfs3.xyz (the owner has the operator's agreement). Order of work:
+through nfs3.xyz. Order of work:
 
 1. In-race menus (pause, pause options, pre-race, end-of-race) on the centred 4:3 canvas; full-screen
    layers still cover 16:9 (`EcstasyUiPlacement::MenuCanvas`, `flailerdb.cpp raceMenuScreen`).
