@@ -771,6 +771,11 @@ struct GxmDevice::Impl {
     std::uint64_t frameNumber{};
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{};
     std::uint32_t drawCallsThisPeriod{}, sameStateDrawsThisPeriod{};
+    struct PassBatch {
+        std::uint32_t batch;
+        SceGxmTexture* texture;
+    };
+    std::array<std::vector<PassBatch>, 15> passBatches; // by DrawBatch::target
     double endMs{}, queueMs{};
     std::uint32_t scenesThisPeriod{}, fogSplitsThisPeriod{}, waitsThisPeriod{}, offscreenThisPeriod{};
     double buildMs{}, uploadMs{}, drawMs{}, frameMs{}, waitMs{};
@@ -1599,23 +1604,32 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
 
     HP2_RENDER_DETAIL(1204); // textures resolved (decode and upload included)
     // Resolve every texture while the frame still lends its bytes, and note the passes used.
-    std::vector<SceGxmTexture*> batchTextures(batches.size(), nullptr);
-    std::array<bool, 15> passUsed{};
+    // The batches of each pass, in order: scanning all of them for every offscreen pass read a
+    // few thousand batches from memory seven times a frame.
+    for (auto& list : passBatches) list.clear();
+    // Batches are 112 bytes and the list does not fit the L2 beside the engine's data, so each
+    // loop over them asks for the lines of one a few places ahead (a miss costs 0.14 us).
+    const auto prefetchBatch = [](const DrawBatch* batch) {
+        const auto* bytes = reinterpret_cast<const char*>(batch);
+        for (unsigned line = 0; line < sizeof(DrawBatch); line += 32) __builtin_prefetch(bytes + line);
+    };
     if (fits) {
         // Neighbouring batches mostly share their texture: each is resolved once in a row.
         const TextureInfo* lastTexture = nullptr;
         SceGxmTexture* lastResolved = nullptr;
         for (std::size_t i = 0; i < batches.size(); ++i) {
+            if (i + 4 < batches.size()) __builtin_prefetch(&batches[i + 4]);
             const auto& batch = batches[i];
             if (batch.target < 0 || batch.target > 14) continue;
-            passUsed[static_cast<std::size_t>(batch.target)] = true;
+            SceGxmTexture* texture = nullptr;
             if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) {
                 if (batch.texture != lastTexture) {
                     lastTexture = batch.texture;
                     lastResolved = ResolveTexture(*batch.texture);
                 }
-                batchTextures[i] = lastResolved;
+                texture = lastResolved;
             }
+            passBatches[static_cast<std::size_t>(batch.target)].push_back({static_cast<std::uint32_t>(i), texture});
         }
     }
     const auto resolved = Clock::now();
@@ -1656,19 +1670,32 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     // Inputs of the viewport: batch.viewport and batch.depthRange.
     struct ViewportKey {
         std::uint32_t bits[6];
-        bool operator==(const ViewportKey& o) const noexcept { return std::memcmp(bits, o.bits, sizeof(bits)) == 0; }
+        bool operator==(const ViewportKey& o) const noexcept
+        {
+            std::uint32_t different = 0;
+            for (int k = 0; k < 6; ++k) different |= bits[k] ^ o.bits[k];
+            return different == 0;
+        }
     };
     // Inputs of the fragment uniforms (the program's constant-alpha choice included).
     struct FragmentKey {
         std::int32_t textureFunction, alphaTest;
         std::uint32_t flags; // untextured, showcase blend, constant alpha
         std::uint32_t blendConstant, lodScale, lodK, textureQScale;
-        bool operator==(const FragmentKey& o) const noexcept { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+        bool operator==(const FragmentKey& o) const noexcept
+        {
+            return ((textureFunction ^ o.textureFunction) | (alphaTest ^ o.alphaTest) | static_cast<std::int32_t>((flags ^ o.flags) |
+                (blendConstant ^ o.blendConstant) | (lodScale ^ o.lodScale) | (lodK ^ o.lodK) | (textureQScale ^ o.textureQScale))) == 0;
+        }
     };
     // Inputs of the resident strip flags.
     struct ResidentKey {
         std::uint32_t alphaScale, scroll0, scroll1, reflectionAlphaScale, flags;
-        bool operator==(const ResidentKey& o) const noexcept { return std::memcmp(this, &o, sizeof(*this)) == 0; }
+        bool operator==(const ResidentKey& o) const noexcept
+        {
+            return ((alphaScale ^ o.alphaScale) | (scroll0 ^ o.scroll0) | (scroll1 ^ o.scroll1) |
+                (reflectionAlphaScale ^ o.reflectionAlphaScale) | (flags ^ o.flags)) == 0;
+        }
     };
     const auto bitsOf = [](const float& v) {
         std::uint32_t b;
@@ -1985,20 +2012,32 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         setStream(slotBase);
     };
 
+    const auto prefetchAhead = [&](const std::vector<PassBatch>& list, std::size_t i) {
+        if (i + 6 < list.size()) prefetchBatch(&batches[list[i + 6].batch]);
+        if (i + 3 < list.size()) {
+            const auto resident = batches[list[i + 3].batch].resident;
+            if (resident >= 0) {
+                const auto* bytes = reinterpret_cast<const char*>(&residents[static_cast<std::size_t>(resident)]);
+                __builtin_prefetch(bytes);
+                __builtin_prefetch(bytes + 32);
+            }
+        }
+    };
     // Offscreen passes first, in the PS3's order, then the screen.
     if (fits)
         for (const int pass : {8, 9, 10, 11, 12, 13, 14, 7}) {
             auto& target = offscreen[static_cast<std::size_t>(pass)];
-            if (!passUsed[static_cast<std::size_t>(pass)] || !target.renderTarget) continue;
+            if (passBatches[static_cast<std::size_t>(pass)].empty() || !target.renderTarget) continue;
             beginScene(target.renderTarget, nullptr, &target.surface, &target.depthSurface, target.width, target.height);
             // The environment image keeps blending face patches into its previous content.
             if (!(pass == 14 && target.initialized)) drawClear();
             target.initialized = true;
             setStream(slotBase);
-            for (std::size_t i = 0; i < batches.size(); ++i) {
-                const auto& batch = batches[i];
-                if (batch.target != pass) continue;
-                const SceGxmTexture* texture = batchTextures[i];
+            const auto& list = passBatches[static_cast<std::size_t>(pass)];
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                prefetchAhead(list, i);
+                const auto& batch = batches[list[i].batch];
+                const SceGxmTexture* texture = list[i].texture;
                 if (batch.sampledTarget >= 0) {
                     const auto source = static_cast<std::size_t>(batch.sampledTarget);
                     if (batch.sampledTarget < 7 || batch.sampledTarget > 14 || batch.sampledTarget == pass ||
@@ -2025,9 +2064,9 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     drawClear();
     setStream(slotBase);
     if (fits)
-        for (std::size_t i = 0; i < batches.size(); ++i) {
-            const auto& batch = batches[i];
-            if (batch.target != 0) continue;
+        for (std::size_t i = 0; i < passBatches[0].size(); ++i) {
+            prefetchAhead(passBatches[0], i);
+            const auto& batch = batches[passBatches[0][i].batch];
             if (batch.depthPalette) {
                 const auto at = std::find(palettes.begin(), palettes.begin() + paletteCount, batch.depthPalette);
                 if (at == palettes.begin() + paletteCount) continue;
@@ -2056,7 +2095,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                     batch.indexCount);
                 continue;
             }
-            const SceGxmTexture* texture = batchTextures[i];
+            const SceGxmTexture* texture = passBatches[0][i].texture;
             if (batch.sampledTarget >= 0) {
                 const auto source = static_cast<std::size_t>(batch.sampledTarget);
                 if (batch.sampledTarget < 7 || batch.sampledTarget > 14 || !offscreen[source].initialized) {
