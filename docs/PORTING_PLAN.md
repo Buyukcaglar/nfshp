@@ -1673,11 +1673,16 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   with that profile: 32.38 ms against 33.08 in the benchmark (-2%), the same simulation hashes,
   menus and movies at 60 fps. `NFSHP2Vita-pgo-use.vpk`. Retrain after code changes.
 - **Pause (18 Dec):** pausing in a race keeps the scene behind the menu (39 fps); resuming works.
-- **Open: the autopilot's car can wedge itself against a wall** with Vita pacing and never
-  reverse. Seed 20261202 on the Vita (627, -111, lap 1) and on x64 with `HP2_FRAME_MS` (283,
-  -1183); with 1/60 s steps that race finishes (x64, PS3). Six other seeds finished with Vita
-  pacing. To find out whether the recovery action (`aidriver.cpp`, `driverAIActionRecoveryPriority`)
-  depends on the step length, and whether opponents can be caught the same way.
+- **The autopilot's car can wedge itself for good (cause found, 18 Dec; original AI logic).**
+  Seed 20261202 wedged once on the Vita and once in eight x64 runs with `HP2_FRAME_MS`; with 1/60 s
+  steps that race finished on x64 and the PS3. A trace of the wedged run (pacing 17,50 ms): the car
+  stood at a police road block in AIActionAvoidRoadBlock (kind 8, priority 600) from loop 6152 on.
+  That action ends only 15 m past the block or when the block empties
+  (`driverAIActionRoadBlockComplete`), and the recovery action (priority 500) is only considered
+  under a current action of priority 500 or less (`aiDriverCreateAction`), so a car pinned
+  against the block never reverses. In the other runs the recovery action reversed the car out of
+  trouble as it should (e.g. loops 4670 and 8315). The steps of up to 3/60 s make the contact more
+  likely, and the PS2 takes such steps too. Left as the original behaves; a player reverses by hand.
 - **Network race with the new pacing (x64 pair, HP2_FRAME_MS=33):** 207 sim.check lines agree.
 
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
