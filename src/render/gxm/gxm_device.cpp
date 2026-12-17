@@ -1045,6 +1045,25 @@ void GxmDevice::Impl::Initialize()
     std::snprintf(detail, sizeof(detail), "width=%u height=%u buffers=%u frames_in_flight=%u texture_pool_kb=%u geometry_kb=%u",
         kWidth, kHeight, kBufferCount, kFramesInFlight, kTexturePoolBytes / 1024, kGeometryBytes / 1024);
     log("gxm.ready", detail);
+
+    // compile_shaders.txt (development): every variant the engine's states can ask for, into
+    // the shader cache; tools/vita/console.py shaders fetches them for src/render/gxm/shaders.
+    // Any other state compiles its own at first use, or draws with hp2_f.
+    SceIoStat request{};
+    if (sceIoGetstat("ux0:data/nfshp2/compile_shaders.txt", &request) >= 0) {
+        unsigned made = 0;
+        for (std::uint32_t bits = 0; bits < kVariantCount; ++bits) {
+            const bool untextured = (bits & kVariantUntextured) != 0;
+            if ((bits & 3u) > 1 || ((bits >> 2) & 3u) > 2) continue; // TFX highlight, no such alpha test
+            if (untextured && (bits & (3u | 3u << kVariantLodShift | kVariantUnitQ))) continue;
+            char name[24];
+            std::snprintf(name, sizeof(name), "hp2_fs%03x", static_cast<unsigned>(bits));
+            std::vector<std::uint8_t> program;
+            if (AcquireShader(name, FragmentVariantSource(bits).c_str(), true, program, log)) ++made;
+        }
+        std::snprintf(detail, sizeof(detail), "variants=%u", made);
+        log("gxm.shaders_done", detail);
+    }
 }
 
 void GxmDevice::Impl::Shutdown()

@@ -17,6 +17,27 @@
 
 namespace hp2 {
 
+// The stride that touches every cache line: 32 bytes on the Vita's Cortex-A9, 128 on the PPU;
+// an x86's adjacent-line prefetch fills the rest of 128.
+#if defined(__vita__)
+constexpr std::size_t kPrefetchStride = 32;
+#else
+constexpr std::size_t kPrefetchStride = 128;
+#endif
+
+// Asks for the lines of `bytes` bytes at `address`, ahead of their use.
+inline void PrefetchLines(const void* address, std::size_t bytes) noexcept
+{
+#if defined(__GNUC__) || defined(__clang__)
+    const auto* at = static_cast<const char*>(address);
+    for (std::size_t offset = 0; offset < bytes; offset += kPrefetchStride) __builtin_prefetch(at + offset);
+    __builtin_prefetch(at + bytes - 1);
+#else
+    (void)address;
+    (void)bytes;
+#endif
+}
+
 // Readies the storage of the next `count` elements of `vector`, called just before they are
 // written: on the PS3, every whole cache line at or after the vector's end and inside its
 // capacity is allocated zeroed. That memory belongs to the vector and holds no element, so

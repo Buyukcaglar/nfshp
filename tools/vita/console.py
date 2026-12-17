@@ -35,7 +35,7 @@ DATA = '/ux0:data/nfshp2'
 BUILD = os.environ.get('HP2_VITA_BUILD', os.path.join(ROOT, 'build', 'vita', 'cmake'))
 RUNS = os.path.join(ROOT, 'build', 'vita', 'runs')
 ELFS = os.path.join(ROOT, 'build', 'vita', 'elf')
-SWITCHES = {'bench': 'bench.txt', 'autopilot': 'autopilot.txt', 'race_seed': 'race_seed.txt', 'test_hold': 'test_hold.txt',
+SWITCHES = {'bench': 'bench.txt', 'compile_shaders': 'compile_shaders.txt', 'autopilot': 'autopilot.txt', 'race_seed': 'race_seed.txt', 'test_hold': 'test_hold.txt',
             'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt', 'serial_jobs': 'serial_jobs.txt',
             'cpu_strips': 'cpu_strips.txt', 'serial_render': 'serial_render.txt',
             'bounds_check': 'bounds_check.txt', 'sample': 'sample.txt',
@@ -131,6 +131,21 @@ def dump(a):
     subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools', 'vita', 'coredump.py'), local, elf])
 
 
+def shaders(a):
+    """The console's compiled shaders into src/render/gxm/shaders, which the package bundles.
+    Run the game with the compile_shaders switch first, from an empty cache: names carry the
+    hash of their source, and an old one would be fetched too."""
+    local = os.path.join(ROOT, 'src', 'render', 'gxm', 'shaders')
+    os.makedirs(local, exist_ok=True)
+    for old in os.listdir(local):
+        if old.endswith('.gxp'):
+            os.remove(os.path.join(local, old))
+    names = [e['name'] for e in a.ls(DATA + '/shaders') if e['name'].endswith('.gxp')]
+    for name in names:
+        a.download(DATA + '/shaders/' + name, os.path.join(local, name))
+    print(len(names), 'shaders in', local)
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
@@ -164,6 +179,8 @@ def command(a, cmd, args):
         switch(a, args[0], ' '.join(args[1:]) or None)
     elif cmd == 'dump':
         dump(a)
+    elif cmd == 'shaders':
+        shaders(a)
     elif cmd == 'cleanup':
         for name in SWITCHES:
             switch(a, name, 'off')

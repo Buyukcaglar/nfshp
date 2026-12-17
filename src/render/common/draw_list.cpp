@@ -2,6 +2,7 @@
 // The rules mirror EcstasyVulkanDevice::Storage::Gather in src/ecstasy/ecstasye.cpp;
 // comments there explain the PS2 sources of each rule.
 #include "src/render/common/draw_list.hpp"
+#include "indep/inc/NativeAppend.hpp"
 
 #include "indep/inc/Ecstasy.hpp"
 #include "indep/inc/NativeProfile.hpp"
@@ -25,17 +26,8 @@ namespace render {
 
 namespace {
 
-// Brings one command's cache lines in ahead of use (128-byte steps: the PPU's line size;
-// other CPUs' adjacent-line prefetch fills the rest).
-inline void PrefetchCommand(const EcstasyDrawCommand& draw) noexcept
-{
-#if defined(__GNUC__) || defined(__clang__)
-    const auto* bytes = reinterpret_cast<const char*>(&draw);
-    for (std::size_t offset = 0; offset < sizeof(EcstasyDrawCommand); offset += 128) __builtin_prefetch(bytes + offset);
-#else
-    (void)draw;
-#endif
-}
+// Brings one command's cache lines in ahead of use.
+inline void PrefetchCommand(const EcstasyDrawCommand& draw) noexcept { PrefetchLines(&draw, sizeof(draw)); }
 
 // The strip and texture a command reads, fetched once the command's own lines are in: the
 // PPU executes in order, so each miss on them stalls the thread. The fields of a strip that
@@ -43,11 +35,7 @@ inline void PrefetchCommand(const EcstasyDrawCommand& draw) noexcept
 inline void PrefetchReferences(const EcstasyDrawCommand& draw) noexcept
 {
 #if defined(__GNUC__) || defined(__clang__)
-    if (const auto* strip = reinterpret_cast<const char*>(draw.strip)) {
-        __builtin_prefetch(strip);
-        __builtin_prefetch(strip + 128);
-        __builtin_prefetch(strip + sizeof(EditorMarkerSolidGeometry::Strip) - 1);
-    }
+    if (draw.strip) PrefetchLines(draw.strip, sizeof(EditorMarkerSolidGeometry::Strip));
     if (draw.texture) __builtin_prefetch(draw.texture);
 #else
     (void)draw;
@@ -1829,7 +1817,9 @@ void DrawListBuilder::Merge(bool withSecond)
         transforms_.insert(transforms_.end(), second_.transforms.begin(), second_.transforms.end());
         lightings_.insert(lightings_.end(), second_.lightings.begin(), second_.lightings.end());
         residents_.reserve(residents_.size() + second_.residents.size());
-        for (auto resident : second_.residents) {
+        for (const auto& source : second_.residents) {
+            if (&source + 4 < second_.residents.data() + second_.residents.size()) PrefetchLines(&source + 4, sizeof(ResidentStrip));
+            auto resident = source;
             resident.transform += transformBase;
             resident.lighting += lightingBase;
             residents_.push_back(resident);
@@ -1837,7 +1827,10 @@ void DrawListBuilder::Merge(bool withSecond)
         for (const auto index : second_.missing) missing_.push_back(index + static_cast<std::uint32_t>(residentBase));
         for (const auto* palette : second_.palettes)
             if (std::find(palettes_.begin(), palettes_.end(), palette) == palettes_.end()) palettes_.push_back(palette);
-        for (auto batch : second_.batches) {
+        batches_.reserve(batches_.size() + second_.batches.size());
+        for (const auto& source : second_.batches) {
+            if (&source + 4 < second_.batches.data() + second_.batches.size()) PrefetchLines(&source + 4, sizeof(DrawBatch));
+            auto batch = source;
             if (batch.resident >= 0) {
                 batch.resident += residentBase;
                 batches_.push_back(batch);

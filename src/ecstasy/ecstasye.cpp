@@ -1662,11 +1662,7 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
     const auto prefetch=[&strips,prefetching](std::size_t index) {
 #if defined(__GNUC__) || defined(__clang__)
         if(prefetching && index+4<strips.size()) {
-            const auto* ahead=reinterpret_cast<const char*>(&strips[index+4]);
-            __builtin_prefetch(ahead);__builtin_prefetch(ahead+63);
-#if defined(__vita__)
-            __builtin_prefetch(ahead+32); // 32-byte lines
-#endif
+            hp2::PrefetchLines(&strips[index+4],64);
         }
 #else
         (void)strips;(void)index;(void)prefetching;
@@ -3694,9 +3690,7 @@ std::size_t EcstasyFrame::RenderModel(EditorMarkerModel& model,const float local
         for(const auto& run:visible)for(std::size_t index=run.first;index<run.first+run.count;++index) {
 #if defined(__GNUC__) || defined(__clang__)
             if(index+2<stripCount) {
-                const auto* ahead=reinterpret_cast<const char*>(strips+index+2);
-                __builtin_prefetch(ahead);__builtin_prefetch(ahead+128);
-                __builtin_prefetch(ahead+sizeof(EditorMarkerSolidGeometry::Strip)-1);
+                hp2::PrefetchLines(strips+index+2,sizeof(EditorMarkerSolidGeometry::Strip));
             }
 #else
             (void)strips;(void)stripCount;
