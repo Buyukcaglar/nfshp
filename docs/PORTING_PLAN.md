@@ -1655,7 +1655,16 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
 - **Checked:** a 330 s race on the release build: 24.4 fps on average, 10 s windows from 16.6 to
   36.2, 0.97 of real-time speed, memory flat, no fault. The first 75 s alone average 27.5 fps.
   On x64 the simulation equals 15883e2's in five seeded races (sim.check and per-car lines).
-  Not checked yet: the PS3 build, restored replays and a network race with the new pacing.
+- **Replays with the new pacing (18 Dec, x64):** `HP2_FRAME_MS="20,45,33,60,17,38,52"` with
+  `HP2_VIRTUAL_CLOCK` paces the headless host as the Vita. Six seeded autopilot races all finished;
+  their highlights replayed 3115 sim.check lines, all equal to the recorded ones (fixed steps: 748,
+  all equal). With seed 20261202 the autopilot's car wedged itself at (283, -1183, -103) and never
+  finished; one fixed-step race of the six (seed 33) was also nearly at a stop when its run ended.
+- **PS3 (18 Dec):** builds and races; 39.5 fps average over 215 s of the seeded race.
+- **Open: streaks in the PS3 mirror.** In the seeded race (20261202, lap 2, 0:41-0:51) the hills
+  across the water show only as bands with sky between them. The 8 Dec build shows the same, so it
+  is not from this work. To compare with the PS2 and the Vita.
+- Not checked yet: a network race with the new pacing.
 - **Left:** the busiest scenes, later in the race, take 50-60 ms. The game thread's time is spread over some 30
   sections of 1-9%. Profile-guided optimization is to be trained again with a sound build.
 

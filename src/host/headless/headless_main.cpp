@@ -562,6 +562,15 @@ public:
         // still presents every frame, as a fast enough machine would.
         virtualClock_ = std::getenv("HP2_VIRTUAL_CLOCK") != nullptr;
         virtualNow_ = nextFrame_;
+        // HP2_FRAME_MS="20,45,33" (with HP2_VIRTUAL_CLOCK): each presented frame takes the next
+        // of these times, over and over, and steps are paced as on the Vita (one a picture,
+        // 1/60 to 3/60 s long).
+        if (const char* times = std::getenv("HP2_FRAME_MS"))
+            for (char* end{}; *times; times = *end ? end + 1 : end) {
+                const auto ms = std::strtoul(times, &end, 10);
+                if (end == times) break;
+                frameMs_.push_back(static_cast<std::uint32_t>(ms));
+            }
         // HP2_INPUT_SCRIPT="600=Cross,900=Down,960=Cross": hold a pad button on port 0 for
         // 6 presented frames starting at the given frame, to walk the menus unattended.
         if (const char* script = std::getenv("HP2_INPUT_SCRIPT")) ParseScript(script);
@@ -580,6 +589,7 @@ public:
     // HP2_VIDEO_BLANKS=1: publish the video-blank counters as the PS3 and Vita do
     // (off by default so regression runs keep their timing).
     bool RuntimePublishesVideoBlanks() const noexcept override { return std::getenv("HP2_VIDEO_BLANKS") != nullptr; }
+    std::uint32_t MaximumStepIntervals() const noexcept override { return frameMs_.empty() ? 1 : 3; }
     bool PollEvents() override
     {
         const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_started).count();
@@ -715,7 +725,8 @@ public:
         if (!scriptWaitsForNet_ || hp2::net::CurrentPhase() == hp2::net::Phase::Ready || hp2::net::InRace())
             ++scriptFrames_;
         if (virtualClock_) {
-            virtualNow_ += std::chrono::microseconds(16667);
+            virtualNow_ += frameMs_.empty() ? std::chrono::microseconds(16667)
+                : std::chrono::microseconds(frameMs_[frames_ % frameMs_.size()] * 1000u);
             ++frames_;
             return;
         }
@@ -798,6 +809,7 @@ private:
     bool menuInput_{};
     std::uint64_t frames_{};
     std::uint64_t scriptFrames_{};
+    std::vector<std::uint32_t> frameMs_;
     bool scriptWaitsForNet_{std::getenv("HP2_INPUT_SCRIPT_NET") != nullptr};
     DrawAudit audit_;
     bool softwareAudio_{};
