@@ -2364,7 +2364,7 @@ void EcstasyFrame::AddPolygon(const frontend::FlailerPoly& polygon,
     command.uiPlacement=placement;
     command.polygon=&polygon;command.texture=texture;command.view=&view;command.target=view.target;
     if(neutralTextureOperand)command.orderingTexture=orderingTexture;
-    std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+    std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
     command.rasterState=polygon.rasterState;command.layer=layer;command.alphaScale=alphaScale;
     command.depthSorted=texture->requiresDepthSort;
     if(command.depthSorted) {
@@ -2560,7 +2560,7 @@ void EcstasyFrame::RenderScreenPolygon(const frontend::FlailerPoly& polygon,
     command.polygon=owned.get();command.texture=texture;command.view=&view;command.target=view.target;
     command.rasterState=owned->rasterState;command.zWriteEnabled=zWriteEnabled_;
     command.depthSorted=texture->requiresDepthSort;command.sortDepth=polygon.vertices[0].position[2];
-    std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+    std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
     worldPolygons_.push_back(std::move(owned));
     try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
 }
@@ -2714,7 +2714,7 @@ void EcstasyFrame::OverlayRVMImages(const CarCinematicServices& views,ResourceRe
         }
         EcstasyDrawCommand command;command.kind=EcstasyDrawKind::MirrorOverlayPolygon;
         command.polygon=polygon.get();command.texture=texture;command.view=&rear;command.target=rear.target;
-        std::copy(rear.matrices.clipToScreen,rear.matrices.clipToScreen+16,command.clipToScreen.begin());
+        std::copy_n(rear.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
         command.rasterState=polygon->rasterState;command.zWriteEnabled=zWriteEnabled_;
         command.depthSorted=texture->requiresDepthSort;command.sortDepth=maximum;
         worldPolygons_.push_back(std::move(polygon));
@@ -2861,7 +2861,7 @@ void EcstasyFrame::DisplayRVMs(const CarCinematicServices& views,const CarCinema
     }
     EcstasyDrawCommand command;command.kind=EcstasyDrawKind::RenderTargetPolygon;
     command.polygon=polygon.get();command.view=&destination;command.target=destination.target;
-    std::copy(destination.matrices.clipToScreen,destination.matrices.clipToScreen+16,command.clipToScreen.begin());
+    std::copy_n(destination.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
     command.sampledTarget=rear.target;command.zWriteEnabled=zWriteEnabled_;
     command.rasterState=polygon->rasterState;
     worldPolygons_.push_back(std::move(polygon));
@@ -2969,7 +2969,7 @@ void EcstasyFrame::DisplayRadialBlur(const CarCinematicServices& views)
             command.polygon=owned.get();command.texture=view.radialBlurTexture;
             command.view=&view;command.target=view.target;command.rasterState=polygon.rasterState;
             command.zWriteEnabled=zWriteEnabled_;
-            std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+            std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
             worldPolygons_.push_back(std::move(owned));
             try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
         }
@@ -3010,7 +3010,7 @@ void EcstasyFrame::DisplayBlendPrevious(const CarCinematicServices& views)
         command.polygon=polygon.get();command.view=&view;command.target=view.target;
         command.sampledTarget=previous;command.sampledPreviousFrame=true;
         command.zWriteEnabled=zWriteEnabled_;command.rasterState=polygon->rasterState;
-        std::copy(view.matrices.clipToScreen,view.matrices.clipToScreen+16,command.clipToScreen.begin());
+        std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(command.clipToScreen));
         worldPolygons_.push_back(std::move(polygon));
         try {commands_.push_back(command);}catch(...) {worldPolygons_.pop_back();throw;}
         AttachSolidPolys(); // PAL10F670 calls10BB20: history solid chain only.
@@ -3018,7 +3018,7 @@ void EcstasyFrame::DisplayBlendPrevious(const CarCinematicServices& views)
 }
 
 namespace {
-void CaptureMaterialProjection(std::array<float,16>& output,const TextureInfo& texture,
+void CaptureMaterialProjection(CommandMatrix& output,const TextureInfo& texture,
     const CarCinematicScreen& view,bool defaultCaptured=false)
 {
     // PAL AttachSolidPolys10BC0C/10BC54..10BC78 and
@@ -3031,13 +3031,14 @@ void CaptureMaterialProjection(std::array<float,16>& output,const TextureInfo& t
         throw std::runtime_error("World material lost its original projection selector");
     const auto mode=texture.descriptor->authoredRecord[0x75];
     if(mode!=1 && mode!=2) {
-        if(!defaultCaptured)std::copy_n(view.matrices.clipToScreen,16,output.begin());
+        if(!defaultCaptured)std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(output));
         return;
     }
     const auto& projection=mode==1 ? view.matrices.nearProjection:view.matrices.frustumProjection;
-    output.fill(0.0f);
-    for(std::size_t axis=0;axis<3;++axis)output[axis*5]=projection.diagonal[axis];
-    std::copy(projection.translation,projection.translation+4,output.begin()+12);
+    auto* values=WriteMatrix(output);
+    std::fill_n(values,16,0.0f);
+    for(std::size_t axis=0;axis<3;++axis)values[axis*5]=projection.diagonal[axis];
+    std::copy(projection.translation,projection.translation+4,values+12);
 }
 }
 
@@ -3057,8 +3058,8 @@ void EcstasyFrame::RenderPolygon3D(const frontend::FlailerPoly& polygon,
     command.textureQScale=view.pixelScale;
     CaptureMaterialProjection(command.clipToScreen,*texture,view);
     command.texture=texture;command.view=&view;command.target=view.target;
-    std::copy(localToWorld,localToWorld+16,command.localToWorld.begin());
-    eMulMatrix(command.localToClip.data(),localToWorld,view.matrices.worldToClip);
+    std::copy_n(localToWorld,16,WriteMatrix(command.localToWorld));
+    eMulMatrix(WriteMatrix(command.localToClip),localToWorld,view.matrices.worldToClip);
     command.rasterState=polygon.rasterState;command.drawFlags=0x200u;
     command.vertexOrder={0,1,3,2};command.depthSorted=texture->requiresDepthSort;
     if (command.depthSorted) {
@@ -3099,8 +3100,8 @@ void EcstasyFrame::RenderWorldStrip(const std::vector<frontend::FlailerPolyVerte
     CaptureMaterialProjection(command.clipToScreen,texture,view);
     command.texture=&texture;command.view=&view;command.target=view.target;
     command.zWriteEnabled=zWriteEnabled_;command.drawFlags=0x200u;
-    std::copy(localToWorld,localToWorld+16,command.localToWorld.begin());
-    eMulMatrix(command.localToClip.data(),localToWorld,view.matrices.worldToClip);
+    std::copy_n(localToWorld,16,WriteMatrix(command.localToWorld));
+    eMulMatrix(WriteMatrix(command.localToClip),localToWorld,view.matrices.worldToClip);
     command.depthSorted=texture.requiresDepthSort;
     if(command.depthSorted) {
         float depth[4];eMulVector3(depth,view.matrices.worldToView,vertices.front().position.data());
@@ -3136,14 +3137,16 @@ EcstasyFrame::StripCaptureState EcstasyFrame::CaptureStripState(const float loca
     auto& base=state.command;
     base.kind=EcstasyDrawKind::SolidStrip;base.zWriteEnabled=zWriteEnabled_;
     base.view=&view;base.target=view.target;base.textureQScale=view.pixelScale;
-    if(lightContext)base.lightContext=std::make_shared<const SceneLightContext>(*lightContext);
-    std::copy_n(localToWorld,16,base.localToWorld.begin());
-    eMulMatrix(base.localToClip.data(),localToWorld,view.matrices.worldToClip);
+    if(lightContext)WriteLight(base.lightContext,*lightContext);
+    std::copy_n(localToWorld,16,WriteMatrix(base.localToWorld));
+    eMulMatrix(WriteMatrix(base.localToClip),localToWorld,view.matrices.worldToClip);
     if(dashboardProjection_) {
         const auto& projection=view.matrices.frustumProjection;
-        for(std::size_t axis=0;axis<3;++axis)base.clipToScreen[axis*5]=projection.diagonal[axis];
-        std::copy_n(projection.translation,4,base.clipToScreen.begin()+12);
-    } else std::copy_n(view.matrices.clipToScreen,16,base.clipToScreen.begin());
+        auto* values=WriteMatrix(base.clipToScreen);
+        std::fill_n(values,16,0.0f);
+        for(std::size_t axis=0;axis<3;++axis)values[axis*5]=projection.diagonal[axis];
+        std::copy_n(projection.translation,4,values+12);
+    } else std::copy_n(view.matrices.clipToScreen,16,WriteMatrix(base.clipToScreen));
     return state;
 }
 
@@ -4160,6 +4163,7 @@ void EcstasyFrame::MarkSubmitted()
 // destructors' walk waited for each one's line in turn. (A/B, rsx_debug U: without this pass.)
 static void releaseDrawCommands(std::vector<EcstasyDrawCommand>& commands) noexcept
 {
+#if !defined(HP2_SHARED_FRAME_STATE) // shared state: nothing to release
     if(!hp2::TestActive(hp2::kTestPlainRelease)) {
         auto* data=commands.data();
         const auto count=commands.size();
@@ -4170,6 +4174,7 @@ static void releaseDrawCommands(std::vector<EcstasyDrawCommand>& commands) noexc
             data[index].lightContext.reset();
         }
     }
+#endif
     commands.clear();
 }
 void EcstasyFrame::Complete(RetiredStorage* retired)
@@ -4216,6 +4221,9 @@ void EcstasyFrame::BeginNextFrame()
         retainedStrips_.empty() && worldPolygons_.empty() && liveWorldStrips_==0 &&
         animatedStrips_.empty() && liveParticleGroups_==0 && !textureAnimationResources_,
         "Completed graphics frame still owns a submitted borrower");
+#if defined(HP2_SHARED_FRAME_STATE)
+    frameArena.Reset(); // the state the last capture's commands pointed at
+#endif
     zWriteEnabled_=true;dashboardProjection_=false;inGameMaterials_=false;pendingAlphaBegin_=0;nextAlphaGroup_=0;nextFeedbackGroup_=0;
     displayTranslation_={};sourceDisplayExtent_={};textureTime_=0;
     environment_=nullptr;frontendEnvironmentTexture_=nullptr;specularFalloffTexture_=nullptr;

@@ -199,6 +199,9 @@ struct SceneryResources::PausedView {
     } inputs;
     std::vector<const LightGroup*> lightGroups;
     std::vector<EcstasyDrawCommand> commands;
+#if defined(HP2_SHARED_FRAME_STATE)
+    FrameArena arena; // what `commands` point at
+#endif
     std::uint64_t alphaGroups{};
     std::int32_t zone{};
     SceneryNativeRenderStatistics statistics;
@@ -1220,6 +1223,9 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             cached.lightGroups=resources->Lights().Groups();
             cached.commands.assign(frame.commands_.begin()+start,frame.commands_.end());
             for(auto& command:cached.commands)if(command.alphaGroup)command.alphaGroup-=startAlphaGroup;
+#if defined(HP2_SHARED_FRAME_STATE)
+            cached.arena.Reset();OwnFrameState(cached.commands,cached.arena);
+#endif
             cached.alphaGroups=frame.nextAlphaGroup_-startAlphaGroup;
             cached.zone=currentZoneNumber;
             cached.statistics=nativeRenderStatistics_;

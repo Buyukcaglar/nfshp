@@ -520,6 +520,7 @@ void carReplayAnimationResourceEndFixup(CarReplayAnimationRegistry* registry);
 #include <optional>
 #include <unordered_map>
 #include "indep/inc/eLight.hpp"
+#include "indep/inc/FrameArena.hpp"
 
 struct EditorMarkerResources;
 struct EditorMarkerTexture;
@@ -840,7 +841,7 @@ struct EcstasyDrawCommand {
     const EditorMarkerLightMaterial* lightMaterial{};
     // The captured value is shared by the model's strips and material
     // passes. The pause cache can retain these packets across frame reuse.
-    std::shared_ptr<const SceneLightContext> lightContext;
+    CommandLight lightContext; // FrameArena.hpp: shared on the Vita
     const CarCinematicScreen* view{};
     const EcstasyRenderTarget* target{};
     // DisplayRVMs borrows the real source target; this is not a TextureInfo
@@ -853,9 +854,9 @@ struct EcstasyDrawCommand {
     // Captured after the frame's 3D image was complete (EcstasyFrame::MarkOverlayStart): the
     // HUD. A backend may filter the image before it draws these (PS3: FXAA).
     bool overlay{};
-    std::array<float,16> localToWorld{};
-    std::array<float,16> localToClip{};
-    std::array<float,16> clipToScreen{};
+    CommandMatrix localToWorld{};
+    CommandMatrix localToClip{};
+    CommandMatrix clipToScreen{};
     std::array<std::uint32_t,4> rasterState{};
     std::int32_t layer{};
     std::int32_t clipClass{};
