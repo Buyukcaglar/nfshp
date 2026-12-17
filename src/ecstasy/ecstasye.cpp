@@ -1664,6 +1664,9 @@ void classifyStrips(std::vector<EcstasyVisibleStrip>& output,const EditorMarkerM
         if(prefetching && index+4<strips.size()) {
             const auto* ahead=reinterpret_cast<const char*>(&strips[index+4]);
             __builtin_prefetch(ahead);__builtin_prefetch(ahead+63);
+#if defined(__vita__)
+            __builtin_prefetch(ahead+32); // 32-byte lines
+#endif
         }
 #else
         (void)strips;(void)index;(void)prefetching;

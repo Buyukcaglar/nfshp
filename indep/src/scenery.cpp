@@ -207,6 +207,17 @@ struct SceneryResources::PausedView {
     SceneryNativeRenderStatistics statistics;
 };
 
+// When a view's instances are prepared and captured on the job pool, and how finely. A strip's
+// capture takes 2-3 us on the Vita and a dispatch 10-20 us (VitaJobPool.hpp), so its smaller
+// views (the mirror, the environment map's faces) are worth sharing too.
+#if defined(__vita__)
+constexpr std::size_t kParallelDraws=24,kDrawsPerPrepareJob=8,kParallelCaptureDraws=12,
+    kParallelCaptureStrips=128,kDrawsPerCaptureWorker=6;
+#else
+constexpr std::size_t kParallelDraws=128,kDrawsPerPrepareJob=32,kParallelCaptureDraws=64,
+    kParallelCaptureStrips=1024,kDrawsPerCaptureWorker=32;
+#endif
+
 struct SceneryResources::SectionStorage {
     ScenerySection native{};
     std::vector<SceneryModel> models;
@@ -1058,13 +1069,14 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
     if(profileSplit)HP2_PROFILE_SWITCH(kProfileSceneryPrepare);
     std::optional<SceneLightContext> worldContext;
     const auto cpus=NativeSceneEffectiveHardwareConcurrency();
-    const bool prepareInParallel=draws.size()>=128 && cpus>1;
+    const bool prepareInParallel=draws.size()>=kParallelDraws && cpus>1;
     if(prepareInParallel) {
         if(stripVisibilityScratch_.size()<draws.size())stripVisibilityScratch_.resize(draws.size());
         if(resources)preparedLights.resize(draws.size());
         const auto state=frame.ApplicationState();
         const auto* environment=frame.EnvironmentMatrix();
-        const auto jobs=std::min<std::size_t>(cpus*2u,(draws.size()+31u)/32u);
+        const auto jobs=std::min<std::size_t>(cpus*(128u/kDrawsPerPrepareJob/2u),
+            (draws.size()+kDrawsPerPrepareJob-1u)/kDrawsPerPrepareJob);
         RunNativeSceneJobs(jobs,[&](std::size_t job) {
             const auto first=draws.size()*job/jobs,last=draws.size()*(job+1)/jobs;
             for(auto index=first;index<last;++index) {
@@ -1142,7 +1154,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
             needsWorldContext|=draws[last].identity && !prepared.strips.empty();
             ++last;
         }
-        if(last-first<64 || stripCount<1024) {
+        if(last-first<kParallelCaptureDraws || stripCount<kParallelCaptureStrips) {
             while(first<last)captureDraw(frame,first++);
             continue;
         }
@@ -1162,7 +1174,7 @@ void SceneryResources::Render(const CarCinematicScreen& view,EcstasyFrame& frame
                 if(inserted)entry->second=textureInfoForDescriptor(binding.texture);
             }
         }
-        const auto workers=std::min<std::size_t>(cpus,(last-first+31u)/32u);
+        const auto workers=std::min<std::size_t>(cpus,(last-first+kDrawsPerCaptureWorker-1u)/kDrawsPerCaptureWorker);
         auto& scratch=frame.sceneryCaptureScratch_;
         while(scratch.size()<workers)scratch.push_back(std::make_unique<EcstasyFrame>());
         for(std::size_t index=0;index<workers;++index) {
