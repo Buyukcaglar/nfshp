@@ -1642,6 +1642,7 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   | Prefetch by 32-byte lines (the PPU's 128 before) | 39.1 | 36.4 |
   | Draw list in chunks, read in place (benchmark) | 37.6 | 33.9 |
   | O3 and link-time optimization (benchmark) | 33.9 | 33.1 |
+  | Profile-guided, trained on another track (seed 66, benchmark) | 33.1 | 32.4 |
 
 - **Costs measured on the console** (`bench` switch): `steady_clock::now` 6.3 us, process time
   0.4-0.7 us, malloc and free 1 us, a thread-local 0.4 us, a cache miss 0.14 us. A job dispatch
@@ -1666,7 +1667,18 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   is not from this work. To compare with the PS2 and the Vita.
 - Not checked yet: a network race with the new pacing.
 - **Left:** the busiest scenes, later in the race, take 50-60 ms. The game thread's time is spread over some 30
-  sections of 1-9%. Profile-guided optimization is to be trained again with a sound build.
+  sections of 1-9%.
+- **Profile-guided build (18 Dec), the one now installed:** the instrumented O3 build ran a
+  330 s training race at 16-20 fps (seed 66; the 8 Dec attempt, without -O, made 1-2). Built
+  with that profile: 32.38 ms against 33.08 in the benchmark (-2%), the same simulation hashes,
+  menus and movies at 60 fps. `NFSHP2Vita-pgo-use.vpk`. Retrain after code changes.
+- **Pause (18 Dec):** pausing in a race keeps the scene behind the menu (39 fps); resuming works.
+- **Open: the autopilot's car can wedge itself against a wall** with Vita pacing and never
+  reverse. Seed 20261202 on the Vita (627, -111, lap 1) and on x64 with `HP2_FRAME_MS` (283,
+  -1183); with 1/60 s steps that race finishes (x64, PS3). Six other seeds finished with Vita
+  pacing. To find out whether the recovery action (`aidriver.cpp`, `driverAIActionRecoveryPriority`)
+  depends on the step length, and whether opponents can be caught the same way.
+- **Network race with the new pacing (x64 pair, HP2_FRAME_MS=33):** 207 sim.check lines agree.
 
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
