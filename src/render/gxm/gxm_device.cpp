@@ -1581,6 +1581,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             if (target && target->id >= 7 && target->id <= 14 && !options.targetSize[target->id][0] &&
                 EnsureOffscreen(target->id, target->width, target->height))
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
+    builder.BuildInChunks(threaded ? 6 : 0);
     HP2_RENDER_DETAIL(1201); // the draw list (its own marks 11xx)
     builder.Build(frame, options);
     const auto built = Clock::now();

@@ -190,6 +190,8 @@ public:
     // instead of being copied into one (a third copy of the frame's vertices, which the
     // PS3's memory could not afford). Read them through the accessors below; Vertices()
     // and Indices() are only valid when parts are merged (the default).
+    // Builds large frames in this many chunks on the scene job pool instead of in two shares.
+    void BuildInChunks(std::size_t chunks) noexcept { chunks_ = chunks; }
     void KeepPartsSeparate(bool separate) noexcept { separateParts_ = separate; }
     const std::vector<DrawVertex>& Vertices() const noexcept { return vertices_; }
     const std::vector<std::uint32_t>& Indices() const noexcept { return indices_; }
@@ -246,7 +248,8 @@ private:
     // rebalanced). Returns the split, or ~0 when the frame was built in one part.
     std::size_t BuildParts(const EcstasyFrame& frame, const DrawListOptions& options, bool digests,
         std::size_t fixedSplit);
-    void Merge(bool withSecond);
+    void Merge(bool withSecond, std::size_t moreParts = 0);
+    void AppendPart(const Output& part);
     struct HeadView {
         const std::vector<DrawVertex>& vertices;
         const std::vector<std::uint32_t>& indices;
@@ -268,6 +271,8 @@ private:
     std::vector<const std::array<std::uint32_t, 256>*> palettes_;
     DrawListStatistics statistics_;
     Output first_, second_;
+    std::vector<Output> more_; // the chunks after the first (BuildInChunks)
+    std::size_t chunks_{};
     bool parallel_{};
     bool separateParts_{};
     bool split_{}; // this frame's second half lives in second_

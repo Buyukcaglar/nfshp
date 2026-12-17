@@ -1702,6 +1702,19 @@ std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawLis
         Merge(false);
         return none;
     }
+    if (chunks_ > 1) {
+        // Claimed one by one from the job pool: a worker without a core while the game thread
+        // simulates takes chunks as soon as that thread waits for this frame's retirement.
+        more_.resize(chunks_ - 1);
+        const auto count = commands.size();
+        RunNativeSceneJobs(chunks_, [&](std::size_t chunk) {
+            BuildRange(frame, options, count * chunk / chunks_, count * (chunk + 1) / chunks_, chunk ? more_[chunk - 1] : first_);
+        }, 2, 3);
+        HP2_RENDER_DETAIL(1108); // merge
+        HP2_PROFILE(hp2::kProfileDrawListMerge);
+        Merge(false, more_.size());
+        return none;
+    }
     // The worker builds the second part. Split by command count: estimating each command's
     // cost read every strip once more (1-2 ms a frame on the PPU, all of it waited for), and
     // the rebalancing below moves the share to where both parts take equally long anyway.
@@ -1781,7 +1794,60 @@ std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawLis
     return split;
 }
 
-void DrawListBuilder::Merge(bool withSecond)
+// Appends one part's output to the merged list, its references moved past what is there.
+void DrawListBuilder::AppendPart(const Output& part)
+{
+    const auto vertexBase = static_cast<std::uint32_t>(Head().vertices.size());
+    const auto indexBase = static_cast<std::uint32_t>(Head().indices.size());
+    if (!split_) { // separate parts stay in their own arrays
+        vertices_.insert(vertices_.end(), part.vertices.begin(), part.vertices.end());
+        indices_.reserve(indices_.size() + part.indices.size());
+        for (const auto index : part.indices) indices_.push_back(index + vertexBase);
+    }
+    const auto residentBase = static_cast<std::int32_t>(residents_.size());
+    const auto transformBase = static_cast<std::uint32_t>(transforms_.size());
+    const auto lightingBase = static_cast<std::uint32_t>(lightings_.size());
+    transforms_.insert(transforms_.end(), part.transforms.begin(), part.transforms.end());
+    lightings_.insert(lightings_.end(), part.lightings.begin(), part.lightings.end());
+    residents_.reserve(residents_.size() + part.residents.size());
+    for (const auto& source : part.residents) {
+        if (&source + 4 < part.residents.data() + part.residents.size()) PrefetchLines(&source + 4, sizeof(ResidentStrip));
+        auto resident = source;
+        resident.transform += transformBase;
+        resident.lighting += lightingBase;
+        residents_.push_back(resident);
+    }
+    for (const auto index : part.missing) missing_.push_back(index + static_cast<std::uint32_t>(residentBase));
+    for (const auto* palette : part.palettes)
+        if (std::find(palettes_.begin(), palettes_.end(), palette) == palettes_.end()) palettes_.push_back(palette);
+    batches_.reserve(batches_.size() + part.batches.size());
+    for (const auto& source : part.batches) {
+        if (&source + 4 < part.batches.data() + part.batches.size()) PrefetchLines(&source + 4, sizeof(DrawBatch));
+        auto batch = source;
+        if (batch.resident >= 0) {
+            batch.resident += residentBase;
+            batches_.push_back(batch);
+            continue;
+        }
+        batch.firstIndex += indexBase;
+        if (!batches_.empty() && batches_.back().SameState(batch) &&
+            batches_.back().firstIndex + batches_.back().indexCount == batch.firstIndex)
+            batches_.back().indexCount += batch.indexCount;
+        else
+            batches_.push_back(batch);
+    }
+    const auto& more = part.statistics;
+    statistics_.commands += more.commands;
+    statistics_.triangles += more.triangles;
+    statistics_.skippedPasses += more.skippedPasses;
+    statistics_.skippedTargets += more.skippedTargets;
+    statistics_.emptyScissor += more.emptyScissor;
+    statistics_.residentStrips += more.residentStrips;
+    statistics_.litVertices += more.litVertices;
+    statistics_.reflectionVertices += more.reflectionVertices;
+}
+
+void DrawListBuilder::Merge(bool withSecond, std::size_t moreParts)
 {
     // The first range's output becomes the result; the second is appended with its
     // vertex and index references moved past the first, and joined at the seam when the
@@ -1803,56 +1869,8 @@ void DrawListBuilder::Merge(bool withSecond)
         second_.vertices.clear();
         second_.indices.clear();
     }
-    if (withSecond) {
-        const auto vertexBase = static_cast<std::uint32_t>(Head().vertices.size());
-        const auto indexBase = static_cast<std::uint32_t>(Head().indices.size());
-        if (!split_) {
-            vertices_.insert(vertices_.end(), second_.vertices.begin(), second_.vertices.end());
-            indices_.reserve(indices_.size() + second_.indices.size());
-            for (const auto index : second_.indices) indices_.push_back(index + vertexBase);
-        }
-        const auto residentBase = static_cast<std::int32_t>(residents_.size());
-        const auto transformBase = static_cast<std::uint32_t>(transforms_.size());
-        const auto lightingBase = static_cast<std::uint32_t>(lightings_.size());
-        transforms_.insert(transforms_.end(), second_.transforms.begin(), second_.transforms.end());
-        lightings_.insert(lightings_.end(), second_.lightings.begin(), second_.lightings.end());
-        residents_.reserve(residents_.size() + second_.residents.size());
-        for (const auto& source : second_.residents) {
-            if (&source + 4 < second_.residents.data() + second_.residents.size()) PrefetchLines(&source + 4, sizeof(ResidentStrip));
-            auto resident = source;
-            resident.transform += transformBase;
-            resident.lighting += lightingBase;
-            residents_.push_back(resident);
-        }
-        for (const auto index : second_.missing) missing_.push_back(index + static_cast<std::uint32_t>(residentBase));
-        for (const auto* palette : second_.palettes)
-            if (std::find(palettes_.begin(), palettes_.end(), palette) == palettes_.end()) palettes_.push_back(palette);
-        batches_.reserve(batches_.size() + second_.batches.size());
-        for (const auto& source : second_.batches) {
-            if (&source + 4 < second_.batches.data() + second_.batches.size()) PrefetchLines(&source + 4, sizeof(DrawBatch));
-            auto batch = source;
-            if (batch.resident >= 0) {
-                batch.resident += residentBase;
-                batches_.push_back(batch);
-                continue;
-            }
-            batch.firstIndex += indexBase;
-            if (!batches_.empty() && batches_.back().SameState(batch) &&
-                batches_.back().firstIndex + batches_.back().indexCount == batch.firstIndex)
-                batches_.back().indexCount += batch.indexCount;
-            else
-                batches_.push_back(batch);
-        }
-        const auto& more = second_.statistics;
-        statistics_.commands += more.commands;
-        statistics_.triangles += more.triangles;
-        statistics_.skippedPasses += more.skippedPasses;
-        statistics_.skippedTargets += more.skippedTargets;
-        statistics_.emptyScissor += more.emptyScissor;
-        statistics_.residentStrips += more.residentStrips;
-        statistics_.litVertices += more.litVertices;
-        statistics_.reflectionVertices += more.reflectionVertices;
-    }
+    if (withSecond) AppendPart(second_);
+    for (std::size_t index = 0; index < moreParts; ++index) AppendPart(more_[index]);
     statistics_.batches = static_cast<std::uint32_t>(batches_.size());
     statistics_.residentTransforms = static_cast<std::uint32_t>(transforms_.size());
     statistics_.residentLightings = static_cast<std::uint32_t>(lightings_.size());
@@ -1863,14 +1881,17 @@ void DrawListBuilder::Merge(bool withSecond)
         using Value = typename std::decay_t<decltype(values)>::value_type;
         if (values.capacity() * sizeof(Value) >= (1u << 20) && values.capacity() > values.size() * 4) values.shrink_to_fit();
     };
-    for (auto* part : {&first_, &second_}) {
-        trim(part->vertices);
-        trim(part->indices);
-        trim(part->batches);
-        trim(part->residents);
-        trim(part->transforms);
-        trim(part->lightings);
-    }
+    const auto trimPart = [&](Output& part) {
+        trim(part.vertices);
+        trim(part.indices);
+        trim(part.batches);
+        trim(part.residents);
+        trim(part.transforms);
+        trim(part.lightings);
+    };
+    trimPart(first_);
+    trimPart(second_);
+    for (auto& part : more_) trimPart(part);
     trim(vertices_);
     trim(indices_);
     trim(batches_);
