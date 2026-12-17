@@ -34,6 +34,10 @@ if ($Pgo) {
 }
 $env:VITASDK = $VitaSdk
 $env:PATH = "$Msys;$VitaSdk\bin;$env:PATH"
+# GCC runs the link-time partitions in parallel only through a make program; without one it
+# takes them one after another, without a word (25 minutes).
+$make = Join-Path $Msys '..\..\usr\bin\make.exe'
+if (-not $env:MAKE -and (Test-Path $make)) { $env:MAKE = (Resolve-Path $make).Path -replace '\\', '/' }
 if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
     & cmake -S $root -B $build -G Ninja "-DCMAKE_TOOLCHAIN_FILE=$VitaSdk/share/vita.toolchain.cmake" `
         @options -DHP2_ENABLE_VULKAN=OFF
