@@ -62,7 +62,8 @@ if(VITA)
         # what ran at least sum_max / hot-bb-count-fraction times; sum_max is the audio mixer's
         # sample loop, which runs in real time while the instrumented game made 1-2 frames a
         # second: with the default fraction (10000) almost all game code was "cold" (optimized
-        # for size, nothing inlined, 5 times slower). Hot here: anything run 100 times or so.
+        # for size, nothing inlined). Hot here: anything run 100 times or so. (The build judged 5
+        # times slower on 8 Dec also lacked any -O flag, so the default was never measured fairly.)
         set(HP2_VITA_PGO_USE -fprofile-use -fprofile-correction -fprofile-partial-training -fno-profile-values
             -fno-profile-reorder-functions --param=hot-bb-count-fraction=10000000)
         add_compile_options(${HP2_VITA_PGO_USE} -Wno-missing-profile -Wno-error=coverage-mismatch)

@@ -1618,6 +1618,43 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   - then the model visibility and capture hot spots, superseded captures, and fewer GXM
     calls per draw.
 
+### Vita race from 8-10 fps to 27-30 fps at full game speed (17 Dec)
+
+- **Why the owner found the 8 Dec install unplayable, menus and movies included:** it was the
+  profile-guided build, compiled without any `-O` flag. A mistyped option left
+  `CMAKE_BUILD_TYPE` empty. `build_vita.ps1` now refuses such a build. In a sound build the
+  movies and menus hold 60 fps.
+- **Pacing.** The PS2 takes one step per picture, 1/60 to 3/60 s long. The port's 60 Hz catch-up
+  took up to five steps a picture. The Vita now paces like the PS2 (`MaximumStepIntervals`);
+  restored replays, Joylogs and network races keep 1/60 s steps.
+- **Benchmark.** `race.py --bench` (switch `even_step`) makes every step 2/60 s, so a seeded race
+  draws the same frames in each run; `bench.py` compares two logs and their sim.check hashes. Two
+  runs of one build agree within 1%. Without it a race reaches other scenes as its speed
+  changes, and runs of one build differ by 5 ms: the first five figures below carry that noise.
+- **What made the difference** (ms a frame, seeded race):
+
+  | Change | Before | After |
+  |---|---|---|
+  | PS2 pacing (fixed 60 Hz steps before) | 104.6 | 78.1 |
+  | One specialised fragment program per draw state (GPU bound before) | 78.1 | 52.4 |
+  | Commands share matrices and light context; job pool on kernel semaphores | 52.4 | 47.6 |
+  | Batches listed per pass; smaller views on the job pool | 47.6 | 39.1 |
+  | Prefetch by 32-byte lines (the PPU's 128 before) | 39.1 | 36.4 |
+  | Draw list in chunks, read in place (benchmark) | 37.6 | 33.9 |
+  | O3 and link-time optimization (benchmark) | 33.9 | 33.1 |
+
+- **Costs measured on the console** (`bench` switch): `steady_clock::now` 6.3 us, process time
+  0.4-0.7 us, malloc and free 1 us, a thread-local 0.4 us, a cache miss 0.14 us. A job dispatch
+  cost 162-233 us through pthread condition variables, 9-18 us now. `SceKernelThreadInfo::runClocks`
+  only advances when a thread is switched out: it does not measure a span.
+- **Tried, no gain:** prefetching the lines an append is about to write (1.5% slower).
+- **Shaders.** All 204 fragment program variants ship in the package
+  (`src/render/gxm/shaders`; `compile_shaders` switch, then `console.py shaders`). They carry their
+  source's hash: make them again after a shader change.
+- **Release link 5 minutes instead of 25:** GCC's `-flto=auto` ran one job on Windows.
+- **Left:** the busiest scenes still take 40-45 ms. The game thread's time is spread over some 30
+  sections of 1-9%. Profile-guided optimization is to be trained again with a sound build.
+
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
 It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,
