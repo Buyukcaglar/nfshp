@@ -1099,10 +1099,6 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
                     batch.resident = static_cast<std::int32_t>(out.residents.size());
                     batch.firstIndex = 0;
                     batch.indexCount = indexCount;
-#if defined(__vita__)
-                    PrepareAppend(out.residents, 1);
-                    PrepareAppend(out.batches, 1);
-#endif
                     out.residents.push_back(resident);
                     out.statistics.triangles += indexCount / 3;
                     ++out.statistics.residentStrips;
