@@ -1618,7 +1618,7 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   - then the model visibility and capture hot spots, superseded captures, and fewer GXM
     calls per draw.
 
-### Vita race from 8-10 fps to 27-30 fps at full game speed (17 Dec)
+### Vita race from 8-10 fps to 24 fps average over a full race (17 Dec)
 
 - **Why the owner found the 8 Dec install unplayable, menus and movies included:** it was the
   profile-guided build, compiled without any `-O` flag. A mistyped option left
@@ -1652,7 +1652,11 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   (`src/render/gxm/shaders`; `compile_shaders` switch, then `console.py shaders`). They carry their
   source's hash: make them again after a shader change.
 - **Release link 5 minutes instead of 25:** GCC's `-flto=auto` ran one job on Windows.
-- **Left:** the busiest scenes still take 40-45 ms. The game thread's time is spread over some 30
+- **Checked:** a 330 s race on the release build: 24.4 fps on average, 10 s windows from 16.6 to
+  36.2, 0.97 of real-time speed, memory flat, no fault. The first 75 s alone average 27.5 fps.
+  On x64 the simulation equals 15883e2's in five seeded races (sim.check and per-car lines).
+  Not checked yet: the PS3 build, restored replays and a network race with the new pacing.
+- **Left:** the busiest scenes, later in the race, take 50-60 ms. The game thread's time is spread over some 30
   sections of 1-9%. Profile-guided optimization is to be trained again with a sound build.
 
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
