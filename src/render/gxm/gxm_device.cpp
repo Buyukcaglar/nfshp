@@ -1662,7 +1662,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         std::uint32_t partIndices = 0; // where this part's indices start
         for (std::size_t p = 0; p < partCount; partIndices += static_cast<std::uint32_t>(builder.Part(p).indices.size()), ++p)
         for (const auto& batch : builder.Part(p).batches) {
-            __builtin_prefetch(&batch + 4);
+            __builtin_prefetch(&batch + 6);
+            __builtin_prefetch(reinterpret_cast<const char*>(&batch + 7) - 1); // resident, firstIndex
             if (batch.target < 0 || batch.target > 14) continue;
             SceGxmTexture* texture = nullptr;
             if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) {
