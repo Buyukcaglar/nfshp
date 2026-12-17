@@ -465,7 +465,10 @@ if(VITA)
         # The --wrap implementations stay ordinary objects.
         set_source_files_properties(src/host/newlib_printf.c src/host/vita/vita_threads.c
             PROPERTIES COMPILE_OPTIONS -fno-lto)
-        target_link_options(NFSHP2Vita PRIVATE -ffp-contract=off -mtune=cortex-a9)
+        # CMake's -flto=auto counts one processor on Windows and links for 25 minutes; the last
+        # -flto wins. The jobs run through make (tools/vita/build_vita.ps1 finds one).
+        cmake_host_system_information(RESULT HP2_LTO_JOBS QUERY NUMBER_OF_LOGICAL_CORES)
+        target_link_options(NFSHP2Vita PRIVATE -flto=${HP2_LTO_JOBS} -ffp-contract=off -mtune=cortex-a9)
     endif()
     vita_create_self(eboot.bin NFSHP2Vita UNSAFE)
     # GXM shaders compiled on a real Vita (ux0:data/nfshp2/shaders) and copied into
