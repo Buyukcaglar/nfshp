@@ -94,6 +94,8 @@ def run(a):
     if '--no-autopilot' not in sys.argv:
         put('autopilot.txt', '1')
     put('race_seed.txt', SEED)
+    if '--bench' in sys.argv:
+        put('test.txt', 'even_step')  # the same frames every run, whatever they take
     if '--no-profile' not in sys.argv:
         put('profile.txt', '1')
     console.launch(a)

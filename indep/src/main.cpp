@@ -1233,6 +1233,8 @@ bool ApplicationRuntime::Tick()
     // A host that cannot run logical steps at real-time speed would otherwise
     // only catch up and never present; it gives up the time beyond its limit.
     // One step a picture (MaximumStepIntervals): the debt kept is what that one step can cover.
+    // Benchmark mode (race.py --bench): the next step is always due and never late.
+    const bool evenStep=s.longSteps && hp2::TestActive(hp2::kTestEvenStep);
     // The last step's choice: the clock still stands on that step here (pendingClockAdvance),
     // so the replay timeline cannot be asked yet.
     auto maximumLag=s.host.MaximumSimulationLag();
@@ -1382,7 +1384,8 @@ bool ApplicationRuntime::Tick()
             const bool sourceJoylog=s.joylog.stream || s.joylog.replaying || s.joylog.recording;
             s.longSteps=s.host.MaximumStepIntervals()>1 && !restoringFrame && !sourceJoylog && !hp2::net::InRace();
             const auto elapsed=restoringFrame ? s.replayStepSeconds:
-                static_cast<float>(s.longSteps ? s.simulationClock.IntervalsDue(observed,s.host.MaximumStepIntervals()):1u)/60.0f;
+                static_cast<float>(!s.longSteps ? 1u:hp2::TestActive(hp2::kTestEvenStep) ? 2u:
+                    s.simulationClock.IntervalsDue(observed,s.host.MaximumStepIntervals()))/60.0f;
             if(replay && !restoringFrame) {
                 // Joylog has no version marker for a different control law.
                 // Restored native/PAL replays use their own captured policy.
@@ -1580,7 +1583,7 @@ bool ApplicationRuntime::Tick()
                         if(car->visual)carDriverVisualAdvance(car->visual);
             s.pendingClockAdvance=true;
             HP2_STAGE(25);
-            s.simulationClock.CompleteStep(s.scheduledStepQuanta);
+            s.simulationClock.CompleteStep(s.longSteps && hp2::TestActive(hp2::kTestEvenStep) ? 1u:s.scheduledStepQuanta);
             // Cross-platform determinism check (test runs with a race seed): once a second of
             // world time, the random states and a byte-order-independent hash of every car.
             // Two platforms racing the same seed must log the same lines. Seeded test runs also log
@@ -1683,7 +1686,7 @@ bool ApplicationRuntime::Tick()
         // A due step that waits for the other machine's events (network race) is not catching up:
         // otherwise this loop captures again and again without a step and the tick never returns
         // to Poll, which receives those events (host and client both hung, 2026-12-04).
-        const bool catchingUp=s.simulationClock.UpdateDue(observed) && hp2::net::StepKnown();
+        const bool catchingUp=s.simulationClock.UpdateDue(observed) && !evenStep && hp2::net::StepKnown();
         s.SettleFrame();
         Require(s.frame->State()==EcstasyFrame::Phase::Complete || s.frame->Commands().empty(),"Previous CPU frame capture is still live");
         if(s.frame->State()==EcstasyFrame::Phase::Complete)s.frame->BeginNextFrame();
@@ -1754,7 +1757,7 @@ bool ApplicationRuntime::Tick()
     sourceMeasure.Finish();
     HP2_STAGE(45);
     const auto capturedUpdateMs=static_cast<double>(s.sourceUpdateTiming.totalNanoseconds-sourceBefore)*1.0e-6;
-    const bool simulationBehind=s.simulationClock.UpdateDue(observed) && hp2::net::StepKnown(); // see catchingUp
+    const bool simulationBehind=s.simulationClock.UpdateDue(observed) && !evenStep && hp2::net::StepKnown(); // see catchingUp
     if(!reusedPreparation && (simulationBehind || !s.host.PresentationDue(s.host.FrameTime()))) {
         // Keep the sealed scene when the cap is the only reason to wait. A new
         // logical step retires it before advancing any of its resource owners.

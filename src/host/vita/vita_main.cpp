@@ -147,6 +147,7 @@ constexpr std::pair<const char*, hp2::TestSwitch> kTestSwitchNames[] = {
     {"overlap_check", hp2::kTestOverlapCheck},
     {"fixed_step", hp2::kTestFixedStep},
     {"uber_shader", hp2::kTestUberShader},
+    {"even_step", hp2::kTestEvenStep},
 };
 
 void ReadTestSwitches()

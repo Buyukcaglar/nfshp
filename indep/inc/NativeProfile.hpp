@@ -77,6 +77,7 @@ enum TestSwitch : int {
     kTestOverlapCheck,   // overlap_check: overlap, and the frame's borrowed objects digested (gxm.overlap)
     kTestFixedStep,      // fixed_step: 1/60 s steps with catch-up, as before 17 Dec (sim.check runs compare with it)
     kTestUberShader,     // uber_shader: one fragment program for every draw state, as before 17 Dec
+    kTestEvenStep,       // even_step: every step 2/60 s, taken at once: a seeded race is the same frames every run (race.py --bench)
     kTestSwitchCount
 };
 inline std::atomic<int> hp2TestModes[kTestSwitchCount]{};

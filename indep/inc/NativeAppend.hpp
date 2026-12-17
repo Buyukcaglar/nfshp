@@ -44,7 +44,7 @@ inline void PrefetchLines(const void* address, std::size_t bytes) noexcept
 // nothing is lost; the line holding the end itself is left alone (elements before the end may
 // share it). At most 4 KB ahead: lines zeroed far ahead of their writes leave the 512 KB L2
 // again first, and are then written back and read once more. Nothing when the vector must grow
-// for these elements (new storage), and nothing off the PS3.
+// for these elements (new storage). The Vita prefetches instead; nothing elsewhere.
 template<class T>
 inline void PrepareAppend(std::vector<T>& vector, std::size_t count) noexcept
 {
@@ -57,6 +57,11 @@ inline void PrepareAppend(std::vector<T>& vector, std::size_t count) noexcept
     const auto capacityEnd = reinterpret_cast<std::uintptr_t>(vector.data() + vector.capacity());
     for (auto line = (used + kLine - 1) & ~(kLine - 1); line < end && line + kLine <= capacityEnd; line += kLine)
         __asm__ volatile("dcbz 0,%0" : : "r"(line) : "memory");
+#elif defined(__vita__)
+    // The Cortex-A9 has no line allocation without a read for user code (a store miss reads the
+    // line, 0.14 us): the lines of an element two appends ahead are asked for instead.
+    if (vector.capacity() - vector.size() < count + 3) return;
+    PrefetchLines(vector.data() + vector.size() + count + 1, sizeof(T));
 #else
     (void)vector;
     (void)count;
