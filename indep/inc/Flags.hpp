@@ -251,6 +251,8 @@ public:
     using Clock=std::chrono::steady_clock;
     void Reset(Clock::time_point now) noexcept;
     bool UpdateDue(Clock::time_point now) const noexcept;
+    // The 1/60 s intervals due at `now`, 1..maximum (one step that covers them all).
+    std::uint32_t IntervalsDue(Clock::time_point now,std::uint32_t maximum) const noexcept;
     void CompleteStep(std::uint32_t elapsedQuanta=60);
     // Drops logical time older than maximumLag (a host too slow to ever catch up).
     // Returns true when time was dropped.
@@ -303,6 +305,11 @@ public:
     // Hosts whose logical updates can take longer than real time set a limit on
     // how far the simulation may fall behind; zero keeps the whole debt.
     virtual NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept {return {};}
+    // The longest logical step, in 1/60 s. 1: always 1/60 s, and a late frame catches up with
+    // several steps. 3: as the PS2, one step a picture, as long as the picture took, within
+    // 1/60..3/60 s (gameTimePrepareRealTimestep, the NTSC limits): beyond that the game slows
+    // down. Network races, Joylogs and restored replays keep their own steps.
+    virtual std::uint32_t MaximumStepIntervals() const noexcept {return 1;}
     // The movie player and other legacy consumers read the two video-blank
     // counters (graphicsVBlankCount, platformVideoBlankCount). The Windows host
     // publishes them from its window clock. Hosts that return true here let the

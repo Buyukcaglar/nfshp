@@ -103,14 +103,15 @@ def shot(a, name):
     print(local, 'foreground=%s' % info.get('foreground'))
 
 
-def switch(a, name, text=None):
+def switch(a, name, text=None, quiet=False):
     remote = DATA + '/' + SWITCHES[name]
     if text == 'off':
         try:
             a.rm(remote)
         except Exception:
             pass
-        print(name, 'off')
+        if not quiet:
+            print(name, 'off')
     else:
         a.put((text or name).encode(), remote)
         print(name, 'on:', text or name)
@@ -135,6 +136,15 @@ def main():
         raise SystemExit(__doc__)
     cmd, args = sys.argv[1], sys.argv[2:]
     a = agent()
+    if cmd in ('eboot', 'launch', 'close'):
+        # Refused while another session holds the console's lease (vwagent `own`).
+        with a.control('nfshp2'):
+            command(a, cmd, args)
+    else:
+        command(a, cmd, args)
+
+
+def command(a, cmd, args):
     if cmd == 'status':
         status(a)
     elif cmd == 'eboot':

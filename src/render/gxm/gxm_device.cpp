@@ -11,6 +11,7 @@
 // slot of geometry memory (vertices, indices, fog palettes) and a notification that the GPU
 // writes when the frame's last scene is done; a slot is reused only after its notification.
 // Texture memory a queued frame may still read is released only once that frame is done.
+#include "indep/inc/NativeProfile.hpp"
 #include "src/render/gxm/gxm_device.hpp"
 
 #include "src/render/common/draw_list.hpp"
@@ -39,6 +40,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <memory>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -289,6 +291,55 @@ float4 main(float4 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1,
     return r;
 }
 )cg";
+
+// The same rules with one draw state fixed at compile time: the same pixels, without the
+// per-pixel tests. It matters on this GPU: one program with `discard` in it turns off hidden
+// surface removal for every draw that uses it, so each overlapped pixel of the opaque world
+// was shaded in full, and a computed LOD makes each texture read wait for the shader.
+// Variant bits: 0..1 TFX, 2..3 alpha test, 4 untextured, 5 Select Car premultiply, 6 FIX alpha,
+// 7..8 LOD (0: one mip level, nothing to choose; 1: from the clip w; 2: from q; 3: constant),
+// 9 q is 1 at every vertex.
+enum : std::uint32_t {
+    kVariantUntextured = 1u << 4, kVariantPremultiply = 1u << 5, kVariantConstantAlpha = 1u << 6,
+    kVariantLodShift = 7, kVariantUnitQ = 1u << 9, kVariantCount = 1u << 10,
+};
+std::string FragmentVariantSource(std::uint32_t variant)
+{
+    const auto function = variant & 3u, test = (variant >> 2) & 3u, lod = (variant >> kVariantLodShift) & 3u;
+    const bool untextured = variant & kVariantUntextured, unitQ = variant & kVariantUnitQ;
+    std::string source = "float4 main(float4 vTexcoord : TEXCOORD0, float4 vColor : TEXCOORD1";
+    if (!untextured) source += ", uniform sampler2D uTexture : TEXUNIT0";
+    if (!untextured && lod) source += ", uniform float4 uLod";
+    if (variant & kVariantConstantAlpha) source += ", uniform float4 uBlend";
+    source += ") : COLOR\n{\n    float4 r;\n";
+    if (untextured) {
+        source += "    r = float4(vColor.rgb * (128.0 / 255.0), vColor.a);\n";
+    } else {
+        if (lod == 0) {
+            source += unitQ ? "    float4 s = tex2D(uTexture, vTexcoord.xy);\n"
+                            : "    float4 s = tex2Dproj(uTexture, vTexcoord.xyz);\n";
+        } else {
+            source += lod == 1 ? "    float lod = uLod.x * log2(abs(vTexcoord.w)) + uLod.z;\n"
+                : lod == 2     ? "    float lod = uLod.y * log2(abs(vTexcoord.z)) + uLod.z;\n"
+                               : "    float lod = uLod.z;\n";
+            source += unitQ ? "    float4 s = tex2Dlod(uTexture, float4(vTexcoord.xy, 0.0, lod));\n"
+                            : "    float4 s = tex2Dlod(uTexture, float4(vTexcoord.xy / vTexcoord.z, 0.0, lod));\n";
+        }
+        source += "    s.a = s.a * (255.0 / 128.0);\n";
+        source += function == 0 ? "    r = s * vColor;\n"
+            : function == 1     ? "    r = s;\n"
+            : function == 2     ? "    r = float4(s.rgb * vColor.rgb + vColor.a, s.a + vColor.a);\n"
+                                : "    r = float4(s.rgb * vColor.rgb + vColor.a, s.a);\n";
+    }
+    if (test == 1) source += "    if (r.a <= 0.0) discard;\n";
+    if (test >= 2) source += "    if (floor(clamp(r.a * 128.0, 0.0, 255.0)) <= 48.0) discard;\n";
+    if (variant & kVariantPremultiply)
+        source += "    float3 source = floor(clamp(r.rgb * 255.0, 0.0, 255.0)) / 255.0;\n"
+                  "    r.rgb = source * (floor(clamp(r.a * 128.0, 0.0, 255.0)) / 128.0);\n";
+    if (variant & kVariantConstantAlpha) source += "    r.a = uBlend.y;\n";
+    source += "    return r;\n}\n";
+    return source;
+}
 
 // PS2 depth-palette pass (fog, TFX 5), the PS3 rule (hp2_fog_f.fcg): the colour of each
 // pixel is the palette entry indexed by its depth, index = min(round((1 - depth) * S) >> 8,
@@ -650,6 +701,18 @@ struct GxmDevice::Impl {
     const SceGxmProgramParameter* lodParameter{};
     const SceGxmProgramParameter* fogParameter{};
     std::unordered_map<std::uint32_t, SceGxmFragmentProgram*> fragmentPrograms;
+    // FragmentVariantSource's programs, made when a draw first needs one. failed: the uber
+    // program (hp2_f) draws that state instead.
+    struct FragmentVariant {
+        std::vector<std::uint8_t> gxp;
+        SceGxmShaderPatcherId id{};
+        const SceGxmProgramParameter* blend{};
+        const SceGxmProgramParameter* lod{};
+        bool failed{};
+        unsigned draws{};
+    };
+    std::array<std::unique_ptr<FragmentVariant>, kVariantCount> variants;
+    const FragmentVariant* Variant(std::uint32_t bits);
 
     struct Texture {
         std::array<std::uint8_t, 164> descriptor{};
@@ -724,8 +787,9 @@ struct GxmDevice::Impl {
     void Initialize();
     void Shutdown();
     void CreateFragmentProgram(std::uint32_t key, const BlendState& blend, bool enabled);
+    static bool ReduceBlend(const DrawBatch& batch, BlendState& blend, bool& constantAlpha);
     SceGxmFragmentProgram* FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha,
-        bool resident = false);
+        bool resident = false, const FragmentVariant* variant = nullptr, std::uint32_t variantBits = 0);
     SceGxmTexture* ResolveTexture(const TextureInfo& texture);
     bool Upload(const TextureInfo& texture, Texture& entry);
     void ReleaseLater(unsigned offset, unsigned bytes);
@@ -847,7 +911,7 @@ void GxmDevice::Impl::Initialize()
     sceGxmTextureSetMagFilter(&depthTexture, SCE_GXM_TEXTURE_FILTER_POINT);
 
     // Shader patcher.
-    const unsigned patcherBufferSize = 64 * 1024, patcherUsseSize = 64 * 1024;
+    const unsigned patcherBufferSize = 256 * 1024, patcherUsseSize = 256 * 1024;
     patcherBuffer = AllocateGpu(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, patcherBufferSize, SCE_GXM_MEMORY_ATTRIB_READ,
         "gxm_patcher");
     patcherVertexUsse = AllocateUsse(patcherUsseSize, false, patcherVertexUsseOffset);
@@ -988,6 +1052,10 @@ void GxmDevice::Impl::Shutdown()
         if (residentId) sceGxmShaderPatcherUnregisterProgram(patcher, residentId);
         if (vertexId) sceGxmShaderPatcherUnregisterProgram(patcher, vertexId);
         if (fragmentId) sceGxmShaderPatcherUnregisterProgram(patcher, fragmentId);
+        for (auto& variant : variants) {
+            if (variant && variant->id) sceGxmShaderPatcherUnregisterProgram(patcher, variant->id);
+            variant.reset();
+        }
         if (fogId) sceGxmShaderPatcherUnregisterProgram(patcher, fogId);
         sceGxmShaderPatcherDestroy(patcher);
         patcher = nullptr;
@@ -1024,24 +1092,54 @@ void GxmDevice::Impl::Shutdown()
     gxmInitialized = false;
 }
 
-// One fragment program per (program, blend state): GXM bakes blending into the program.
-SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha,
-    bool resident)
+bool GxmDevice::Impl::ReduceBlend(const DrawBatch& batch, BlendState& blend, bool& constantAlpha)
 {
-    BlendState blend;
     constantAlpha = false;
     if (batch.showcaseEnvironmentBlend) {
         blend.enabled = true;
         blend.source = blend.destination = BlendFactor::One;
         blend.operation = BlendOperation::Add;
     } else if (!ReduceGsBlend(batch.blend, blend)) {
-        return nullptr;
+        return false;
     }
     constantAlpha = blend.enabled && blend.factor == BlendAlphaSource::Constant &&
         (blend.source == BlendFactor::Factor || blend.source == BlendFactor::InverseFactor ||
             blend.destination == BlendFactor::Factor || blend.destination == BlendFactor::InverseFactor);
+    return true;
+}
+
+// The program for one draw state (bits), compiled or read at its first draw; null: use hp2_f.
+const GxmDevice::Impl::FragmentVariant* GxmDevice::Impl::Variant(std::uint32_t bits)
+{
+    auto& slot = variants[bits];
+    if (!slot) {
+        slot = std::make_unique<FragmentVariant>();
+        auto& variant = *slot;
+        char name[24];
+        std::snprintf(name, sizeof(name), "hp2_fs%03x", static_cast<unsigned>(bits));
+        const auto source = FragmentVariantSource(bits);
+        const auto* gxp = AcquireShader(name, source.c_str(), true, variant.gxp, log)
+            ? reinterpret_cast<const SceGxmProgram*>(variant.gxp.data()) : nullptr;
+        if (!gxp || sceGxmShaderPatcherRegisterProgram(patcher, gxp, &variant.id) < 0) {
+            variant.failed = true;
+            variant.id = {};
+        } else {
+            variant.blend = sceGxmProgramFindParameterByName(gxp, "uBlend");
+            variant.lod = sceGxmProgramFindParameterByName(gxp, "uLod");
+        }
+    }
+    return slot->failed ? nullptr : slot.get();
+}
+
+// One fragment program per (program, blend state): GXM bakes blending into the program.
+SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const DrawBatch& batch, bool& constantAlpha,
+    bool resident, const FragmentVariant* variant, std::uint32_t variantBits)
+{
+    BlendState blend;
+    if (!ReduceBlend(batch, blend, constantAlpha)) return nullptr;
     // Linked to the vertex program whose outputs it reads: hp2_rv's resident draws get their own.
-    const std::uint32_t key = (static_cast<std::uint32_t>(kind) << 16) | (resident ? 1u << 20 : 0u) |
+    const std::uint32_t key = (static_cast<std::uint32_t>(kind) << 16) | (resident ? 1u << 17 : 0u) |
+        (variant ? (variantBits << 19) | (1u << 18) : 0u) |
         (blend.enabled ? 1u | (static_cast<std::uint32_t>(blend.source) << 1) | (static_cast<std::uint32_t>(blend.destination) << 3) |
                 (static_cast<std::uint32_t>(blend.operation) << 5) | (static_cast<std::uint32_t>(blend.factor) << 7)
                        : 0u);
@@ -1061,7 +1159,7 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const 
     info.alphaSrc = SCE_GXM_BLEND_FACTOR_ONE;
     info.alphaDst = SCE_GXM_BLEND_FACTOR_ZERO;
     SceGxmFragmentProgram* program{};
-    if (sceGxmShaderPatcherCreateFragmentProgram(patcher, kind == kFogProgram ? fogId : fragmentId,
+    if (sceGxmShaderPatcherCreateFragmentProgram(patcher, kind == kFogProgram ? fogId : variant ? variant->id : fragmentId,
             SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, SCE_GXM_MULTISAMPLE_NONE, blend.enabled ? &info : nullptr,
             reinterpret_cast<const SceGxmProgram*>(resident ? residentGxp.data() : vertexGxp.data()), &program) < 0)
         throw std::runtime_error("sceGxmShaderPatcherCreateFragmentProgram failed");
@@ -1585,14 +1683,18 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         FragmentKey fragmentUniforms{};
         ResidentKey residentFlags{};
         // FragmentProgram's last answer (the GS blend reduction and the program cache lookup).
-        std::uint32_t programBlend{};
+        std::uint32_t programBlend{}, programVariant{};
+        const FragmentVariant* variant{};
         bool programShowcase{}, programResident{}, programAlpha{};
+        const SceGxmTexture* mipTexture{}; // the texture `mipped` was read from
+        bool mipped{};
         SceGxmFragmentProgram* programFound{};
         bool programKnown{};
     } bound;
     // The stream of the draw-list vertices in use (the slot's, or the clear quad's): resident
     // draws switch to the resident block, and the next plain draw switches back.
     const void* plainStream = nullptr;
+    const bool uberShader = hp2::TestActive(hp2::kTestUberShader); // test.txt uber_shader: hp2_f for every draw, as before 17 Dec
     unsigned surfaceWidth = kWidth, surfaceHeight = kHeight;
     const auto beginScene = [&](SceGxmRenderTarget* target, SceGxmSyncObject* sync, const SceGxmColorSurface* color,
                                 const SceGxmDepthStencilSurface* depthSurfaceUsed, unsigned w, unsigned h) {
@@ -1737,18 +1839,41 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                                unsigned count) {
         const ResidentStrip* resident = batch.resident >= 0 ? &residents[static_cast<std::size_t>(batch.resident)] : nullptr;
         if (resident && !resident->indexCount) return; // not uploaded (the block is full)
+        const SceGxmTexture* bind = texture ? texture : &whiteTexture;
+        const bool untextured = batch.untextured || !texture;
+        // The draw's state as a program variant (kVariantConstantAlpha is added below).
+        std::uint32_t state = (batch.alphaTest & 3u) << 2;
+        if (batch.showcaseEnvironmentBlend) state |= kVariantPremultiply;
+        if (untextured) {
+            state |= kVariantUntextured;
+        } else {
+            if (bind != bound.mipTexture) {
+                bound.mipTexture = bind;
+                bound.mipped = sceGxmTextureGetMipmapCount(bind) > 1;
+            }
+            state |= batch.textureFunction & 3u;
+            if (resident || batch.particle) state |= kVariantUnitQ;
+            if (bound.mipped)
+                state |= (!(batch.lodScale > 0.0f) ? 3u : batch.textureQScale != 0.0f ? 1u : 2u) << kVariantLodShift;
+        }
         bool constantAlpha = false;
         SceGxmFragmentProgram* program;
         if (bound.programKnown && batch.blend == bound.programBlend && batch.showcaseEnvironmentBlend == bound.programShowcase &&
-            (resident != nullptr) == bound.programResident) {
+            (resident != nullptr) == bound.programResident && state == bound.programVariant) {
             program = bound.programFound;
             constantAlpha = bound.programAlpha;
         } else {
-            program = FragmentProgram(kMainProgram, batch, constantAlpha, resident != nullptr);
+            BlendState blend;
+            const FragmentVariant* variant = nullptr;
+            const std::uint32_t bits = ReduceBlend(batch, blend, constantAlpha) && constantAlpha ? state | kVariantConstantAlpha : state;
+            if (!uberShader) variant = Variant(bits);
+            program = FragmentProgram(kMainProgram, batch, constantAlpha, resident != nullptr, variant, bits);
             bound.programKnown = true;
             bound.programBlend = batch.blend;
             bound.programShowcase = batch.showcaseEnvironmentBlend;
             bound.programResident = resident != nullptr;
+            bound.programVariant = state;
+            bound.variant = variant;
             bound.programFound = program;
             bound.programAlpha = constantAlpha;
         }
@@ -1759,19 +1884,33 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         if (!setRaster(batch)) return;
         useResident(resident != nullptr);
         setProgram(program);
-        const SceGxmTexture* bind = texture ? texture : &whiteTexture;
         if (bind != bound.texture) {
             sceGxmSetFragmentTexture(context, 0, bind);
             bound.texture = bind;
         }
-        const bool untextured = batch.untextured || !texture;
         // An untextured draw's LOD inputs are unused (zero LOD): left out of its key.
         const FragmentKey key{static_cast<std::int32_t>(batch.textureFunction), static_cast<std::int32_t>(batch.alphaTest),
             static_cast<std::uint32_t>(untextured) | static_cast<std::uint32_t>(batch.showcaseEnvironmentBlend) << 1 |
                 static_cast<std::uint32_t>(constantAlpha) << 2,
             bitsOf(batch.blendConstant), untextured ? 0u : bitsOf(batch.lodScale), untextured ? 0u : bitsOf(batch.lodK),
             untextured ? 0u : bitsOf(batch.textureQScale)};
-        if (!bound.fragmentUniformsValid || !(key == bound.fragmentUniforms)) {
+        if (bound.variant) {
+            const auto& variant = *bound.variant;
+            if ((variant.lod || variant.blend) && (!bound.fragmentUniformsValid || !(key == bound.fragmentUniforms))) {
+                void* uniforms{};
+                sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
+                if (variant.lod) {
+                    const auto lod = lodOf(batch);
+                    sceGxmSetUniformDataF(uniforms, variant.lod, 0, 4, lod.data());
+                }
+                if (variant.blend) {
+                    const float blend[4] = {1.0f, std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f};
+                    sceGxmSetUniformDataF(uniforms, variant.blend, 0, 4, blend);
+                }
+                bound.fragmentUniforms = key;
+                bound.fragmentUniformsValid = true;
+            }
+        } else if (!bound.fragmentUniformsValid || !(key == bound.fragmentUniforms)) {
             const auto lod = untextured ? std::array<float, 4>{} : lodOf(batch);
             const std::array<float, 12> fragment{{static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
                 untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f, constantAlpha ? 1.0f : 0.0f,

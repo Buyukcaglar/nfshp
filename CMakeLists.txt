@@ -44,6 +44,30 @@ if(VITA)
     if(HP2_VITA_LTO)
         add_compile_options(-ffp-contract=off)
     endif()
+    # Profile-guided optimization (tools/vita/build_vita.ps1 -Pgo): "generate" builds counters
+    # that the game writes to ux0:data/nfshp2/pgo.bin (src/host/vita/vita_pgo.cpp), "use"
+    # builds with them. Code layout, inlining and branch order only: FP stays as above.
+    set(HP2_VITA_PGO "" CACHE STRING "PS Vita PGO: empty, generate or use")
+    if(HP2_VITA_PGO STREQUAL "generate")
+        # The counters stay in the program (section gcov_info): no libgcov file I/O on the Vita.
+        # VitaSDK's libgcov has no value or time profilers: edge counts only. Plain counter
+        # updates: atomic 64-bit ones ran the game at 1 fps; a few lost counts between threads
+        # do not change a profile.
+        add_compile_options(-fprofile-generate -fprofile-update=single -fprofile-info-section=gcov_info
+            -fno-profile-values -fno-profile-reorder-functions)
+        add_link_options(-fprofile-generate)
+    elseif(HP2_VITA_PGO STREQUAL "use")
+        # Code no training run reached is optimized as without a profile; -fprofile-correction
+        # smooths the counts the training threads raced on (plain counter updates). Hot code is
+        # what ran at least sum_max / hot-bb-count-fraction times; sum_max is the audio mixer's
+        # sample loop, which runs in real time while the instrumented game made 1-2 frames a
+        # second: with the default fraction (10000) almost all game code was "cold" (optimized
+        # for size, nothing inlined, 5 times slower). Hot here: anything run 100 times or so.
+        set(HP2_VITA_PGO_USE -fprofile-use -fprofile-correction -fprofile-partial-training -fno-profile-values
+            -fno-profile-reorder-functions --param=hot-bb-count-fraction=10000000)
+        add_compile_options(${HP2_VITA_PGO_USE} -Wno-missing-profile -Wno-error=coverage-mismatch)
+        add_link_options(${HP2_VITA_PGO_USE})
+    endif()
 endif()
 
 if(MSVC)
@@ -415,7 +439,10 @@ if(VITA)
     set(HP2_VITA_TITLE_ID "NFHP20001")
     set(HP2_VITA_VERSION "00.01")
     add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp src/host/newlib_printf.c
-        src/host/vita/vita_threads.c)
+        src/host/vita/vita_threads.c src/host/vita/vita_pgo.cpp)
+    if(HP2_VITA_PGO STREQUAL "generate")
+        target_compile_definitions(NFSHP2Vita PRIVATE HP2_VITA_PGO_GENERATE=1)
+    endif()
     target_compile_options(NFSHP2Vita PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(NFSHP2Vita PRIVATE
         -Wl,--start-group NFSHP2Engine NFSHP2Core -Wl,--end-group

@@ -236,6 +236,7 @@ struct ApplicationRuntime::Storage {
     bool deferredAnimations{};
     std::int32_t deferredAnimationWorldFrames{},deferredAnimationRealFrames{};
     std::uint32_t scheduledStepQuanta{60};
+    bool longSteps{}; // the last step could take several 1/60 s (MaximumStepIntervals)
     float replayStepSeconds{1.0f/60.0f};
     std::uint64_t presentationTimingEpoch{};
     bool frameTimingStarted{};
@@ -1231,7 +1232,13 @@ bool ApplicationRuntime::Tick()
     auto observed=s.host.FrameTime();
     // A host that cannot run logical steps at real-time speed would otherwise
     // only catch up and never present; it gives up the time beyond its limit.
-    s.simulationClock.LimitLag(observed,s.host.MaximumSimulationLag());
+    // One step a picture (MaximumStepIntervals): the debt kept is what that one step can cover.
+    // The last step's choice: the clock still stands on that step here (pendingClockAdvance),
+    // so the replay timeline cannot be asked yet.
+    auto maximumLag=s.host.MaximumSimulationLag();
+    if(s.longSteps)maximumLag=std::chrono::duration_cast<NativeFrameTiming::Clock::duration>(
+        std::chrono::microseconds(s.host.MaximumStepIntervals()*16667u-1000u));
+    s.simulationClock.LimitLag(observed,maximumLag);
     // Network race: a due step waits for the other machine's events for it (NetPlay.hpp).
     const bool stepWaiting=s.simulationClock.UpdateDue(observed) && !hp2::net::StepReady();
     const bool updateDue=s.simulationClock.UpdateDue(observed) && !stepWaiting;
@@ -1372,8 +1379,10 @@ bool ApplicationRuntime::Tick()
             auto* replay=session && session->bindings && session->bindings->replayOwner?&session->bindings->replayOwner->State():nullptr;
             if(replay)replay->owner->DoFancyJoylogDebugging(s.clock,s.joylog);
             const bool restoringFrame=replay && replay->owner->WillRestoreFrame(s.clock);
-            const auto elapsed=restoringFrame ? s.replayStepSeconds:1.0f/60.0f;
             const bool sourceJoylog=s.joylog.stream || s.joylog.replaying || s.joylog.recording;
+            s.longSteps=s.host.MaximumStepIntervals()>1 && !restoringFrame && !sourceJoylog && !hp2::net::InRace();
+            const auto elapsed=restoringFrame ? s.replayStepSeconds:
+                static_cast<float>(s.longSteps ? s.simulationClock.IntervalsDue(observed,s.host.MaximumStepIntervals()):1u)/60.0f;
             if(replay && !restoringFrame) {
                 // Joylog has no version marker for a different control law.
                 // Restored native/PAL replays use their own captured policy.

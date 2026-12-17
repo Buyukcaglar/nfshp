@@ -1,13 +1,13 @@
 """Run the game on the shared PS Vita into a quick race, with no one at the controls.
-  python -I tools/vita/race.py [SECONDS] [--seed=N] [--no-autopilot] [--no-profile] [--wait=S]
+  python -I tools/vita/race.py [SECONDS] [--seed=N] [--no-autopilot] [--no-profile] [--wait=S] [--slow]
 The same route as tools/vita/v3k_race.py (Vita3K) and tools/ps3/race.py: the menus are driven
 through the host's test switch test_hold.txt (one button for 0.4 s, then released), each step
 waiting for the log's next application state: Start, Start, Cross, Cross, then Cross until the
 race runs (race_state=3). With the autopilot (default) and a race seed (default 20261202) the AI
 drives the same event each time. --wait=S first leaves the game alone for S seconds after launch
 (the intro and the title screen). After SECONDS in the race (default 60) the log is copied to
-build/vita/runs/race_last.log and its profile lines from the race are printed; the game keeps
-running (tools/vita/console.py close). Section timing (profile.txt) is on unless --no-profile: it
+build/vita/runs/race_last.log and its profile lines from the race are printed; then the game is
+closed and every test switch removed, also after a failure (--keep leaves both). Section timing (profile.txt) is on unless --no-profile: it
 costs about 7 ms a race frame, so compare frame times with --no-profile (gxm.stats avg_frame_ms).
 Book the console with VitaWorks and nfs3 first (see console.py).
 """
@@ -41,8 +41,21 @@ def states(t):
 
 
 def main():
+    # The agent's ownership lease: no other session can launch, close or press meanwhile.
     a = console.agent()
+    with a.control('nfshp2', ttl=120):
+        try:
+            run(a)
+        finally:
+            if '--keep' not in sys.argv:
+                # Nothing of the test stays for the next player: a left-over test_hold.txt or
+                # autopilot.txt would change their game.
+                print(a.close(console.TITLE))
+                for name in console.SWITCHES:
+                    console.switch(a, name, 'off', quiet=True)
 
+
+def run(a):
     def text():
         try:
             return (a.get(DATA + '/nfshp2.log') or b'').decode('utf-8', 'replace')
@@ -52,15 +65,19 @@ def main():
     def put(name, content):
         a.put(content.encode(), DATA + '/' + name)
 
+    # --slow (an instrumented build at a few frames a second, e.g. the PGO training build):
+    # buttons held for 2 s, waits four times as long.
+    slow = 4.0 if '--slow' in sys.argv else 1.0
+
     def press(button):
         put('test_hold.txt', button)
-        time.sleep(0.4)
+        time.sleep(0.4 if slow == 1.0 else 2.0)
         put('test_hold.txt', 'none')
 
     def step(button, done, tries=8, wait=5.0):
         for attempt in range(tries):
             press(button)
-            deadline = time.time() + wait
+            deadline = time.time() + wait * slow
             while time.time() < deadline:
                 t = text()
                 if done(t):

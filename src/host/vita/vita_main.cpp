@@ -7,6 +7,7 @@
 #include "indep/inc/Flags.hpp"
 #include "indep/inc/CarDriver.hpp"
 #include "indep/inc/Ecstasy.hpp"
+#include "src/host/vita/vita_pgo.hpp"
 #include "indep/inc/NativeProfile.hpp"
 #include "indep/inc/NativeRenderSettings.hpp"
 #include "bsound/include/bSound.h"
@@ -144,6 +145,8 @@ constexpr std::pair<const char*, hp2::TestSwitch> kTestSwitchNames[] = {
     {"full_superseded", hp2::kTestFullSuperseded},
     {"no_overlap", hp2::kTestNoOverlap},
     {"overlap_check", hp2::kTestOverlapCheck},
+    {"fixed_step", hp2::kTestFixedStep},
+    {"uber_shader", hp2::kTestUberShader},
 };
 
 void ReadTestSwitches()
@@ -245,6 +248,12 @@ public:
     hp2::NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept override
     {
         return std::chrono::microseconds(66667);
+    }
+    // The PS2's own pacing: one step a picture, up to 3/60 s long. With 1/60 s steps a 100 ms
+    // race frame carried 5 steps and 4 captures nobody saw.
+    std::uint32_t MaximumStepIntervals() const noexcept override
+    {
+        return hp2::TestActive(hp2::kTestFixedStep) ? 1 : 3;
     }
     bool RuntimePublishesVideoBlanks() const noexcept override { return true; }
     void RecordSessionEvent(const char* event, const char* detail) noexcept override { LogEvent(event, detail); }
@@ -360,6 +369,15 @@ public:
     }
     WorldAudioResult PumpAudio(bSound& sound) override
     {
+        if (hp2::vita::PgoEnabled()) {
+            // A PGO training build writes its counters every 20 s (and at exit): a run stopped
+            // at any point leaves a profile of what it ran.
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastPgoDump_ >= std::chrono::seconds(20)) {
+                lastPgoDump_ = now;
+                DumpPgo();
+            }
+        }
         const auto result = sound.PumpSoftwareDevice();
         if (result != audioPumpResult_) {
             audioPumpResult_ = result;
@@ -374,6 +392,14 @@ public:
         if (audioPort_ >= 0) sceAudioOutReleasePort(audioPort_);
         audioPort_ = -1;
         return sound.CloseSoftwareDevice();
+    }
+
+    static void DumpPgo()
+    {
+        const int objects = hp2::vita::PgoDump("ux0:data/nfshp2/pgo.bin");
+        char detail[48];
+        std::snprintf(detail, sizeof(detail), "objects=%d", objects);
+        LogEvent("pgo.dump", detail);
     }
 
     int Width() const override { return kDisplayWidth; }
@@ -522,6 +548,7 @@ private:
     std::atomic<bool> audioRunning_{false};
     std::thread audioThread_;
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
+    std::chrono::steady_clock::time_point lastPgoDump_{std::chrono::steady_clock::now()};
     bool menuInput_{};
     std::uint64_t frames_{};
     bool testHoldActive_{};
@@ -897,6 +924,7 @@ int main()
         WriteErrorFile("non-standard exception");
         exitCode = 1;
     }
+    if (hp2::vita::PgoEnabled()) VitaHost::DumpPgo();
     LogMemory("end");
     watchdog.reset();
     log.Flush();

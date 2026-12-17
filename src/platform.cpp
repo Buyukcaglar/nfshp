@@ -278,6 +278,13 @@ bool NativeSimulationClock::UpdateDue(Clock::time_point now) const noexcept
 {
     return initialized_ && now>=deadline_;
 }
+std::uint32_t NativeSimulationClock::IntervalsDue(Clock::time_point now,std::uint32_t maximum) const noexcept
+{
+    if(!UpdateDue(now))return 1;
+    const auto late=std::chrono::duration_cast<std::chrono::nanoseconds>(now-deadline_).count();
+    const auto intervals=static_cast<std::uint64_t>(late)*60u/1000000000u+1u;
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(intervals,1u,std::max(maximum,1u)));
+}
 void NativeSimulationClock::CompleteStep(std::uint32_t elapsedQuanta)
 {
     if(!initialized_ || !elapsedQuanta || elapsedQuanta>255u)

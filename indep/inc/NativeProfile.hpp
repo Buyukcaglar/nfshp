@@ -75,6 +75,8 @@ enum TestSwitch : int {
     kTestFullSuperseded, // full_superseded: superseded captures walk every view's scenery, as before 8 Dec
     kTestNoOverlap,      // no_overlap: the game thread waits for the frame's retirement in SubmitFrame (as before 8 Dec)
     kTestOverlapCheck,   // overlap_check: overlap, and the frame's borrowed objects digested (gxm.overlap)
+    kTestFixedStep,      // fixed_step: 1/60 s steps with catch-up, as before 17 Dec (sim.check runs compare with it)
+    kTestUberShader,     // uber_shader: one fragment program for every draw state, as before 17 Dec
     kTestSwitchCount
 };
 inline std::atomic<int> hp2TestModes[kTestSwitchCount]{};
