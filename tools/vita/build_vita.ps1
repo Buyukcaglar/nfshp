@@ -2,7 +2,7 @@
 # unstripped ELF for tools/vita/coredump.py) and NFSHP2Vita.vpk (also copied to build/vita/).
 # -Release builds the version to hand out instead: Release (O3) with link-time optimization in
 # build/vita/cmake-fast, copied to build/vita/NFSHP2Vita-release.vpk. About 15% faster in a race
-# (7 Dec: 8.4 against 7.3 fps, identical sim.check hashes), but its link takes about 25 minutes,
+# (7 Dec: 8.4 against 7.3 fps, identical sim.check hashes), but its build takes minutes more,
 # so day-to-day builds stay on the default.
 # -Pgo generate|use: the same release build with profile-guided optimization, in
 # build/vita/cmake-pgo: "generate" writes ux0:data/nfshp2/pgo.bin while it runs (every 20 s and at
