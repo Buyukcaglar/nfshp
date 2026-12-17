@@ -683,14 +683,6 @@ private:
             if (now - last >= 10000000) {
                 last = now;
                 Report("sample.game", game);
-                {
-                    char line[128];
-                    std::snprintf(line, sizeof(line), "runs=%u wait_ms=%.1f slow_waits=%u",
-                        static_cast<unsigned>(hp2::nativeScenePoolRuns.exchange(0)),
-                        hp2::nativeScenePoolWaitUs.exchange(0) / 1000.0,
-                        static_cast<unsigned>(hp2::nativeScenePoolSlowWaits.exchange(0)));
-                    LogEvent("sample.pool", line);
-                }
                 Report("sample.render", render);
                 Report("sample.superseded", supersededStages);
                 ReportSections("sample.section", section);
@@ -806,6 +798,51 @@ private:
     for (;;) {}
 }
 
+// The cost of the primitives the engine's hot paths are built from (bench.txt).
+thread_local int benchThreadLocal = 0;
+void BenchPrimitives()
+{
+    const auto run = [](const char* name, int count, auto&& body) {
+        const auto start = sceKernelGetProcessTimeWide();
+        for (int i = 0; i < count; ++i) body(i);
+        const auto took = sceKernelGetProcessTimeWide() - start;
+        char line[96];
+        std::snprintf(line, sizeof(line), "%s ns=%.0f", name, static_cast<double>(took) * 1000.0 / count);
+        LogEvent("bench", line);
+    };
+    volatile std::uint64_t sink = 0;
+    run("empty", 1000000, [&](int i) { sink = static_cast<std::uint64_t>(i); });
+    run("steady_clock", 20000, [&](int) { sink = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()); });
+    run("process_time_wide", 20000, [&](int) { sink = sceKernelGetProcessTimeWide(); });
+    run("process_time_low", 20000, [&](int) { sink = sceKernelGetProcessTimeLow(); });
+    run("system_time_wide", 20000, [&](int) { sink = sceKernelGetSystemTimeWide(); });
+    run("thread_local", 50000, [&](int i) { benchThreadLocal += i; __asm__ volatile("" : : : "memory"); });
+    run("thread_id", 50000, [&](int) { sink = static_cast<std::uint64_t>(sceKernelGetThreadId()); });
+    std::mutex mutex;
+    run("mutex", 50000, [&](int) { std::lock_guard<std::mutex> lock(mutex); });
+    run("malloc_free_64", 50000, [&](int) { void* p = std::malloc(64); __asm__ volatile("" : : "r"(p) : "memory"); std::free(p); });
+    run("malloc_free_4096", 20000, [&](int) { void* p = std::malloc(4096); __asm__ volatile("" : : "r"(p) : "memory"); std::free(p); });
+    run("profile_scope", 50000, [&](int) { HP2_PROFILE(hp2::kProfileCapture); });
+    run("profile_switch", 50000, [&](int) { HP2_PROFILE_SWITCH(hp2::kProfileCapture); });
+    run("test_active", 50000, [&](int) { sink = hp2::TestActive(hp2::kTestUberShader); });
+    run("atomic_add", 100000, [&](int) { HP2_COUNT(hp2::kCountVisCalls, 1); });
+    run("fenv", 50000, [&](int) { hp2::NativeSceneFloatingPointState state; state.Apply(); });
+    for (const unsigned workers : {1u, 2u, 3u}) {
+        char name[32];
+        std::snprintf(name, sizeof(name), "pool_run_%u", workers);
+        run(name, 2000, [&](int) { hp2::RunNativeSceneJobs(3, [&](std::size_t) {}, 1, workers); });
+    }
+    std::vector<std::uint32_t> big(2 * 1024 * 1024);
+    run("cache_miss", 100000, [&, at = 0u](int) mutable { at = (at + 40503u * 16u) % big.size(); sink = big[at]; });
+    const SceUID uid = sceKernelAllocMemBlock("bench", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, 1024 * 1024, nullptr);
+    void* base = nullptr;
+    if (uid >= 0 && sceKernelGetMemBlockBase(uid, &base) >= 0) {
+        std::array<float, 108> block{};
+        run("uncached_memcpy_432", 20000, [&](int i) { std::memcpy(static_cast<char*>(base) + (i % 2000) * 512, block.data(), 432); });
+        sceKernelFreeMemBlock(uid);
+    }
+}
+
 } // namespace
 
 int main()
@@ -831,7 +868,6 @@ int main()
         if (::stat(kSampleFile, &st) == 0) {
             hp2::ProfileSampledThread() = true; // the game thread (this one)
             hp2::hp2SectionSampling.store(true, std::memory_order_relaxed);
-            hp2::nativeScenePoolStatistics.store(true, std::memory_order_relaxed);
             sampler = std::make_unique<Sampler>();
         }
     }
@@ -888,6 +924,8 @@ int main()
             mainDefaultMask, sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId()));
         LogEvent("movie.decode_threads", detail);
     }
+
+    if (struct stat st{}; ::stat("ux0:data/nfshp2/bench.txt", &st) == 0) BenchPrimitives();
 
     int exitCode = 0;
     try {

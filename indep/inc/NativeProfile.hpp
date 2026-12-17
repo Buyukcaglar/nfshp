@@ -431,6 +431,10 @@ public:
     {
         if (hp2SectionSampling.load(std::memory_order_relaxed) && ProfileSampledThread())
             hp2SampledSection.store(section, std::memory_order_relaxed);
+#if defined(__vita__)
+        // The thread-local lookup costs 0.4 us there (bench.txt), off or not.
+        if (!hp2ProfileEnabled.load(std::memory_order_relaxed)) return;
+#endif
         auto* scope = Current();
         if (!scope) return;
         const std::uint64_t now = ProfileNow();

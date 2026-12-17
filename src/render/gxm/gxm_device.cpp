@@ -770,6 +770,8 @@ struct GxmDevice::Impl {
     DrawListBuilder builder{true}; // a second core builds half of each frame
     std::uint64_t frameNumber{};
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{};
+    std::uint32_t drawCallsThisPeriod{}, sameStateDrawsThisPeriod{};
+    double endMs{}, queueMs{};
     std::uint32_t scenesThisPeriod{}, fogSplitsThisPeriod{}, waitsThisPeriod{}, offscreenThisPeriod{};
     double buildMs{}, uploadMs{}, drawMs{}, frameMs{}, waitMs{};
     // The upload phase's parts: residents, geometry copy, texture resolve, frame retirement.
@@ -1638,6 +1640,12 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     frame.Complete(&retiredFrame);
     SignalRetired(); // the game thread goes on with the next frame
     const auto uploaded = Clock::now();
+    double endSceneMs = 0.0;
+    const auto endScene = [&](const SceGxmNotification* notification) {
+        const auto before = Clock::now();
+        sceGxmEndScene(context, nullptr, notification);
+        endSceneMs += std::chrono::duration<double, std::milli>(Clock::now() - before).count();
+    };
     HP2_RENDER_DETAIL(1206); // draws submitted
 
     // State already set in the current scene: each piece is set only when it changes.
@@ -1691,6 +1699,16 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         SceGxmFragmentProgram* programFound{};
         bool programKnown{};
     } bound;
+    // Resident draws of one state whose indices lie one after another in the resident block are
+    // one draw: the range grows until something is set or another draw comes (flushDraw).
+    unsigned pendingOffset = 0, pendingCount = 0;
+    const auto flushDraw = [&] {
+        if (!pendingCount) return;
+        sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32,
+            static_cast<const std::uint8_t*>(residentBlock.base) + pendingOffset, pendingCount);
+        ++drawCallsThisPeriod;
+        pendingCount = 0;
+    };
     // The stream of the draw-list vertices in use (the slot's, or the clear quad's): resident
     // draws switch to the resident block, and the next plain draw switches back.
     const void* plainStream = nullptr;
@@ -1725,6 +1743,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         std::memcpy(key.bits, batch.viewport, 4 * sizeof(float));
         std::memcpy(key.bits + 4, batch.depthRange, 2 * sizeof(float));
         if (!bound.viewportValid || !(key == bound.viewport)) {
+            flushDraw();
             const float vw = batch.viewport[2] * 0.5f, vh = batch.viewport[3] * 0.5f;
             sceGxmSetViewport(context, batch.viewport[0] + vw, vw, batch.viewport[1] + vh, vh, batch.depthRange[0],
                 batch.depthRange[1] - batch.depthRange[0]);
@@ -1734,15 +1753,18 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         const std::array<unsigned, 4> region{{static_cast<unsigned>(x0), static_cast<unsigned>(y0),
             static_cast<unsigned>(x1 - 1), static_cast<unsigned>(y1 - 1)}};
         if (region != bound.region) {
+            flushDraw();
             sceGxmSetRegionClip(context, SCE_GXM_REGION_CLIP_OUTSIDE, region[0], region[1], region[2], region[3]);
             bound.region = region;
         }
         const int depthFunc = batch.depthTest ? 1 : 0, depthWrite = batch.depthWrite ? 1 : 0;
         if (depthFunc != bound.depthFunc) {
+            flushDraw();
             sceGxmSetFrontDepthFunc(context, batch.depthTest ? SCE_GXM_DEPTH_FUNC_LESS_EQUAL : SCE_GXM_DEPTH_FUNC_ALWAYS);
             bound.depthFunc = depthFunc;
         }
         if (depthWrite != bound.depthWrite) {
+            flushDraw();
             sceGxmSetFrontDepthWriteEnable(context, batch.depthWrite ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
             bound.depthWrite = depthWrite;
         }
@@ -1750,6 +1772,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     };
     const auto setProgram = [&](SceGxmFragmentProgram* program) {
         if (program != bound.program) {
+            flushDraw();
             sceGxmSetFragmentProgram(context, program);
             bound.program = program;
             bound.fragmentUniformsValid = false;
@@ -1819,6 +1842,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             bound.lighting = strip.lighting;
         }
         if (!changed) return;
+        flushDraw();
         void* uniforms{};
         sceGxmReserveVertexDefaultUniformBuffer(context, &uniforms);
         std::memcpy(uniforms, residentUniforms.data(), residentUniforms.size() * sizeof(float));
@@ -1826,6 +1850,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     };
     const auto useResident = [&](bool resident) {
         if (resident == bound.resident) return;
+        flushDraw();
         bound.resident = resident;
         sceGxmSetVertexProgram(context, resident ? residentProgram : vertexProgram);
         bound.vertexUniformsValid = false;
@@ -1885,6 +1910,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         useResident(resident != nullptr);
         setProgram(program);
         if (bind != bound.texture) {
+            flushDraw();
             sceGxmSetFragmentTexture(context, 0, bind);
             bound.texture = bind;
         }
@@ -1897,6 +1923,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         if (bound.variant) {
             const auto& variant = *bound.variant;
             if ((variant.lod || variant.blend) && (!bound.fragmentUniformsValid || !(key == bound.fragmentUniforms))) {
+                flushDraw();
                 void* uniforms{};
                 sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
                 if (variant.lod) {
@@ -1915,6 +1942,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             const std::array<float, 12> fragment{{static_cast<float>(batch.textureFunction), static_cast<float>(batch.alphaTest),
                 untextured ? 1.0f : 0.0f, batch.showcaseEnvironmentBlend ? 1.0f : 0.0f, constantAlpha ? 1.0f : 0.0f,
                 std::min(batch.blendConstant, 1.0f), 0.0f, 0.0f, lod[0], lod[1], lod[2], lod[3]}};
+            flushDraw();
             void* uniforms{};
             sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
             sceGxmSetUniformDataF(uniforms, modeParameter, 0, 4, fragment.data());
@@ -1926,10 +1954,18 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         if (resident) {
             setResident(*resident);
             ++residentDrawsThisPeriod;
-            sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32,
-                static_cast<const std::uint8_t*>(residentBlock.base) + resident->indexOffset, resident->indexCount);
+            if (pendingCount && resident->indexOffset == pendingOffset + pendingCount * 4u) {
+                pendingCount += resident->indexCount;
+                return;
+            }
+            if (pendingCount) ++sameStateDrawsThisPeriod; // one state, but the indices lie apart
+            flushDraw();
+            pendingOffset = resident->indexOffset;
+            pendingCount = resident->indexCount;
             return;
         }
+        flushDraw();
+        ++drawCallsThisPeriod;
         sceGxmDraw(context, batch.lines ? SCE_GXM_PRIMITIVE_LINES : SCE_GXM_PRIMITIVE_TRIANGLES,
             SCE_GXM_INDEX_FORMAT_U32, indexAt, count);
     };
@@ -1976,7 +2012,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 if (batch.texture && !batch.untextured && !texture) continue;
                 drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
             }
-            sceGxmEndScene(context, nullptr, nullptr);
+            flushDraw();
+            endScene(nullptr);
             ++offscreenThisPeriod;
         }
 
@@ -2000,7 +2037,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                     ++skippedBlends;
                     continue;
                 }
-                sceGxmEndScene(context, nullptr, nullptr);
+                flushDraw();
+                endScene(nullptr);
                 beginScene(renderTarget, displaySync[backBuffer], &colorSurface[backBuffer], &depthLoad, kWidth, kHeight);
                 setStream(slotBase);
                 ++fogSplitsThisPeriod;
@@ -2031,7 +2069,9 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
         }
     SceGxmNotification done{&notifications[slot], static_cast<unsigned int>(frameNumber)};
-    sceGxmEndScene(context, nullptr, &done);
+    flushDraw();
+    endScene(&done);
+    const auto scenesDone = Clock::now();
     slotFrame[slot] = frameNumber;
     sceGxmPadHeartbeat(&colorSurface[backBuffer], displaySync[backBuffer]);
     DisplayData data{display[backBuffer].base};
@@ -2043,6 +2083,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     retiredFrame.Release();
     const auto end = Clock::now();
     releaseMs += ms(end - flipped);
+    queueMs += ms(flipped - scenesDone);
+    endMs += endSceneMs;
 
     waitMs += ms(waited - start);
     buildMs += ms(built - waited);
@@ -2061,12 +2103,12 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     if (periodFrames >= 300 || end - periodStart >= std::chrono::seconds(10)) {
         const double n = static_cast<double>(periodFrames);
         const auto& s = builder.Statistics();
-        char detail[800];
+        char detail[1024];
         std::snprintf(detail, sizeof(detail),
             "frames=%llu period=%u avg_frame_ms=%.2f wait_ms=%.2f build_ms=%.2f upload_ms=%.2f submit_ms=%.2f commands=%u batches=%u "
             "triangles=%u scenes=%u fog_splits=%u offscreen=%u gpu_waits=%u skipped_passes=%u skipped_targets=%u "
             "skipped_samples=%u skipped_blends=%u overflow=%u textures=%u pool_used_kb=%u uploads=%u evictions=%u "
-            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f release_ms=%.2f bounds_checks=%u bounds_mismatches=%u",
+            "geometry_kb=%u resident_draws=%u resident_uploads=%u resident_resets=%u resident_kb=%u hashed=%u hashed_kb=%u prepare_ms=%.2f copy_ms=%.2f resolve_ms=%.2f retire_ms=%.2f resolves=%.0f texture_upload_ms=%.2f texture_decode_ms=%.2f release_ms=%.2f bounds_checks=%u bounds_mismatches=%u draw_calls=%u same_state=%u end_scene_ms=%.2f queue_ms=%.2f",
             static_cast<unsigned long long>(frameNumber), periodFrames, frameMs / n, waitMs / n, buildMs / n, uploadMs / n,
             drawMs / n, s.commands, s.batches, s.triangles, scenesThisPeriod, fogSplitsThisPeriod, offscreenThisPeriod,
             waitsThisPeriod, s.skippedPasses, s.skippedTargets, skippedSamples, skippedBlends, overflow,
@@ -2076,7 +2118,11 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             static_cast<unsigned>(hashedBytesThisPeriod / n / 1024.0), prepareMs / n, copyMs / n, resolveMs / n,
             retireMs / n, resolveCallsThisPeriod / n, uploadTimeMs / n, decodeTimeMs / n, releaseMs / n,
             static_cast<unsigned>(hp2::ecstasyBoundsChecks.exchange(0, std::memory_order_relaxed)),
-            static_cast<unsigned>(hp2::ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed)));
+            static_cast<unsigned>(hp2::ecstasyBoundsMismatches.exchange(0, std::memory_order_relaxed)),
+            drawCallsThisPeriod / periodFrames, sameStateDrawsThisPeriod / periodFrames,
+            endMs / n, queueMs / n);
+        endMs = queueMs = 0.0;
+        drawCallsThisPeriod = sameStateDrawsThisPeriod = 0;
         if (overlapCheck) {
             char changes[400];
             int used = std::snprintf(changes, sizeof(changes), "checks=%u", overlapChecks);
