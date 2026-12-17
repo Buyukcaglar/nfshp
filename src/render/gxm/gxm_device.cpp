@@ -695,7 +695,7 @@ struct GxmDevice::Impl {
     // Textures compared by content (not trusted as immutable) and their bytes, this period.
     std::uint32_t hashedThisPeriod{};
     std::uint64_t hashedBytesThisPeriod{};
-    void PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing);
+    void PrepareResidents();
     const SceGxmProgramParameter* modeParameter{};
     const SceGxmProgramParameter* blendParameter{};
     const SceGxmProgramParameter* lodParameter{};
@@ -772,8 +772,11 @@ struct GxmDevice::Impl {
     std::uint32_t uploadsThisPeriod{}, evictionsThisPeriod{}, skippedBlends{}, skippedSamples{}, overflow{};
     std::uint32_t drawCallsThisPeriod{}, sameStateDrawsThisPeriod{};
     struct PassBatch {
-        std::uint32_t batch;
+        const DrawBatch* batch;
+        const ResidentStrip* resident;
         SceGxmTexture* texture;
+        std::uint32_t firstIndex; // in the slot
+        std::uint32_t part;       // of the draw list
     };
     std::array<std::vector<PassBatch>, 15> passBatches; // by DrawBatch::target
     double endMs{}, queueMs{};
@@ -1196,16 +1199,19 @@ SceGxmFragmentProgram* GxmDevice::Impl::FragmentProgram(ProgramKind kind, const 
 // The builder filled in the strips already resident in this generation; upload the others
 // (the RSX's PrepareResidents). New strips go to memory no strip uses yet, which the frames
 // still on the GPU do not read; only a reset rewrites strips they may draw, after waiting for it.
-void GxmDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, const std::vector<std::uint32_t>& missing)
+void GxmDevice::Impl::PrepareResidents()
 {
-    if (missing.empty()) return;
-    constexpr unsigned vertexCapacity = kResidentVertexBytes / kResidentStride, indexCapacity = kResidentIndexBytes / 4u;
     std::uint64_t vertices = 0, indices = 0; // an upper bound: a strip drawn twice is counted twice
-    for (const auto index : missing) {
-        const auto& strip = *residents[index].strip;
-        vertices += strip.positions.size();
-        indices += strip.nativeTriangleOrder.size();
+    for (std::size_t index = 0; index < builder.PartCount(); ++index) {
+        const auto& part = builder.Part(index);
+        for (const auto missing : part.missing) {
+            const auto& strip = *part.residents[missing].strip;
+            vertices += strip.positions.size();
+            indices += strip.nativeTriangleOrder.size();
+        }
     }
+    if (!indices) return;
+    constexpr unsigned vertexCapacity = kResidentVertexBytes / kResidentStride, indexCapacity = kResidentIndexBytes / 4u;
     bool reset = false;
     if (residentVertices + vertices > vertexCapacity || residentIndices + indices > indexCapacity) {
         sceGxmFinish(context);
@@ -1258,10 +1264,13 @@ void GxmDevice::Impl::PrepareResidents(std::vector<ResidentStrip>& residents, co
         residentIndices += count;
         ++residentUploadsThisPeriod;
     };
-    if (reset)
-        for (auto& r : residents) prepare(r);
-    else
-        for (const auto index : missing) prepare(residents[index]);
+    for (std::size_t index = 0; index < builder.PartCount(); ++index) {
+        auto& part = builder.Part(index);
+        if (reset)
+            for (auto& r : part.residents) prepare(r);
+        else
+            for (const auto missing : part.missing) prepare(part.residents[missing]);
+    }
 }
 
 // A frame slot is reused only after the GPU finished the frame that used it last.
@@ -1581,32 +1590,44 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             if (target && target->id >= 7 && target->id <= 14 && !options.targetSize[target->id][0] &&
                 EnsureOffscreen(target->id, target->width, target->height))
                 options.targetSize[target->id] = {offscreen[target->id].width, offscreen[target->id].height};
-    builder.BuildInChunks(threaded ? 6 : 0);
+    builder.BuildInChunks(threaded ? 6 : 1);
     HP2_RENDER_DETAIL(1201); // the draw list (its own marks 11xx)
     builder.Build(frame, options);
     const auto built = Clock::now();
     HP2_RENDER_DETAIL(1202); // resident strips prepared
-    if (options.residentSolidStrips) PrepareResidents(builder.Residents(), builder.MissingResidents());
+    if (options.residentSolidStrips) PrepareResidents();
     const auto prepared = Clock::now();
 
     HP2_RENDER_DETAIL(1203); // geometry copied
-    const auto& vertices = builder.Vertices();
-    const auto& indices = builder.Indices();
-    const auto& batches = builder.Batches();
+    const std::size_t partCount = builder.PartCount();
+    std::size_t vertexCount = 0, indexCount = 0;
+    for (std::size_t p = 0; p < partCount; ++p) {
+        vertexCount += builder.Part(p).vertices.size();
+        indexCount += builder.Part(p).indices.size();
+    }
     const auto& palettes = builder.DepthPalettes();
 
     // Slot layout: vertices, indices, then the fog palettes (256 RGBA texels each).
     auto* slotBase = static_cast<std::uint8_t*>(geometry[slot].base);
-    const unsigned vertexBytes = static_cast<unsigned>(vertices.size() * sizeof(DrawVertex));
+    const unsigned vertexBytes = static_cast<unsigned>(vertexCount * sizeof(DrawVertex));
     const unsigned indexStart = AlignUp(vertexBytes, 16);
-    const unsigned indexBytes = static_cast<unsigned>(indices.size() * sizeof(std::uint32_t));
+    const unsigned indexBytes = static_cast<unsigned>(indexCount * sizeof(std::uint32_t));
     const unsigned paletteStart = AlignUp(indexStart + indexBytes, 256);
     const unsigned paletteCount = static_cast<unsigned>(std::min<std::size_t>(palettes.size(), kMaxPalettes));
     const bool fits = paletteStart + paletteCount * 1024u <= geometry[slot].size;
     std::array<SceGxmTexture, kMaxPalettes> paletteTextures{};
     if (fits) {
-        std::memcpy(slotBase, vertices.data(), vertexBytes);
-        std::memcpy(slotBase + indexStart, indices.data(), indexBytes);
+        auto* vertexOut = slotBase;
+        auto* indexOut = reinterpret_cast<std::uint32_t*>(slotBase + indexStart);
+        std::uint32_t vertexBase = 0;
+        for (std::size_t p = 0; p < partCount; ++p) {
+            const auto& part = builder.Part(p);
+            const auto bytes = part.vertices.size() * sizeof(DrawVertex);
+            std::memcpy(vertexOut, part.vertices.data(), bytes);
+            vertexOut += bytes;
+            for (const auto index : part.indices) *indexOut++ = index + vertexBase;
+            vertexBase += static_cast<std::uint32_t>(part.vertices.size());
+        }
         for (unsigned p = 0; p < paletteCount; ++p) {
             auto* texels = slotBase + paletteStart + p * 1024u;
             std::memcpy(texels, palettes[p]->data(), 1024u);
@@ -1635,21 +1656,27 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     };
     if (fits) {
         // Neighbouring batches mostly share their texture: each is resolved once in a row.
+        std::array<std::pair<const TextureInfo*, SceGxmTexture*>, 256> resolvedThisFrame{};
         const TextureInfo* lastTexture = nullptr;
         SceGxmTexture* lastResolved = nullptr;
-        for (std::size_t i = 0; i < batches.size(); ++i) {
-            if (i + 4 < batches.size()) __builtin_prefetch(&batches[i + 4]);
-            const auto& batch = batches[i];
+        std::uint32_t partIndices = 0; // where this part's indices start
+        for (std::size_t p = 0; p < partCount; partIndices += static_cast<std::uint32_t>(builder.Part(p).indices.size()), ++p)
+        for (const auto& batch : builder.Part(p).batches) {
+            __builtin_prefetch(&batch + 4);
             if (batch.target < 0 || batch.target > 14) continue;
             SceGxmTexture* texture = nullptr;
             if (batch.sampledTarget < 0 && batch.texture && !batch.untextured) {
                 if (batch.texture != lastTexture) {
                     lastTexture = batch.texture;
-                    lastResolved = ResolveTexture(*batch.texture);
+                    auto& known = resolvedThisFrame[(reinterpret_cast<std::uintptr_t>(lastTexture) >> 4) % resolvedThisFrame.size()];
+                    if (known.first != lastTexture) known = {lastTexture, ResolveTexture(*lastTexture)};
+                    lastResolved = known.second;
                 }
                 texture = lastResolved;
             }
-            passBatches[static_cast<std::size_t>(batch.target)].push_back({static_cast<std::uint32_t>(i), texture});
+            passBatches[static_cast<std::size_t>(batch.target)].push_back({&batch,
+                batch.resident >= 0 ? &builder.Part(p).residents[static_cast<std::size_t>(batch.resident)] : nullptr, texture,
+                batch.firstIndex + partIndices, static_cast<std::uint32_t>(p)});
         }
     }
     const auto resolved = Clock::now();
@@ -1731,7 +1758,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         int depthFunc{-1}, depthWrite{-1};
         const void* stream{};
         bool resident{};
-        std::uint32_t transform{~0u}, lighting{~0u};
+        const ResidentTransform* transform{};
+        const EcstasyGpuLighting* lighting{};
         // The default uniform buffers last reserved: a reservation serves the draws after it
         // until the next one, so an unchanged block is not reserved again.
         bool fragmentUniformsValid{}, vertexUniformsValid{};
@@ -1840,15 +1868,13 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         }
         return lod;
     };
-    const auto& residents = builder.Residents();
-    const auto& residentTransforms = builder.ResidentTransforms();
-    const auto& residentLightings = builder.ResidentLightings();
     const auto setUniform = [&](int constant, const float* values) {
         std::memcpy(residentUniforms.data() + residentWords[static_cast<std::size_t>(constant)], values, 4 * sizeof(float));
     };
     // A resident strip's transform and lighting into the staging uniforms (the strips of one
     // model share theirs), then the whole block into the buffer this draw reserves.
-    const auto setResident = [&](const ResidentStrip& strip) {
+    const auto setResident = [&](const ResidentStrip& strip, std::uint32_t partIndex) {
+        const auto& part = builder.Part(partIndex);
         const ResidentKey key{bitsOf(strip.alphaScale), bitsOf(strip.scroll[0]), bitsOf(strip.scroll[1]),
             bitsOf(strip.reflectionAlphaScale),
             static_cast<std::uint32_t>(strip.reflection) | static_cast<std::uint32_t>(strip.reflectionColour) << 1};
@@ -1860,16 +1886,16 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             setUniform(kReflect, flags.data() + 4);
             bound.residentFlags = key;
         }
-        if (strip.transform != bound.transform) {
+        if (const auto* at = &part.transforms[strip.transform]; at != bound.transform) {
             changed = true;
-            const auto& transform = residentTransforms[strip.transform];
+            const auto& transform = *at;
             for (int c = 0; c < 4; ++c) setUniform(kColumn0 + c, transform.modelToClip.data() + c * 4);
             setUniform(kUnit, transform.unit.data());
-            bound.transform = strip.transform;
+            bound.transform = at;
         }
-        if (strip.lighting != bound.lighting) {
+        if (const auto* at = &part.lightings[strip.lighting]; at != bound.lighting) {
             changed = true;
-            const auto& l = residentLightings[strip.lighting];
+            const auto& l = *at;
             const float light[4] = {l.lit ? 1.0f : 0.0f, l.alphaLit ? 1.0f : 0.0f, l.colourScale, l.alphaSpecularScale};
             setUniform(kLight, light);
             setUniform(kAmbient, l.ambient.data());
@@ -1886,7 +1912,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             for (int k = 0; k < 3; ++k) setUniform(kEnvironment0 + k, l.environment[k].data());
             const float environmentAlpha[4] = {l.environmentAlphaBase, l.environmentAlphaScale, 0.0f, 0.0f};
             setUniform(kEnvironmentAlpha, environmentAlpha);
-            bound.lighting = strip.lighting;
+            bound.lighting = at;
         }
         if (!changed) return;
         flushDraw();
@@ -1908,8 +1934,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
         }
     };
     const auto drawBatch = [&](const DrawBatch& batch, const SceGxmTexture* texture, const std::uint32_t* indexAt,
-                               unsigned count) {
-        const ResidentStrip* resident = batch.resident >= 0 ? &residents[static_cast<std::size_t>(batch.resident)] : nullptr;
+                               unsigned count, const ResidentStrip* resident = nullptr, std::uint32_t part = 0) {
         if (resident && !resident->indexCount) return; // not uploaded (the block is full)
         const SceGxmTexture* bind = texture ? texture : &whiteTexture;
         const bool untextured = batch.untextured || !texture;
@@ -1999,7 +2024,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             bound.fragmentUniformsValid = true;
         }
         if (resident) {
-            setResident(*resident);
+            setResident(*resident, part);
             ++residentDrawsThisPeriod;
             if (pendingCount && resident->indexOffset == pendingOffset + pendingCount * 4u) {
                 pendingCount += resident->indexCount;
@@ -2033,14 +2058,11 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     };
 
     const auto prefetchAhead = [&](const std::vector<PassBatch>& list, std::size_t i) {
-        if (i + 6 < list.size()) prefetchBatch(&batches[list[i + 6].batch]);
-        if (i + 3 < list.size()) {
-            const auto resident = batches[list[i + 3].batch].resident;
-            if (resident >= 0) {
-                const auto* bytes = reinterpret_cast<const char*>(&residents[static_cast<std::size_t>(resident)]);
-                __builtin_prefetch(bytes);
-                __builtin_prefetch(bytes + 32);
-            }
+        if (i + 6 >= list.size()) return;
+        prefetchBatch(list[i + 6].batch);
+        if (const auto* bytes = reinterpret_cast<const char*>(list[i + 6].resident)) {
+            __builtin_prefetch(bytes);
+            __builtin_prefetch(bytes + 32);
         }
     };
     // Offscreen passes first, in the PS3's order, then the screen.
@@ -2056,7 +2078,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
             const auto& list = passBatches[static_cast<std::size_t>(pass)];
             for (std::size_t i = 0; i < list.size(); ++i) {
                 prefetchAhead(list, i);
-                const auto& batch = batches[list[i].batch];
+                const auto& batch = *list[i].batch;
                 const SceGxmTexture* texture = list[i].texture;
                 if (batch.sampledTarget >= 0) {
                     const auto source = static_cast<std::size_t>(batch.sampledTarget);
@@ -2069,7 +2091,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 }
                 if (batch.depthPalette) continue; // fog reads the screen depth only
                 if (batch.texture && !batch.untextured && !texture) continue;
-                drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
+                drawBatch(batch, texture, indexBase + list[i].firstIndex, batch.indexCount, list[i].resident, list[i].part);
             }
             flushDraw();
             endScene(nullptr);
@@ -2086,7 +2108,8 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
     if (fits)
         for (std::size_t i = 0; i < passBatches[0].size(); ++i) {
             prefetchAhead(passBatches[0], i);
-            const auto& batch = batches[passBatches[0][i].batch];
+            const auto& item = passBatches[0][i];
+            const auto& batch = *item.batch;
             if (batch.depthPalette) {
                 const auto at = std::find(palettes.begin(), palettes.begin() + paletteCount, batch.depthPalette);
                 if (at == palettes.begin() + paletteCount) continue;
@@ -2111,7 +2134,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 sceGxmReserveFragmentDefaultUniformBuffer(context, &uniforms);
                 const float values[4] = {batch.depthScale, constantAlpha ? 1.0f : 0.0f, std::min(batch.blendConstant, 1.0f), 0.0f};
                 sceGxmSetUniformDataF(uniforms, fogParameter, 0, 4, values);
-                sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, indexBase + batch.firstIndex,
+                sceGxmDraw(context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U32, indexBase + item.firstIndex,
                     batch.indexCount);
                 continue;
             }
@@ -2125,7 +2148,7 @@ void GxmDevice::Impl::Render(EcstasyFrame& frame)
                 texture = &offscreen[source].texture;
             }
             if (batch.texture && !batch.untextured && !texture) continue;
-            drawBatch(batch, texture, indexBase + batch.firstIndex, batch.indexCount);
+            drawBatch(batch, texture, indexBase + item.firstIndex, batch.indexCount, item.resident, item.part);
         }
     SceGxmNotification done{&notifications[slot], static_cast<unsigned int>(frameNumber)};
     flushDraw();

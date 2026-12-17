@@ -1576,6 +1576,10 @@ void DrawListBuilder::Build(const EcstasyFrame& frame, const DrawListOptions& op
     const auto& commands = frame.Commands();
     const auto& order = frame.DrawOrder();
     Require(order.empty() || order.size() == commands.size(), "Draw order does not cover the frame's commands");
+    if (chunks_) {
+        BuildChunks(frame, options);
+        return;
+    }
     const auto none = ~static_cast<std::size_t>(0);
     const bool digests = !hp2::TestActive(hp2::kTestNoDrawDigest);
     if (!digests || !hp2::TestActive(hp2::kTestDrawDigestCheck)) {
@@ -1688,6 +1692,31 @@ void DrawListBuilder::Build(const EcstasyFrame& frame, const DrawListOptions& op
     (void)where;
 }
 
+// The chunks are claimed one by one from the job pool: a worker without a core while the game
+// thread simulates takes some as soon as that thread waits for this frame's retirement.
+void DrawListBuilder::BuildChunks(const EcstasyFrame& frame, const DrawListOptions& options)
+{
+    digestActive_ = false;
+    const auto count = frame.Commands().size();
+    const std::size_t used = count < 64 ? 1 : chunks_;
+    if (parts_.size() < chunks_) parts_.resize(chunks_);
+    usedParts_ = used;
+    RunNativeSceneJobs(used, [&](std::size_t part) {
+        BuildRange(frame, options, count * part / used, count * (part + 1) / used, parts_[part]);
+    }, 2, 3);
+    statistics_ = {};
+    palettes_.clear();
+    for (std::size_t index = 0; index < used; ++index) {
+        const auto& part = parts_[index];
+        AddStatistics(part.statistics);
+        statistics_.batches += static_cast<std::uint32_t>(part.batches.size());
+        statistics_.residentTransforms += static_cast<std::uint32_t>(part.transforms.size());
+        statistics_.residentLightings += static_cast<std::uint32_t>(part.lightings.size());
+        for (const auto* palette : part.palettes)
+            if (std::find(palettes_.begin(), palettes_.end(), palette) == palettes_.end()) palettes_.push_back(palette);
+    }
+}
+
 std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawListOptions& options, bool digests,
     std::size_t fixedSplit)
 {
@@ -1700,19 +1729,6 @@ std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawLis
     if (!parallel_ || commands.size() < 64) {
         BuildRange(frame, options, 0, commands.size(), first_);
         Merge(false);
-        return none;
-    }
-    if (chunks_ > 1) {
-        // Claimed one by one from the job pool: a worker without a core while the game thread
-        // simulates takes chunks as soon as that thread waits for this frame's retirement.
-        more_.resize(chunks_ - 1);
-        const auto count = commands.size();
-        RunNativeSceneJobs(chunks_, [&](std::size_t chunk) {
-            BuildRange(frame, options, count * chunk / chunks_, count * (chunk + 1) / chunks_, chunk ? more_[chunk - 1] : first_);
-        }, 2, 3);
-        HP2_RENDER_DETAIL(1108); // merge
-        HP2_PROFILE(hp2::kProfileDrawListMerge);
-        Merge(false, more_.size());
         return none;
     }
     // The worker builds the second part. Split by command count: estimating each command's
@@ -1794,6 +1810,18 @@ std::size_t DrawListBuilder::BuildParts(const EcstasyFrame& frame, const DrawLis
     return split;
 }
 
+void DrawListBuilder::AddStatistics(const DrawListStatistics& more)
+{
+    statistics_.commands += more.commands;
+    statistics_.triangles += more.triangles;
+    statistics_.skippedPasses += more.skippedPasses;
+    statistics_.skippedTargets += more.skippedTargets;
+    statistics_.emptyScissor += more.emptyScissor;
+    statistics_.residentStrips += more.residentStrips;
+    statistics_.litVertices += more.litVertices;
+    statistics_.reflectionVertices += more.reflectionVertices;
+}
+
 // Appends one part's output to the merged list, its references moved past what is there.
 void DrawListBuilder::AppendPart(const Output& part)
 {
@@ -1836,18 +1864,10 @@ void DrawListBuilder::AppendPart(const Output& part)
         else
             batches_.push_back(batch);
     }
-    const auto& more = part.statistics;
-    statistics_.commands += more.commands;
-    statistics_.triangles += more.triangles;
-    statistics_.skippedPasses += more.skippedPasses;
-    statistics_.skippedTargets += more.skippedTargets;
-    statistics_.emptyScissor += more.emptyScissor;
-    statistics_.residentStrips += more.residentStrips;
-    statistics_.litVertices += more.litVertices;
-    statistics_.reflectionVertices += more.reflectionVertices;
+    AddStatistics(part.statistics);
 }
 
-void DrawListBuilder::Merge(bool withSecond, std::size_t moreParts)
+void DrawListBuilder::Merge(bool withSecond)
 {
     // The first range's output becomes the result; the second is appended with its
     // vertex and index references moved past the first, and joined at the seam when the
@@ -1870,7 +1890,6 @@ void DrawListBuilder::Merge(bool withSecond, std::size_t moreParts)
         second_.indices.clear();
     }
     if (withSecond) AppendPart(second_);
-    for (std::size_t index = 0; index < moreParts; ++index) AppendPart(more_[index]);
     statistics_.batches = static_cast<std::uint32_t>(batches_.size());
     statistics_.residentTransforms = static_cast<std::uint32_t>(transforms_.size());
     statistics_.residentLightings = static_cast<std::uint32_t>(lightings_.size());
@@ -1891,7 +1910,6 @@ void DrawListBuilder::Merge(bool withSecond, std::size_t moreParts)
     };
     trimPart(first_);
     trimPart(second_);
-    for (auto& part : more_) trimPart(part);
     trim(vertices_);
     trim(indices_);
     trim(batches_);

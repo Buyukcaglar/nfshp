@@ -190,8 +190,24 @@ public:
     // instead of being copied into one (a third copy of the frame's vertices, which the
     // PS3's memory could not afford). Read them through the accessors below; Vertices()
     // and Indices() are only valid when parts are merged (the default).
-    // Builds large frames in this many chunks on the scene job pool instead of in two shares.
+    // What one range of the commands became; its references count from the part's own arrays.
+    struct Output {
+        std::vector<DrawVertex> vertices;
+        std::vector<std::uint32_t> indices;
+        std::vector<DrawBatch> batches;
+        std::vector<ResidentStrip> residents;
+        std::vector<ResidentTransform> transforms;
+        std::vector<EcstasyGpuLighting> lightings;
+        std::vector<std::uint32_t> missing;
+        std::vector<const std::array<std::uint32_t, 256>*> palettes;
+        DrawListStatistics statistics;
+    };
+    // Chunks (not 0): builds each frame in up to this many parts on the scene job pool and
+    // leaves them where they are. Part() then replaces every accessor but DepthPalettes()
+    // and Statistics(): copying the parts together took 4 ms of a race frame on the Vita.
     void BuildInChunks(std::size_t chunks) noexcept { chunks_ = chunks; }
+    std::size_t PartCount() const noexcept { return usedParts_; }
+    Output& Part(std::size_t index) noexcept { return parts_[index]; }
     void KeepPartsSeparate(bool separate) noexcept { separateParts_ = separate; }
     const std::vector<DrawVertex>& Vertices() const noexcept { return vertices_; }
     const std::vector<std::uint32_t>& Indices() const noexcept { return indices_; }
@@ -224,17 +240,6 @@ public:
     const DrawListStatistics& Statistics() const noexcept { return statistics_; }
 
 private:
-    struct Output {
-        std::vector<DrawVertex> vertices;
-        std::vector<std::uint32_t> indices;
-        std::vector<DrawBatch> batches;
-        std::vector<ResidentStrip> residents;
-        std::vector<ResidentTransform> transforms;
-        std::vector<EcstasyGpuLighting> lightings;
-        std::vector<std::uint32_t> missing;
-        std::vector<const std::array<std::uint32_t, 256>*> palettes;
-        DrawListStatistics statistics;
-    };
     struct Job {
         const EcstasyFrame* frame{};
         const DrawListOptions* options{};
@@ -248,7 +253,9 @@ private:
     // rebalanced). Returns the split, or ~0 when the frame was built in one part.
     std::size_t BuildParts(const EcstasyFrame& frame, const DrawListOptions& options, bool digests,
         std::size_t fixedSplit);
-    void Merge(bool withSecond, std::size_t moreParts = 0);
+    void Merge(bool withSecond);
+    void BuildChunks(const EcstasyFrame& frame, const DrawListOptions& options);
+    void AddStatistics(const DrawListStatistics& more);
     void AppendPart(const Output& part);
     struct HeadView {
         const std::vector<DrawVertex>& vertices;
@@ -271,8 +278,8 @@ private:
     std::vector<const std::array<std::uint32_t, 256>*> palettes_;
     DrawListStatistics statistics_;
     Output first_, second_;
-    std::vector<Output> more_; // the chunks after the first (BuildInChunks)
-    std::size_t chunks_{};
+    std::vector<Output> parts_; // BuildInChunks
+    std::size_t chunks_{}, usedParts_{};
     bool parallel_{};
     bool separateParts_{};
     bool split_{}; // this frame's second half lives in second_
