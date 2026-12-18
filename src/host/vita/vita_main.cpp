@@ -79,6 +79,7 @@ constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
 // Test switch, read when the sound opens: while audio_default_priority.txt exists the mixer
 // thread keeps the default priority, as before 18 Dec (an A/B for the audio.mix figures).
 constexpr const char* kAudioDefaultPriorityFile = "ux0:data/nfshp2/audio_default_priority.txt";
+constexpr const char* kAudioDumpFile = "ux0:data/nfshp2/audio_dump.txt";
 // Test switch, read at start: while bounds_check.txt exists every bounds test runs both ways
 // (NEON and scalar, ecstasyClassifyBounds) and gxm.stats counts the disagreements.
 constexpr const char* kBoundsCheckFile = "ux0:data/nfshp2/bounds_check.txt";
@@ -392,12 +393,27 @@ public:
             LogEvent("audio.priority", detail);
             std::vector<float> mixed(kAudioGrain * 2);
             std::vector<std::int16_t> pcm(kAudioGrain * 2);
+            // audio_dump.txt (read when the sound opens): the first 60 s of the output, 16-bit
+            // stereo at 48 kHz, written to audio_dump.raw once complete (headless: HP2_AUDIO_DUMP).
+            std::vector<std::int16_t> dump;
+            if (struct stat st{}; ::stat(kAudioDumpFile, &st) == 0) dump.reserve(48000u * 60u * 2u);
+            const bool dumping = dump.capacity() != 0;
             auto returned = sceKernelGetProcessTimeWide();
             while (audioRunning_) {
                 const auto start = sceKernelGetProcessTimeWide();
                 sound.MixSoftwareDevice(mixed.data(), kAudioGrain);
                 for (std::size_t i = 0; i < mixed.size(); ++i)
                     pcm[i] = static_cast<std::int16_t>(mixed[i] * 32767.0f);
+                if (dumping && dump.size() < dump.capacity()) {
+                    dump.insert(dump.end(), pcm.begin(), pcm.end());
+                    if (dump.size() >= dump.capacity()) {
+                        if (std::FILE* file = std::fopen("ux0:data/nfshp2/audio_dump.raw", "wb")) {
+                            std::fwrite(dump.data(), sizeof(std::int16_t), dump.size(), file);
+                            std::fclose(file);
+                        }
+                        LogEvent("audio.dump", "written");
+                    }
+                }
                 const auto mixedAt = sceKernelGetProcessTimeWide();
                 sceAudioOutOutput(audioPort_, pcm.data());
                 const auto now = sceKernelGetProcessTimeWide();

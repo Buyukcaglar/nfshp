@@ -767,6 +767,18 @@ public:
             const auto result = sound.PumpSoftwareDevice();
             std::vector<float> scratch(800 * 2);
             sound.MixSoftwareDevice(scratch.data(), 800);
+            // HP2_AUDIO_DUMP=FILE: the first 60 s of the mix as 16-bit stereo PCM at 48 kHz, as
+            // the Vita's audio_dump.txt writes it (compare the two with an audio tool).
+            if (static const char* dump = std::getenv("HP2_AUDIO_DUMP"); dump && audioDumpFrames_ < 48000u * 60u) {
+                if (!audioDump_) audioDump_ = std::fopen(dump, "wb");
+                if (audioDump_) {
+                    std::int16_t pcm[800 * 2];
+                    for (std::size_t i = 0; i < 1600; ++i) pcm[i] = static_cast<std::int16_t>(scratch[i] * 32767.0f);
+                    std::fwrite(pcm, sizeof(pcm), 1, audioDump_);
+                    audioDumpFrames_ += 800;
+                    if (audioDumpFrames_ >= 48000u * 60u) std::fclose(audioDump_);
+                }
+            }
             if (++audioPumps_ % 300 == 0) {
                 std::uint32_t voices = 0;
                 float peak = 0.0f;
@@ -812,6 +824,8 @@ private:
     std::vector<std::uint32_t> frameMs_;
     bool scriptWaitsForNet_{std::getenv("HP2_INPUT_SCRIPT_NET") != nullptr};
     DrawAudit audit_;
+    std::FILE* audioDump_{};
+    std::uint32_t audioDumpFrames_{};
     bool softwareAudio_{};
     bool virtualClock_{};
     std::vector<std::pair<unsigned long long, hp2::platform::Ps2Button>> script_;
