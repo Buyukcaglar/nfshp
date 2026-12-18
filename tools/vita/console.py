@@ -41,7 +41,8 @@ SWITCHES = {'bench': 'bench.txt', 'compile_shaders': 'compile_shaders.txt', 'aut
             'bounds_check': 'bounds_check.txt', 'sample': 'sample.txt',
             'profile': 'profile.txt', 'test': 'test.txt',
             'audio_default_priority': 'audio_default_priority.txt',
-            'audio_dump': 'audio_dump.txt'}
+            'audio_dump': 'audio_dump.txt',
+            'audio_gain': 'audio_gain.txt'}
 
 
 def agent():

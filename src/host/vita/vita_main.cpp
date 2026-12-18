@@ -35,6 +35,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -80,6 +81,8 @@ constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
 // thread keeps the default priority, as before 18 Dec (an A/B for the audio.mix figures).
 constexpr const char* kAudioDefaultPriorityFile = "ux0:data/nfshp2/audio_default_priority.txt";
 constexpr const char* kAudioDumpFile = "ux0:data/nfshp2/audio_dump.txt";
+// A test switch: the output level in dB (e.g. -6), read when the sound opens; absent: 0 dB.
+constexpr const char* kAudioGainFile = "ux0:data/nfshp2/audio_gain.txt";
 // Test switch, read at start: while bounds_check.txt exists every bounds test runs both ways
 // (NEON and scalar, ecstasyClassifyBounds) and gxm.stats counts the disagreements.
 constexpr const char* kBoundsCheckFile = "ux0:data/nfshp2/bounds_check.txt";
@@ -398,12 +401,22 @@ public:
             std::vector<std::int16_t> dump;
             if (struct stat st{}; ::stat(kAudioDumpFile, &st) == 0) dump.reserve(48000u * 60u * 2u);
             const bool dumping = dump.capacity() != 0;
+            float outputScale = 32767.0f;
+            if (std::FILE* file = std::fopen(kAudioGainFile, "r")) {
+                float db = 0.0f;
+                if (std::fscanf(file, "%f", &db) == 1 && db <= 0.0f && db >= -40.0f)
+                    outputScale = 32767.0f * std::pow(10.0f, db / 20.0f);
+                std::fclose(file);
+                char gain[64];
+                std::snprintf(gain, sizeof(gain), "db=%.1f scale=%.0f", db, outputScale);
+                LogEvent("audio.gain", gain);
+            }
             auto returned = sceKernelGetProcessTimeWide();
             while (audioRunning_) {
                 const auto start = sceKernelGetProcessTimeWide();
                 sound.MixSoftwareDevice(mixed.data(), kAudioGrain);
                 for (std::size_t i = 0; i < mixed.size(); ++i)
-                    pcm[i] = static_cast<std::int16_t>(mixed[i] * 32767.0f);
+                    pcm[i] = static_cast<std::int16_t>(mixed[i] * outputScale);
                 if (dumping && dump.size() < dump.capacity()) {
                     dump.insert(dump.end(), pcm.begin(), pcm.end());
                     if (dump.size() >= dump.capacity()) {
