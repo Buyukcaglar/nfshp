@@ -1649,6 +1649,12 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   cost 162-233 us through pthread condition variables, 9-18 us now. `SceKernelThreadInfo::runClocks`
   only advances when a thread is switched out: it does not measure a span.
 - **Tried, no gain:** prefetching the lines an append is about to write (1.5% slower).
+- **Tried, no gain (18 Dec):** scenery capture handed to the workers in smaller runs (6 draws,
+  64 strips, 4 a worker: 1.9% slower) or larger ones (24/256/10 and 48/512/16: 0.5% faster, within
+  the benchmark's noise). The thresholds stay at 12/128/6. A sampled race of the profile-guided
+  build: the game thread waits for the render thread 2% of the time; scenery capture 9.7%, model
+  capture 9.6%, model visibility 8.1% (5400 bounds tests a frame), environment map 6.6% (the
+  original face schedule), shadow chains 5.8%.
 - **Shaders.** All 204 fragment program variants ship in the package
   (`src/render/gxm/shaders`; `compile_shaders` switch, then `console.py shaders`). They carry their
   source's hash: make them again after a shader change.
