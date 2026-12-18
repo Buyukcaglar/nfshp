@@ -39,7 +39,8 @@ SWITCHES = {'bench': 'bench.txt', 'compile_shaders': 'compile_shaders.txt', 'aut
             'stall_dump': 'stall_dump.txt', 'movie_threads': 'movie_threads.txt', 'serial_jobs': 'serial_jobs.txt',
             'cpu_strips': 'cpu_strips.txt', 'serial_render': 'serial_render.txt',
             'bounds_check': 'bounds_check.txt', 'sample': 'sample.txt',
-            'profile': 'profile.txt', 'test': 'test.txt'}
+            'profile': 'profile.txt', 'test': 'test.txt',
+            'audio_default_priority': 'audio_default_priority.txt'}
 
 
 def agent():

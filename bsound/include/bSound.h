@@ -358,6 +358,8 @@ public:
     // Most voices mixed in one block and the output peak since the last call, plus the
     // output clock in frames. False when no device is open.
     bool TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames) noexcept;
+    // clipped: output samples beyond full scale before the final clamp.
+    bool TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames,uint64_t& clipped) noexcept;
     std::string DescribeSoftwareVoices() const; // diagnostic: one entry per active voice
     const WindowsAudioFailure& SoftwareFailure() const noexcept { return softwareFailure_; }
 #endif

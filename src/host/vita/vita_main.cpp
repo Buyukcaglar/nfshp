@@ -76,6 +76,9 @@ constexpr const char* kMovieThreadsFile = "ux0:data/nfshp2/movie_threads.txt";
 // Test switch, read at start: while serial_jobs.txt exists the scene jobs run on the game
 // thread alone (hp2::nativeSceneSerialJobs), for an A/B against the three cores.
 constexpr const char* kSerialJobsFile = "ux0:data/nfshp2/serial_jobs.txt";
+// Test switch, read when the sound opens: while audio_default_priority.txt exists the mixer
+// thread keeps the default priority, as before 18 Dec (an A/B for the audio.mix figures).
+constexpr const char* kAudioDefaultPriorityFile = "ux0:data/nfshp2/audio_default_priority.txt";
 // Test switch, read at start: while bounds_check.txt exists every bounds test runs both ways
 // (NEON and scalar, ecstasyClassifyBounds) and gxm.stats counts the disagreements.
 constexpr const char* kBoundsCheckFile = "ux0:data/nfshp2/bounds_check.txt";
@@ -274,12 +277,15 @@ public:
         if (port != 0) return 0;
         g_inputPolls.fetch_add(1, std::memory_order_relaxed);
         SceCtrlData pad{};
-        if (sceCtrlPeekBufferPositiveExt2(0, &pad, 1) < 0 && sceCtrlPeekBufferPositive(0, &pad, 1) < 0) return 0;
+        const int ext2 = sceCtrlPeekBufferPositiveExt2(0, &pad, 1);
+        int plain = 0;
+        if (ext2 < 0 && (plain = sceCtrlPeekBufferPositive(0, &pad, 1)) < 0) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
         MapButtons(pad.buttons, state);
         MapRearTouch(state);
         state.sticks = {pad.rx, pad.ry, pad.lx, pad.ly};
+        LogPad(pad, ext2, plain, state.held);
         const std::uint64_t held = heldInput_.load(std::memory_order_relaxed);
         if (held >> 63) {
             for (unsigned button = 0; button < 16; ++button)
@@ -296,6 +302,24 @@ public:
         return 1;
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
+
+    // input.pad: what the physical controls read (sticks, buttons, the mapped PS2 buttons with
+    // the rear touchpad), at most twice a second while a stick is off centre or a button is
+    // down, and once when they come back: a session's log shows whether the stick reached the game.
+    void LogPad(const SceCtrlData& pad, int ext2, int plain, std::uint16_t held)
+    {
+        const auto off = [](unsigned char v) { return v < 112 || v > 144; };
+        const bool active = off(pad.lx) || off(pad.ly) || off(pad.rx) || off(pad.ry) || pad.buttons || held;
+        const auto now = std::chrono::steady_clock::now();
+        if (!active && !padActive_) return;
+        if (active && padActive_ && now - lastPadLog_ < std::chrono::milliseconds(500)) return;
+        padActive_ = active;
+        lastPadLog_ = now;
+        char detail[128];
+        std::snprintf(detail, sizeof(detail), "lx=%u ly=%u rx=%u ry=%u buttons=%08x held=%04x ext2=0x%x plain=0x%x",
+            pad.lx, pad.ly, pad.rx, pad.ry, pad.buttons, held, static_cast<unsigned>(ext2), static_cast<unsigned>(plain));
+        LogEvent("input.pad", detail);
+    }
 
     // The shared draw list follows the frame's draw order; Seal need not move the commands.
     bool ConsumesDrawOrder() const noexcept override { return true; }
@@ -355,13 +379,36 @@ public:
         }
         audioRunning_ = true;
         audioThread_ = std::thread([this, &sound] {
+            // Every other thread runs at the default priority, and the kernel does not share a
+            // core between threads of one priority: with the scene jobs, the render thread and
+            // the game thread busy on all three cores the mixer missed its 5.3 ms grains
+            // (crackling music and movie sound). It sleeps in sceAudioOutOutput most of the time.
+            const int before = sceKernelGetThreadCurrentPriority();
+            int changed = 0;
+            if (struct stat st{}; ::stat(kAudioDefaultPriorityFile, &st) != 0) changed = sceKernelChangeThreadPriority(0, kAudioPriority);
+            char detail[96];
+            std::snprintf(detail, sizeof(detail), "before=%d after=%d result=0x%x", before,
+                sceKernelGetThreadCurrentPriority(), static_cast<unsigned>(changed));
+            LogEvent("audio.priority", detail);
             std::vector<float> mixed(kAudioGrain * 2);
             std::vector<std::int16_t> pcm(kAudioGrain * 2);
+            auto returned = sceKernelGetProcessTimeWide();
             while (audioRunning_) {
+                const auto start = sceKernelGetProcessTimeWide();
                 sound.MixSoftwareDevice(mixed.data(), kAudioGrain);
                 for (std::size_t i = 0; i < mixed.size(); ++i)
                     pcm[i] = static_cast<std::int16_t>(mixed[i] * 32767.0f);
+                const auto mixedAt = sceKernelGetProcessTimeWide();
                 sceAudioOutOutput(audioPort_, pcm.data());
+                const auto now = sceKernelGetProcessTimeWide();
+                // A grain is 5333 us; one that comes back more than 1.5 grains after the last
+                // one left the port without data for a while.
+                const auto mixUs = static_cast<std::uint32_t>(mixedAt - start);
+                const auto gapUs = static_cast<std::uint32_t>(now - returned);
+                returned = now;
+                if (mixUs > audioMixMaxUs_.load(std::memory_order_relaxed)) audioMixMaxUs_.store(mixUs, std::memory_order_relaxed);
+                if (gapUs > audioGapMaxUs_.load(std::memory_order_relaxed)) audioGapMaxUs_.store(gapUs, std::memory_order_relaxed);
+                if (gapUs > kAudioGrainUs * 3 / 2) audioLateGrains_.fetch_add(1, std::memory_order_relaxed);
                 g_audioGrains.fetch_add(1, std::memory_order_relaxed);
             }
         });
@@ -380,6 +427,23 @@ public:
             }
         }
         const auto result = sound.PumpSoftwareDevice();
+        // audio.mix every 5 s: the largest output sample, the samples clipped at full scale,
+        // the slowest mix of one grain, the longest time between two grains and the late ones.
+        if (const auto now = std::chrono::steady_clock::now(); now - lastAudioLog_ >= std::chrono::seconds(5)) {
+            lastAudioLog_ = now;
+            std::uint32_t voices = 0;
+            float peak = 0.0f;
+            std::uint64_t frames = 0, clipped = 0;
+            if (sound.TakeSoftwareMixStatistics(voices, peak, frames, clipped)) {
+                char detail[200];
+                std::snprintf(detail, sizeof(detail),
+                    "max_voices=%u peak=%.3f clipped=%llu mix_max_us=%u gap_max_us=%u late_grains=%u output_s=%.1f",
+                    static_cast<unsigned>(voices), static_cast<double>(peak), static_cast<unsigned long long>(clipped),
+                    static_cast<unsigned>(audioMixMaxUs_.exchange(0)), static_cast<unsigned>(audioGapMaxUs_.exchange(0)),
+                    static_cast<unsigned>(audioLateGrains_.exchange(0)), static_cast<double>(frames) / 48000.0);
+                LogEvent("audio.mix", detail);
+            }
+        }
         if (result != audioPumpResult_) {
             audioPumpResult_ = result;
             LogEvent("audio.pump", sound.SoftwareFailure().reason.c_str());
@@ -544,12 +608,18 @@ private:
     }
 
     static constexpr int kAudioGrain = 256;
+    static constexpr std::uint32_t kAudioGrainUs = 5333; // 256 frames at 48 kHz
+    static constexpr int kAudioPriority = 64;             // the highest user priority
     std::unique_ptr<hp2::render::gxm::GxmDevice> device_;
     int audioPort_{-1};
     std::atomic<bool> audioRunning_{false};
     std::thread audioThread_;
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     std::chrono::steady_clock::time_point lastPgoDump_{std::chrono::steady_clock::now()};
+    std::chrono::steady_clock::time_point lastAudioLog_{std::chrono::steady_clock::now()};
+    std::atomic<std::uint32_t> audioMixMaxUs_{0}, audioGapMaxUs_{0}, audioLateGrains_{0};
+    std::chrono::steady_clock::time_point lastPadLog_{};
+    bool padActive_{};
     bool menuInput_{};
     std::uint64_t frames_{};
     bool testHoldActive_{};
@@ -853,6 +923,8 @@ int main()
     scePowerSetGpuClockFrequency(222);
     scePowerSetGpuXbarClockFrequency(166);
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+    // ReadInput reads through sceCtrlPeekBufferPositiveExt2, which has its own sampling mode.
+    const int ctrlExtMode = sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
     // No analog triggers: layouts E-H (accelerator on R2) are not offered; layout A is the default.
     joystickSetNativeTriggerLayouts(0);
 
@@ -860,6 +932,11 @@ int main()
     sceIoMkdir("ux0:data/nfshp2/save", 0777);
     VitaLog log;
     g_log = &log;
+    {
+        char detail[48];
+        std::snprintf(detail, sizeof(detail), "ext_mode_result=0x%x", static_cast<unsigned>(ctrlExtMode));
+        LogEvent("input.ctrl", detail);
+    }
     hp2::platform::BindSessionSink(SessionSink);
     std::set_terminate(Terminate);
     auto watchdog = std::make_unique<Watchdog>();

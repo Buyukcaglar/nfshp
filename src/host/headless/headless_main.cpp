@@ -770,12 +770,12 @@ public:
             if (++audioPumps_ % 300 == 0) {
                 std::uint32_t voices = 0;
                 float peak = 0.0f;
-                std::uint64_t frames = 0;
-                if (sound.TakeSoftwareMixStatistics(voices, peak, frames)) {
-                    char detail[128]{};
-                    std::snprintf(detail, sizeof(detail), "max_voices=%u peak=%.3f output_s=%.1f result=%d",
-                        static_cast<unsigned>(voices), static_cast<double>(peak), static_cast<double>(frames) / 48000.0,
-                        static_cast<int>(result));
+                std::uint64_t frames = 0, clipped = 0;
+                if (sound.TakeSoftwareMixStatistics(voices, peak, frames, clipped)) {
+                    char detail[160]{};
+                    std::snprintf(detail, sizeof(detail), "max_voices=%u peak=%.3f clipped=%llu output_s=%.1f result=%d",
+                        static_cast<unsigned>(voices), static_cast<double>(peak), static_cast<unsigned long long>(clipped),
+                        static_cast<double>(frames) / 48000.0, static_cast<int>(result));
                     LogEvent("audio.mix", detail);
                     LogEvent("audio.voices", sound.DescribeSoftwareVoices().substr(0, 1500).c_str());
                 }

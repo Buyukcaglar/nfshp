@@ -355,7 +355,9 @@ struct bSound::SoftwareDevice {
             MixVoice(voice,output,frames);++mixed;
         }
         for (size_t at=0;at<frames*2;++at) {
-            output[at]=std::clamp(output[at]*masterGain,-1.0f,1.0f);
+            const float scaled=output[at]*masterGain;
+            if (!(std::fabs(scaled)<=1.0f))++clipped;
+            output[at]=std::clamp(scaled,-1.0f,1.0f);
             const float magnitude=std::fabs(output[at]);
             if (!(magnitude<=peak))peak=magnitude; // a NaN sticks, so it shows in the statistics
         }
@@ -363,6 +365,7 @@ struct bSound::SoftwareDevice {
         outputFrames+=frames;
     }
     float peak{};             // largest output sample since the last statistics read
+    uint64_t clipped{};       // samples beyond full scale before the clamp, since the last read
     uint32_t maximumVoices{}; // most voices mixed in one block since the last read
     // Reads the next source frame (both channels; read false: none) and advances; false at
     // the queue's end. cursor holds position's integer part (SourceCursor); a comparison of
@@ -1133,12 +1136,18 @@ void bSound::MixSoftwareDevice(float* interleavedStereo,size_t frames) noexcept
 
 bool bSound::TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames) noexcept
 {
+    uint64_t clipped=0;
+    return TakeSoftwareMixStatistics(voices,peak,frames,clipped);
+}
+
+bool bSound::TakeSoftwareMixStatistics(uint32_t& voices,float& peak,uint64_t& frames,uint64_t& clipped) noexcept
+{
     std::lock_guard<std::mutex> lifetime(g_lifetime);
     if (!softwareDevice_)return false;
     auto& device=*softwareDevice_;
     std::lock_guard<DeviceLock> guard(device.lock);
-    voices=device.maximumVoices;peak=device.peak;frames=device.outputFrames;
-    device.maximumVoices=0;device.peak=0.0f;
+    voices=device.maximumVoices;peak=device.peak;frames=device.outputFrames;clipped=device.clipped;
+    device.maximumVoices=0;device.peak=0.0f;device.clipped=0;
     return true;
 }
 
