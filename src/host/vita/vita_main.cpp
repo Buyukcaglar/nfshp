@@ -395,7 +395,12 @@ public:
                 sceKernelGetThreadCurrentPriority(), static_cast<unsigned>(changed));
             LogEvent("audio.priority", detail);
             std::vector<float> mixed(kAudioGrain * 2);
-            std::vector<std::int16_t> pcm(kAudioGrain * 2);
+            // sceAudioOutOutput returns once the port has taken the buffer, while the hardware
+            // is still reading it: mixing the next grain into the same buffer overwrote samples
+            // still playing (harsh treble and crackle on the Vita only). Two buffers, alternated.
+            std::vector<std::int16_t> pcmBuffers[2] = {std::vector<std::int16_t>(kAudioGrain * 2),
+                std::vector<std::int16_t>(kAudioGrain * 2)};
+            unsigned pcmIndex = 0;
             // audio_dump.txt (read when the sound opens): the first 60 s of the output, 16-bit
             // stereo at 48 kHz, written to audio_dump.raw once complete (headless: HP2_AUDIO_DUMP).
             std::vector<std::int16_t> dump;
@@ -415,8 +420,10 @@ public:
             while (audioRunning_) {
                 const auto start = sceKernelGetProcessTimeWide();
                 sound.MixSoftwareDevice(mixed.data(), kAudioGrain);
+                auto& pcm = pcmBuffers[pcmIndex];
+                pcmIndex ^= 1u;
                 for (std::size_t i = 0; i < mixed.size(); ++i)
-                    pcm[i] = static_cast<std::int16_t>(mixed[i] * outputScale);
+                    pcm[i] = static_cast<std::int16_t>(std::clamp(mixed[i] * outputScale, -32768.0f, 32767.0f));
                 if (dumping && dump.size() < dump.capacity()) {
                     dump.insert(dump.end(), pcm.begin(), pcm.end());
                     if (dump.size() >= dump.capacity()) {
