@@ -770,8 +770,12 @@ public:
             // HP2_AUDIO_DUMP=FILE: the first 60 s of the mix as 16-bit stereo PCM at 48 kHz, as
             // the Vita's audio_dump.txt writes it (compare the two with an audio tool).
             if (static const char* dump = std::getenv("HP2_AUDIO_DUMP"); dump && audioDumpFrames_ < 48000u * 60u) {
-                if (!audioDump_) audioDump_ = std::fopen(dump, "wb");
-                if (audioDump_) {
+                // Leading silence is skipped: this host's boot takes longer, so the
+                // recordings start at the same sound.
+                bool silent = !audioDump_;
+                for (std::size_t i = 0; silent && i < 1600; ++i) silent = scratch[i] == 0.0f;
+                if (!audioDump_ && !silent) audioDump_ = std::fopen(dump, "wb");
+                if (audioDump_ && !silent) {
                     std::int16_t pcm[800 * 2];
                     for (std::size_t i = 0; i < 1600; ++i) pcm[i] = static_cast<std::int16_t>(scratch[i] * 32767.0f);
                     std::fwrite(pcm, sizeof(pcm), 1, audioDump_);
