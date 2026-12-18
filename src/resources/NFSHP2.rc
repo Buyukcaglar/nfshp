@@ -6,7 +6,7 @@ IDC_NFSHP2_MENU CURSOR "MenuCursor.cur"
 
 IDD_NFSHP2_GAME_DATA DIALOGEX 0, 0, 344, 180
 STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
-CAPTION "Need for Speed Hot Pursuit 2"
+CAPTION "Need for Speed: Hot Pursuit 2"
 FONT 9, "Segoe UI"
 BEGIN
     LTEXT "Choose your game data", -1, 12, 12, 320, 12

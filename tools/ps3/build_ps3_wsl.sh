@@ -3,7 +3,7 @@
 # following PSL1GHT's ppu_rules recipe. Run as root in WSL after build_threads_wsl.sh:
 #   wsl -u root -- bash /mnt/c/Projects/nfshp2/tools/ps3/build_ps3_wsl.sh [RelWithDebInfo|Release|Debug]
 # Objects go to /root/build/nfshp2-ps3 (WSL disk, much faster than /mnt/c).
-# Output: build/ps3/game/NFHP30001.pkg (title "NFS Hot Pursuit 2").
+# Output: build/ps3/game/NFHP30001.pkg (title "Need for Speed: Hot Pursuit 2").
 # HP2_PS3_LTO=ON in the environment builds with link-time optimization (no measurable gain, run 82).
 set -eo pipefail
 export PS3DEV=/usr/local/ps3dev
@@ -15,7 +15,7 @@ WORK=/root/build/nfshp2-ps3
 OUT="$REPO/build/ps3/game"
 APPID=NFHP30001
 CONTENTID=UP0001-${APPID}_00-0000000000000000
-TITLE="NFS Hot Pursuit 2"
+TITLE="Need for Speed: Hot Pursuit 2"
 
 cmake -S "$REPO" -B "$WORK" -G Ninja -DCMAKE_BUILD_TYPE="$CONFIG" \
     -DCMAKE_TOOLCHAIN_FILE="$REPO/cmake/ps3.toolchain.cmake" -DHP2_ENABLE_VULKAN=OFF     -DHP2_PS3_FUNCTION_TRACE="${HP2_PS3_TRACE:-OFF}" -DHP2_PS3_LTO="${HP2_PS3_LTO:-OFF}" > "$WORK.configure.log" 2>&1 \

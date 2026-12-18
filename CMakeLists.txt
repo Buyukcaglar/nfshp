@@ -483,7 +483,7 @@ if(VITA)
     endforeach()
     vita_create_vpk(NFSHP2Vita.vpk ${HP2_VITA_TITLE_ID} eboot.bin
         VERSION ${HP2_VITA_VERSION}
-        NAME "NFS Hot Pursuit 2"
+        NAME "Need for Speed: Hot Pursuit 2"
         # Home-screen bubble; generated from src/resources/AppIcon.png (128x128, 8-bit palette).
         FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/resources/vita/icon0.png" sce_sys/icon0.png
         ${HP2_VITA_SHADER_FILES})

@@ -1170,7 +1170,7 @@ public:
         class_=RegisterClassExW(&windowClass);
         Require(class_!=0,"Could not register the NFSHP2 native window class");
         RECT rectangle{0,0,settings.width,settings.height};AdjustWindowRectEx(&rectangle,NativeFixedWindowStyle,FALSE,0);
-        window_=CreateWindowExW(0,windowClass.lpszClassName,L"Need for Speed Hot Pursuit 2",
+        window_=CreateWindowExW(0,windowClass.lpszClassName,L"Need for Speed: Hot Pursuit 2",
             NativeFixedWindowStyle,CW_USEDEFAULT,CW_USEDEFAULT,rectangle.right-rectangle.left,rectangle.bottom-rectangle.top,
             nullptr,nullptr,instance_,this);
         if(!window_) {UnregisterClassW(windowClass.lpszClassName,instance_);class_=0;throw std::runtime_error("Could not create the NFSHP2 native window");}

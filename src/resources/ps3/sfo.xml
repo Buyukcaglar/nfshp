@@ -13,7 +13,7 @@
 	<value name="PS3_SYSTEM_VER" type="string">01.8000</value>
 	<value name="RESOLUTION" type="integer">63</value>
 	<value name="SOUND_FORMAT" type="integer">279</value>
-	<value name="TITLE" type="string">NFS Hot Pursuit 2</value>
+	<value name="TITLE" type="string">Need for Speed: Hot Pursuit 2</value>
 	<value name="TITLE_ID" type="string">NFHP30001</value>
 	<value name="VERSION" type="string">01.00</value>
 </sfo>
