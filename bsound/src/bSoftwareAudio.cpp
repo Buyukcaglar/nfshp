@@ -187,8 +187,6 @@ private:
     std::size_t bytes_{};
 };
 constexpr double kMaximumRatio=1024.0;
-// 16-bit PCM to float, bit for bit x*(1.0f/32768.0f), through tables (NativeMixKernel.hpp).
-constexpr const hp2::audio::MixSampleScale& kSampleScale=hp2::audio::kMixSampleScale;
 // The source cursor of one MixVoice call: Voice::position, and its integer part as an
 // integer and as a double, kept by comparisons while the position advances (for the same
 // reason: each conversion between the two would be a trip through memory). Every frame
@@ -204,6 +202,30 @@ struct SourceCursor {
     const int16_t* samples{};
     size_t count{},loopStart{},loopEnd{};
     bool buffered{},loop{},stereo{};
+    // The Gaussian interpolation reads the source frames at index-3 .. index. Frames from
+    // `floor` on are read from the buffer; the three before it come from `carry` (newest
+    // first): the previous buffer's last frames, or after a loop wrap the frames before the
+    // loop end, as the SPU2's sample history holds them. Zeros at a key on.
+    size_t floor{};
+    std::array<std::array<float,2>,3> carry{};
+    // Source frame j (signed: j can lie before the buffer) of channel `channel`.
+    float Frame(ptrdiff_t j,size_t channel) const noexcept
+    {
+        if (j>=static_cast<ptrdiff_t>(floor))
+            return hp2::audio::kMixSampleScale(samples[stereo ? static_cast<size_t>(j)*2+channel:static_cast<size_t>(j)]);
+        const size_t back=static_cast<size_t>(static_cast<ptrdiff_t>(floor)-1-j);
+        return back<3 ? carry[back][stereo ? channel:0]:0.0f;
+    }
+    // The three frames before `end` (exclusive), newest first, as the next carry.
+    std::array<std::array<float,2>,3> Before(size_t end) const noexcept
+    {
+        std::array<std::array<float,2>,3> next{};
+        for (size_t back=0;back<3;++back) {
+            const ptrdiff_t j=static_cast<ptrdiff_t>(end)-1-static_cast<ptrdiff_t>(back);
+            next[back]={Frame(j,0),stereo ? Frame(j,1):Frame(j,0)};
+        }
+        return next;
+    }
     void Sync() noexcept { index=static_cast<size_t>(position);base=static_cast<double>(index); }
     void Advance(double step) noexcept {
         position+=step;
@@ -303,6 +325,10 @@ struct bSound::SoftwareDevice {
         hp2::audio::NativeEnvelope envelope{};
         std::array<float,2> lastInput{};
         bool holdInput{};
+        // The interpolation history between mixes (SourceCursor::floor and carry).
+        size_t historyFloor{};
+        std::array<std::array<float,2>,3> history{};
+        void ResetHistory() noexcept { historyFloor=0;history={}; }
         // Owner-thread stream sources.
         std::shared_ptr<hp2::audio::NativeJukeboxStream> fileStream;
         std::shared_ptr<SpeechDecoder::MusicJob> fileJob; // the next chunk, decoding
@@ -377,34 +403,29 @@ struct bSound::SoftwareDevice {
     {
         while (cursor.buffered) {
             if (cursor.loop && cursor.index>=cursor.loopEnd) {
+                cursor.carry=cursor.Before(cursor.loopEnd);
+                cursor.floor=cursor.loopStart;
                 const double span=static_cast<double>(cursor.loopEnd-cursor.loopStart);
                 cursor.position=cursor.loopStart+std::fmod(cursor.position-static_cast<double>(cursor.loopStart),span);
                 cursor.Sync();
             }
             if (cursor.index<cursor.count) {
-                const size_t index=cursor.index;
-                size_t next=index+1;
-                if (cursor.loop && next>=cursor.loopEnd)next=cursor.loopStart;
                 if (read) {
-                    const float fraction=static_cast<float>(cursor.position-cursor.base);
-                    const bool haveNext=next<cursor.count;
-                    const int16_t* samples=cursor.samples;
-                    if (cursor.stereo) {
-                        const float a0=kSampleScale(samples[index*2]),a1=kSampleScale(samples[index*2+1]);
-                        const float b0=haveNext ? kSampleScale(samples[next*2]):a0;
-                        const float b1=haveNext ? kSampleScale(samples[next*2+1]):a1;
-                        frame[0]=a0+(b0-a0)*fraction;
-                        frame[1]=a1+(b1-a1)*fraction;
-                    } else {
-                        const float a=kSampleScale(samples[index]);
-                        const float b=haveNext ? kSampleScale(samples[next]):a;
-                        frame[0]=a+(b-a)*fraction;
-                        frame[1]=frame[0];
-                    }
+                    // The SPU2's 4-tap Gaussian interpolation (NativeMixKernel.hpp), phase from
+                    // the top 8 bits of the fraction.
+                    const ptrdiff_t index=static_cast<ptrdiff_t>(cursor.index);
+                    const auto phase=std::min<uint32_t>(255u,static_cast<uint32_t>((cursor.position-cursor.base)*256.0));
+                    const float* w=hp2::audio::kMixGaussian.weight[phase];
+                    frame[0]=hp2::audio::MixGauss(cursor.Frame(index-3,0),cursor.Frame(index-2,0),
+                        cursor.Frame(index-1,0),cursor.Frame(index,0),w);
+                    frame[1]=cursor.stereo ? hp2::audio::MixGauss(cursor.Frame(index-3,1),cursor.Frame(index-2,1),
+                        cursor.Frame(index-1,1),cursor.Frame(index,1),w):frame[0];
                 }
                 cursor.Advance(voice.step);
                 return true;
             }
+            cursor.carry=cursor.Before(cursor.count);
+            cursor.floor=0;
             cursor.position-=static_cast<double>(cursor.count);
             cursor.Sync();
             voice.queued.pop_front();
@@ -441,6 +462,11 @@ struct bSound::SoftwareDevice {
         cursor.position=voice.position;
         cursor.Sync();
         Load(voice,cursor);
+        cursor.floor=voice.historyFloor;
+        cursor.carry=voice.history;
+        if (!cursor.buffered || cursor.floor>cursor.index || cursor.floor>=cursor.count) {
+            cursor.floor=0;cursor.carry={}; // the owner thread moved the position
+        }
         std::array<float,2> last=voice.lastInput;
         const bool hold=voice.holdInput;
         const float leftFrom0=mix.output[0][0],rightFrom0=mix.output[0][1];
@@ -480,7 +506,9 @@ struct bSound::SoftwareDevice {
                 // also needs the next index there (the general path: haveNext, no wrap).
                 const size_t limit=cursor.loop ? cursor.loopEnd:cursor.count;
                 const uint64_t lastIndex=(position+(kGainStep-1)*fixedStep)>>32;
-                if (silent ? lastIndex<limit:lastIndex+1<limit) {
+                // A read also needs the three frames before the first in the buffer, at or
+                // past the floor (the interpolation history).
+                if (lastIndex<limit && (silent || (position>>32)>=cursor.floor+3)) {
                     if (!fixed) {
                         fixed=true;
                         if (check)shadow=cursor;
@@ -555,6 +583,8 @@ struct bSound::SoftwareDevice {
 #endif
         voice.position=cursor.position;
         voice.lastInput=last;
+        voice.historyFloor=cursor.floor;
+        voice.history=cursor.carry;
     }
 #if HP2_MIX_FAST_PATH
     // rsx_debug A: the general path's contributions for one fast span (the general loop
@@ -777,7 +807,7 @@ struct bSound::SoftwareDevice {
                 if (done) {
                     if (voice.releaseAfterTail) { destroy(voice);continue; }
                     std::lock_guard<DeviceLock> guard(lock);
-                    voice.queued.clear();voice.position=0;voice.releaseTail=false;voice.holdInput=false;
+                    voice.queued.clear();voice.position=0;voice.ResetHistory();voice.releaseTail=false;voice.holdInput=false;
                 }
                 snapshot[id]={voice.sample,voice.sequence,false,false,voice.mix.channels};
                 continue;
@@ -832,7 +862,7 @@ struct bSound::SoftwareDevice {
     void keyOn(Voice& voice)
     {
         std::lock_guard<DeviceLock> guard(lock);
-        voice.envelope.KeyOn(outputFrames);voice.holdInput=false;voice.lastInput={};
+        voice.envelope.KeyOn(outputFrames);voice.holdInput=false;voice.lastInput={};voice.ResetHistory();
         voice.started=true;voice.paused=false;voice.releaseTail=false;voice.releaseAfterTail=false;
     }
     void apply(const WorldAudioRequest& operation)
@@ -979,7 +1009,7 @@ struct bSound::SoftwareDevice {
                     voice->envelope.KeyOff(stream);voice->holdInput=stream;
                     voice->releaseTail=true;voice->releaseAfterTail=operation.releaseDeviceVoice!=0;
                 } else {
-                    voice->queued.clear();voice->position=0;
+                    voice->queued.clear();voice->position=0;voice->ResetHistory();
                 }
                 voice->started=false;voice->paused=false;
             }
