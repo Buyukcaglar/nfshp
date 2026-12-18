@@ -39,8 +39,13 @@ struct MixSampleScale {
     }
     float operator()(std::int16_t sample) const noexcept
     {
+#if defined(__PPU__)
         const auto bits = static_cast<std::uint16_t>(sample);
         return high[bits >> 8] + low[bits & 0xffu];
+#else
+        // Elsewhere the conversion is one instruction, cheaper than two loads; same value.
+        return static_cast<float>(sample) * (1.0f / 32768.0f);
+#endif
     }
 };
 inline constexpr MixSampleScale kMixSampleScale{};
