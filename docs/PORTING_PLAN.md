@@ -1719,6 +1719,9 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   13-24 voices against about 55 with linear (run 190), no underruns, 24.7 ms a frame (40.5 fps).
 - **Race clipping:** the race mix still reaches full scale (100-1300 clipped samples per 5 s, as
   in earlier builds); the PS2's output is louder before its own limits. Left as is.
+- **Profile-guided build retrained (19 Dec)** with the sound changes: training race seed 66,
+  330 s; benchmark 32.57 ms a frame against 34.56 for the O2 build of the same code (-6%), the
+  same simulation hashes, movies at 60 fps. Installed.
 - **Name:** every build shows "Need for Speed: Hot Pursuit 2" (Vita LiveArea, PS3 XMB, Windows
   window and setup dialog; 77f6fc7).
 
