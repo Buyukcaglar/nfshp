@@ -1715,7 +1715,8 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   12-16 kHz -38.9 to -42.1 dB, 16-24 kHz -41.4 to -46.2 dB, the rest unchanged. Voices carry their
   last three frames across buffer and loop boundaries. Vita cost: the worst grain 3.1 ms of
   5.3 (2.8 linear), after converting PCM to float directly instead of through tables (fa707ea;
-  the tables stay on the PPU).
+  the tables stay on the PPU). PS3 (19 Dec, seed 20261202, 150 s): 58-90 ms of mixing a second at
+  13-24 voices against about 55 with linear (run 190), no underruns, 24.7 ms a frame (40.5 fps).
 - **Race clipping:** the race mix still reaches full scale (100-1300 clipped samples per 5 s, as
   in earlier builds); the PS2's output is louder before its own limits. Left as is.
 - **Name:** every build shows "Need for Speed: Hot Pursuit 2" (Vita LiveArea, PS3 XMB, Windows
