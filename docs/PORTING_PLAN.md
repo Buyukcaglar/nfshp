@@ -1691,6 +1691,36 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   likely, and the PS2 takes such steps too. Left as the original behaves; a player reverses by hand.
 - **Network race with the new pacing (x64 pair, HP2_FRAME_MS=33):** 207 sim.check lines agree.
 
+### Vita sound: harsh treble and crackle (18 Dec)
+
+- **Report.** On the Vita, music and the intro movies (the EA logo most of all) sounded as if too
+  much treble were applied, with cracks; the same on headphones; other games and the PS3 fine.
+- **Cause: one output buffer.** The audio thread mixed every 256-frame grain into a single PCM
+  buffer and gave it to `sceAudioOutOutput` each time. The call returns once the port has taken
+  the buffer, while the hardware is still reading it, so the next grain overwrote samples still
+  playing. Now two buffers alternate (as SDL's Vita backend does), and the float to 16-bit
+  conversion clamps (`src/host/vita/vita_main.cpp`, 4adb20d). The `audio_dump` switch copies
+  the samples before the hand-off, which is why the dumps sounded right. Awaiting the owner's ear.
+- **Ruled out on the way:**
+  - Movie audio layout: the AVI `01wb` chunks hold 0x8000 bytes a channel; left and right
+    correlate at 0.99, other layouts about 0.
+  - Movie rate: 43622 Hz (0xAA66) as in both the US and PAL ELFs (stored at 0x2381b0); every AVI
+    on the disc has the audio data that rate needs (the 485 s intro: 369 chunks needed, 373 there;
+    48 kHz would need 406).
+  - The Vita's mix itself: its dumps are bit-identical to the x64 headless host's for the EA logo
+    movie and the menu music.
+  - Output level: the `audio_gain` switch (dB, -40 to 0) lowers the output for listening tests.
+- **Resampler: the SPU2's 4-tap Gaussian interpolation** in place of linear (4b1b7d7), with
+  DuckStation's 512-entry table (every phase's weights sum to 0x7F7F-0x7F81). Against linear:
+  12-16 kHz -38.9 to -42.1 dB, 16-24 kHz -41.4 to -46.2 dB, the rest unchanged. Voices carry their
+  last three frames across buffer and loop boundaries. Vita cost: the worst grain 3.1 ms of
+  5.3 (2.8 linear), after converting PCM to float directly instead of through tables (fa707ea;
+  the tables stay on the PPU).
+- **Race clipping:** the race mix still reaches full scale (100-1300 clipped samples per 5 s, as
+  in earlier builds); the PS2's output is louder before its own limits. Left as is.
+- **Name:** every build shows "Need for Speed: Hot Pursuit 2" (Vita LiveArea, PS3 XMB, Windows
+  window and setup dialog; 77f6fc7).
+
 ### What vita-nfshp2 does, and what we take (analysis, 7 Dec)
 
 It renders through vitaGL plus its own direct GXM path. Three threads (game, gather,
