@@ -1826,7 +1826,13 @@ files avoid that.
 - Load times: the first screen 2.6 s after launch; a race loads in 2.3 s.
 - Soak (run 190): two full races with results, highlights and a restart, 26 minutes; 40.4 and
   40.5 fps averages, memory flat after the first race (heap 48 MB, 10.6 MB free), no errors.
-- Open: the European disc (SLES-50731) is not on the console, so that region is untested. The
+- European disc (20 Dec): PAL v1.00 copied to `USRDIR/nfshp2.iso` (it takes priority over
+  `PS2ISO`), with the 18 Dec package installed through webMAN (the XMB shows the new name). The game reads `PAL.TAG` and the
+  six language files from it, opens on the PAL language screen (60 fps), plays the intro, and runs
+  the seeded autopilot race (20261202, 150 s) without an error: 25.98 ms a frame against 24.72 for
+  the USA disc's race, audio without underruns. The image was removed afterwards (the console plays
+  the USA image from `PS2ISO` again). The rearview mirror in nine of its screenshots shows no
+  streaks; the 18 Dec observation (lap 2) stays open until seen again. The
   Save/Load box is titled "Memory Card (PS2)", as the disc's text has it.
 
 ### PS2 releases (7 Dec)
