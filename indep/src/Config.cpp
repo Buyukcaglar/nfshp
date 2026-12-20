@@ -1081,7 +1081,7 @@ ApplicationLaunchOptions applicationLaunchOptions={
 };
 
 bool applicationDebugToolsEnabled=false;
-bool applicationShowFrameRate=true;
+bool applicationShowFrameRate=false;
 bool applicationUnlockAllForTesting=false;
 bool applicationDebugExitRequested=false;
 int32_t applicationScreenPrintf=0;

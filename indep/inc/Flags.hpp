@@ -194,7 +194,7 @@ struct NativePcSettings {
     NativeGameplayOptions gameplay{};
     platform::NativeInputSettings input{};
     bool debugTools{},unlockAll{},skipMovies{};
-    bool showFps{true};
+    bool showFps{false};
 };
 void validateNativePcSettings(const NativePcSettings& settings);
 std::pair<int,int> nativeFitAspect(std::pair<int,int> extent,std::pair<int,int> ratio) noexcept;
