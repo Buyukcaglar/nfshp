@@ -9,5 +9,18 @@
 #define IDC_NFSHP2_PICK_ISO 112
 #define IDC_NFSHP2_DATA_STATUS 113
 #define IDC_NFSHP2_DATA_NOTICE 114
+#define IDD_NFSHP2_ABOUT 104
+#define IDC_NFSHP2_ABOUT_ICON 120
+#define IDC_NFSHP2_ABOUT_LINK 121
+#define IDC_NFSHP2_ABOUT_LICENSE 122
+#define IDR_NFSHP2_LICENSE_GPL 130
+#define IDR_NFSHP2_LICENSE_SDL2 131
+#define IDR_NFSHP2_LICENSE_VULKAN 132
+#define IDR_NFSHP2_LICENSE_SMAA 133
+#define IDR_NFSHP2_LICENSE_MBEDTLS 134
+/* The system menu's About... (WM_SYSCOMMAND: below 0xF000, low four bits clear). */
+#define IDM_NFSHP2_ABOUT 0x0010
+/* The version the About box names (the release's tag without its "v"). */
+#define HP2_PORT_VERSION_TEXT L"1.0"
 
 #endif

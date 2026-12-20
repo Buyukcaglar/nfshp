@@ -328,7 +328,7 @@ float mellowMoverMove(MellowMover* mover, float elapsed)
     for (int32_t index = 0; index < steps; ++index) {
         mover->environment->stepContext->lastSubstepElapsed = step;
         componentSystemIntegrateEuler(&mover->components, step, mover->derivatives, 33);
-        // PAL 219E50РІР‚вЂњ219E64 builds the angular cache during Euler integration,
+        // PAL 219E50–219E64 builds the angular cache during Euler integration,
         // then normalizes the orientation used by the next substep.
         motionMatrixOrthonormalize(mover->body->motion.orientation, mover->body->motion.orientation);
     }

@@ -50,6 +50,10 @@ The launcher provides monitor and video adapter selection, resolution, display m
 filtering, MSAA or SMAA, draw distance, and advanced gameplay options. Use `--configure` to open the
 launcher directly or `--no-configurator` to use saved settings.
 
+The launcher, the game-data window and the window title bars and menus follow the Windows light or dark
+app mode, and switch when it changes. **About** (in the launcher, or in the game window's system menu)
+shows the version, the project link and the licences.
+
 Use **Options → Graphics** for the frame limit, VSync and the FPS display (off by default). Use
 **Options → Controls** to configure keyboard, gamepad and steering wheel controls for each player.
 The trigger-based gamepad layouts use proportional acceleration, braking and reverse. When a

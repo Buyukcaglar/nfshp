@@ -512,6 +512,8 @@ NativeProcessLaunch resolveNativeProcessLaunch(const std::filesystem::path& exec
 #include <optional>
 #include <string>
 #include <tuple>
+#include "host/windows/WindowsTheme.hpp"
+#include "host/windows/AboutBox.hpp"
 
 namespace hp2 {
 namespace {
@@ -1174,6 +1176,8 @@ public:
             NativeFixedWindowStyle,CW_USEDEFAULT,CW_USEDEFAULT,rectangle.right-rectangle.left,rectangle.bottom-rectangle.top,
             nullptr,nullptr,instance_,this);
         if(!window_) {UnregisterClassW(windowClass.lpszClassName,instance_);class_=0;throw std::runtime_error("Could not create the NFSHP2 native window");}
+        // The system's light or dark app mode for the title bar and system menu, and About... there.
+        wintheme::TitleBar(window_);about::AddToSystemMenu(window_);
         try {
             const auto executableDirectory=nativeExecutablePath().parent_path();
             for(const auto& directory:{executableDirectory,dataDirectory}) {
@@ -1640,6 +1644,8 @@ private:
             SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));
         }
         if(message==WM_SYSCOMMAND && ((first&0xfff0u)==SC_SIZE || (first&0xfff0u)==SC_MAXIMIZE))return 0;
+        if(message==WM_SYSCOMMAND && (first&0xfff0u)==IDM_NFSHP2_ABOUT) {about::Show(window);return 0;}
+        if(message==WM_SETTINGCHANGE && wintheme::IsColorSetting(second)) {wintheme::Refresh();wintheme::TitleBar(window,true);}
         if(self && self->input_) {
             if(message==WM_KEYDOWN && (static_cast<std::uintptr_t>(second)&(std::uintptr_t{1}<<30))==0) {
                 self->lastMouseUse_=0;
@@ -1939,12 +1945,12 @@ int runNativeWindowsApplication(int argc,const wchar_t* const* argv)
         if(!primaryFailureRecorded)savePrimaryFailure(error.what());
         auto message=NativeWideText(error.what());
         if(!failureReportSaved)message+=L"\n\nCould not save NFSHP2_error.txt.";
-        MessageBoxW(nullptr,message.c_str(),L"NFSHP2 вЂ” startup/runtime failure",MB_OK|MB_ICONERROR);
+        MessageBoxW(nullptr,message.c_str(),L"NFSHP2 \u2014 startup/runtime failure",MB_OK|MB_ICONERROR);
         return 1;
     } catch(...) {
         if(!primaryFailureRecorded)savePrimaryFailure("Non-standard native application exception");
         MessageBoxW(nullptr,L"Non-standard native application exception. See NFSHP2_error.txt.",
-            L"NFSHP2 вЂ” startup/runtime failure",MB_OK|MB_ICONERROR);
+            L"NFSHP2 \u2014 startup/runtime failure",MB_OK|MB_ICONERROR);
         return 1;
     }
 }

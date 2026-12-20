@@ -68,7 +68,7 @@ private:
         RenderScale,AspectRatio,Scaling,Detail,Reflections,Brightness,Contrast,Gamma,
         Debug,Unlock,RacerNitro,TrafficVehicles,DisableCatchUp,CockpitView,
         RestoreCutTraffic,RandomNfsOpponents,StrongerOpponents,RestoredCarContent,OpenProfile,
-        Status,Save,Defaults
+        Status,Save,Defaults,About
     };
     static constexpr DWORD WindowStyle=NativeFixedWindowStyle|WS_CLIPCHILDREN|WS_CLIPSIBLINGS;
     int Scale(int value) const {return MulDiv(value,dpi_,96);}
@@ -151,7 +151,7 @@ private:
     }
     void CreateControls()
     {
-        auto* title=Control(-1,L"STATIC",L"Need for Speed Hot Pursuit 2",SS_LEFT|SS_NOPREFIX,22,20,750,30);
+        auto* title=Control(-1,L"STATIC",L"Need for Speed: Hot Pursuit 2",SS_LEFT|SS_NOPREFIX,22,20,750,30);
         SendMessageW(title,WM_SETFONT,reinterpret_cast<WPARAM>(headingFont_),TRUE);
         auto* tabs=Control(-1,WC_TABCONTROLW,L"",WS_TABSTOP,18,67,764,417,Tab);
         constexpr const wchar_t* titles[]{L"Display",L"Graphics",L"Advanced Settings"};
@@ -162,6 +162,7 @@ private:
         CreateDisplay();CreateGraphics();CreateAdvanced();
         Label(-1,L"",24,489,748,30,Status);
         Button(-1,Defaults,L"Defaults",22,522,139);
+        Button(-1,About,L"About",171,522,100);
         Button(-1,Save,L"Save",432,522,108);
         Button(-1,IDCANCEL,L"Cancel",550,522,100);
         Control(-1,L"BUTTON",launch_.configureOnly?L"Done":L"Play",WS_TABSTOP|BS_DEFPUSHBUTTON,660,522,118,28,IDOK);
@@ -170,6 +171,9 @@ private:
         // Clipping alone would otherwise preserve the tab covering the fields.
         Require(SetWindowPos(tabs,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)!=FALSE,
             "Could not arrange native settings pages");
+        // The system's light or dark app mode (WindowsTheme.hpp) and the About box.
+        wintheme::OwnerDrawButtons(window_);wintheme::ThemeTabControl(tabs);
+        wintheme::TitleBar(window_);about::AddToSystemMenu(window_);
         LoadControls();
         loading_=false;ShowPage(0);
     }
@@ -412,6 +416,7 @@ private:
             return;
         }
         if(notification!=BN_CLICKED)return;
+        if(id==About) {about::Show(window_);return;}
         if(id==OriginalGraphics) {
             draft_.textureFilter=NativeTextureFilter::Authored;draft_.antialiasing=NativeAntialiasing::Off;
             draft_.anisotropy=16;draft_.render=NativeRenderSettings{};
@@ -452,6 +457,20 @@ private:
             if(message==WM_SIZE && first!=SIZE_MINIMIZED && !self->loading_) {self->RedrawControls();return 0;}
             if(message==WM_DISPLAYCHANGE) {self->RefreshMonitorsList();return 0;}
             if(message==DM_GETDEFID)return MAKELRESULT(IDOK,DC_HASDEFID);
+            if(message==WM_DRAWITEM) {
+                const auto& item=*reinterpret_cast<const DRAWITEMSTRUCT*>(second);
+                if(item.CtlType==ODT_BUTTON) {wintheme::DrawButton(item,item.CtlID==IDOK);return TRUE;}
+            }
+            if(message>=WM_CTLCOLORMSGBOX && message<=WM_CTLCOLORSTATIC)
+                if(const auto brush=wintheme::ControlColors(message,first,second))return reinterpret_cast<LRESULT>(brush);
+            if(message==WM_ERASEBKGND && wintheme::Dark()) {
+                RECT client{};GetClientRect(window,&client);
+                FillRect(reinterpret_cast<HDC>(first),&client,wintheme::BackgroundBrush());return 1;
+            }
+            if(message==WM_SETTINGCHANGE && wintheme::IsColorSetting(second)) {
+                wintheme::Refresh();wintheme::Repaint(window);return 0;
+            }
+            if(message==WM_SYSCOMMAND && (first&0xFFF0u)==IDM_NFSHP2_ABOUT) {about::Show(window);return 0;}
             if(message==WM_NOTIFY && reinterpret_cast<NMHDR*>(second)->idFrom==Tab &&
                 reinterpret_cast<NMHDR*>(second)->code==TCN_SELCHANGE) {
                 self->ShowPage(static_cast<int>(SendDlgItemMessageW(window,Tab,TCM_GETCURSEL,0,0)));return 0;
@@ -559,7 +578,20 @@ struct NativeGameDataDialog {
             SetWindowLongPtrW(window,DWLP_USER,second);
             SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(
                 LoadIconW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDI_NFSHP2_APPLICATION))));
+            // The system's light or dark app mode (WindowsTheme.hpp); Enter stays "Game archives...".
+            wintheme::OwnerDrawButtons(window);wintheme::TitleBar(window);
+            SendMessageW(window,DM_SETDEFID,IDC_NFSHP2_PICK_ARCHIVE,0);
             return TRUE;
+        }
+        if(message==WM_DRAWITEM) {
+            const auto& item=*reinterpret_cast<const DRAWITEMSTRUCT*>(second);
+            if(item.CtlType!=ODT_BUTTON)return FALSE;
+            wintheme::DrawButton(item,item.CtlID==IDC_NFSHP2_PICK_ARCHIVE);return TRUE;
+        }
+        if(message>=WM_CTLCOLORMSGBOX && message<=WM_CTLCOLORSTATIC)
+            return reinterpret_cast<INT_PTR>(wintheme::ControlColors(message,first,second));
+        if(message==WM_SETTINGCHANGE && wintheme::IsColorSetting(second)) {
+            wintheme::Refresh();wintheme::Repaint(window);return FALSE;
         }
         if(message!=WM_COMMAND || HIWORD(first)!=BN_CLICKED)return FALSE;
         const int choice=LOWORD(first);
