@@ -1717,8 +1717,10 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   5.3 (2.8 linear), after converting PCM to float directly instead of through tables (fa707ea;
   the tables stay on the PPU). PS3 (19 Dec, seed 20261202, 150 s): 58-90 ms of mixing a second at
   13-24 voices against about 55 with linear (run 190), no underruns, 24.7 ms a frame (40.5 fps).
-- **Race clipping:** the race mix still reaches full scale (100-1300 clipped samples per 5 s, as
-  in earlier builds); the PS2's output is louder before its own limits. Left as is.
+- **Race clipping is the PS2's too:** the race mix reaches full scale (100-1300 clipped samples per
+  5 s). A voice volume of 0x3FFF is a gain of 1.0 here (`nativeCoefficients`), as on the SPU2
+  (the register doubled, then a 15-bit shift), and the SPU2 sums voices with 16-bit saturation, so
+  the PS2 clips the same mix. Left as is.
 - **Profile-guided build retrained (19 Dec)** with the sound changes: training race seed 66,
   330 s; benchmark 32.57 ms a frame against 34.56 for the O2 build of the same code (-6%), the
   same simulation hashes, movies at 60 fps. Installed.
