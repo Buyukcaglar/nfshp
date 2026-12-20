@@ -624,6 +624,9 @@ struct NativePadSample {
     std::int32_t axisCount{},buttonCount{},hatCount{};
     bool rawValid{},standardized{};
     std::int32_t instanceId{-1}; // Live SDL connection identity; never persisted as selection.
+    // Raw joystick axes (bit per axis) that have read nothing but 0 since the device opened: SDL
+    // has no value for a wheel's axes until they move, so a pedal at rest reads 0 (half travel).
+    std::uint16_t silentAxes{};
 };
 enum class NativeCheatTextResult { Unhandled,Pending,Complete,Cancelled };
 // PC keyboard transport only. Holding Alt while typing HP2Cnn separates text

@@ -460,6 +460,9 @@ std::uint8_t NativeBindingPressure(const NativeInputBinding& binding,const Nativ
         return index<raw.hats.size() && binding.index<raw.hatCount && (raw.hats[index]&binding.direction)!=0?255:0;
     if(index>=raw.rawAxes.size() || binding.index>=raw.axisCount)return 0;
     const int value=raw.rawAxes[index];
+    // A pedal SDL has not reported yet is at rest, not half pressed.
+    if((binding.kind==NativeBindingKind::AxisFullPositive || binding.kind==NativeBindingKind::AxisFullNegative) &&
+        binding.index<16 && (raw.silentAxes>>binding.index&1u))return 0;
     switch(binding.kind) {
         case NativeBindingKind::AxisPositive:return static_cast<std::uint8_t>(std::max(0,value)*255/32767);
         case NativeBindingKind::AxisNegative:return static_cast<std::uint8_t>(std::max(0,-value)*255/32768);
@@ -487,17 +490,26 @@ bool DetectNativeBinding(const NativePadSample& current,const NativePadSample& b
                 binding={NativeBindingKind::Hat,i,direction};return true;
             }
     }
+    // An axis silent in the baseline: its first value near one end is a pedal at rest (no
+    // movement); any other first value moved from centre.
+    const auto start=[&](std::size_t index) {
+        const int value=raw.rawAxes[index];
+        if(index<16 && (before.silentAxes>>index&1u) && (value<-24576 || value>24576))return value;
+        return static_cast<int>(before.rawAxes[index]);
+    };
     int selected=-1,largest=16000;
     for(int i=0;i<std::min(raw.axisCount,16);++i) {
         const auto index=static_cast<std::size_t>(i);
-        const int movement=std::abs(static_cast<int>(raw.rawAxes[index])-before.rawAxes[index]);
+        if(raw.silentAxes>>i&1u)continue;
+        const int movement=std::abs(static_cast<int>(raw.rawAxes[index])-start(index));
         if(movement>largest) {largest=movement;selected=i;}
     }
     if(selected<0)return false;
     const auto index=static_cast<std::size_t>(selected);
-    auto kind=raw.rawAxes[index]>before.rawAxes[index]?NativeBindingKind::AxisPositive:NativeBindingKind::AxisNegative;
-    if(!raw.standardized && before.rawAxes[index]<-24576)kind=NativeBindingKind::AxisFullPositive;
-    else if(!raw.standardized && before.rawAxes[index]>24576)kind=NativeBindingKind::AxisFullNegative;
+    const int rest=start(index);
+    auto kind=raw.rawAxes[index]>rest?NativeBindingKind::AxisPositive:NativeBindingKind::AxisNegative;
+    if(!raw.standardized && rest<-24576)kind=NativeBindingKind::AxisFullPositive;
+    else if(!raw.standardized && rest>24576)kind=NativeBindingKind::AxisFullNegative;
     binding={kind,selected,0};return true;
 }
 
@@ -1057,6 +1069,15 @@ struct Sdl2Device {
     SDL_Joystick* joystick{};
     hp2::platform::NativeInputDeviceInfo info;
     hp2::platform::NativePadSample observed;
+    mutable std::uint16_t reportedAxes{}; // raw axes that have read anything but 0 (silentAxes)
+    void MarkSilentAxes(hp2::platform::NativePadSample& sample) const noexcept {
+        sample.silentAxes=0;
+        if(sample.standardized)return;
+        const int count=std::min(sample.axisCount,16);
+        for(int i=0;i<count;++i)if(sample.rawAxes[static_cast<std::size_t>(i)]!=0)reportedAxes|=static_cast<std::uint16_t>(1u<<i);
+        const auto all=static_cast<std::uint16_t>(count>=16?0xFFFFu:(1u<<count)-1u);
+        sample.silentAxes=static_cast<std::uint16_t>(all&~reportedAxes);
+    }
     std::string identityBase,pathIdentity,connectionIdentity;
     std::uint16_t rumbleLow{},rumbleHigh{};
     ULONGLONG lastRumble{}, effectRetry{}, speakerRetry{};
@@ -1134,6 +1155,7 @@ struct Sdl2Device {
             for(int i=0;i<result.axisCount;++i)result.rawAxes[static_cast<std::size_t>(i)]=api.joystickAxis(joystick,i);
             for(int i=0;i<result.buttonCount;++i)result.rawButtons[static_cast<std::size_t>(i)]=api.joystickButton(joystick,i);
             for(int i=0;i<result.hatCount;++i)result.hats[static_cast<std::size_t>(i)]=api.joystickHat(joystick,i);
+            MarkSilentAxes(result);
         }
         return result;
     }
@@ -1223,6 +1245,7 @@ struct WindowsInputCatalog::Storage {
                 sample.rawButtons[event.jbutton.button]=event.jbutton.state;
             else if(event.type==SDL_JOYHATMOTION && event.jhat.hat<sample.hatCount)sample.hats[event.jhat.hat]=event.jhat.value;
             else return;
+            device.MarkSilentAxes(sample);
         }
         Observe(timestamp.From32(event.common.timestamp,observedTicks),device,sample);
     }
@@ -1305,6 +1328,7 @@ struct WindowsInputCatalog::Storage {
             const auto sample=device->Snapshot();const auto& before=device->observed;
             if(sample.connected!=before.connected || sample.instanceId!=before.instanceId ||
                 sample.rawAxes!=before.rawAxes || sample.rawButtons!=before.rawButtons || sample.hats!=before.hats ||
+                sample.silentAxes!=before.silentAxes ||
                 sample.axisCount!=before.axisCount || sample.buttonCount!=before.buttonCount || sample.hatCount!=before.hatCount)
                 Observe(platform::NativeInputTimeline::Clock::now(),*device,sample);
         }
