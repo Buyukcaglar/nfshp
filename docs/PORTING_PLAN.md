@@ -1724,6 +1724,11 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
 - **Profile-guided build retrained (19 Dec)** with the sound changes: training race seed 66,
   330 s; benchmark 32.57 ms a frame against 34.56 for the O2 build of the same code (-6%), the
   same simulation hashes, movies at 60 fps. Installed.
+- **Where the profile-guided build's time goes (20 Dec, sampled race, seed 20261202, 200 s):** the
+  render thread is idle 36-44% of the time (GXM commands 36-45%, draw list 7-10%, textures 7-9%),
+  so the game thread sets the frame rate. Game thread: simulation 16-23%, scenery strip capture
+  (4104) 7-15%, light contexts (4103) 4-9%, race cars 6-11%, scenery tree walk (4101) 5-7%,
+  stage 447 4-7%, scenery 4113 4-7%, 4111 2-7%, sound 3-5%; the rest under 3% each.
 - **Name:** every build shows "Need for Speed: Hot Pursuit 2" (Vita LiveArea, PS3 XMB, Windows
   window and setup dialog; 77f6fc7).
 
