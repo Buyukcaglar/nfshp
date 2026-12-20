@@ -51,5 +51,5 @@
     "network-play",
     "decompilation"
   ],
-  "notes": "v1.0 (2026-12-21): first release for Windows, PS3 and PS Vita. PS3 at 1080p with Quality and Performance modes, split screen and local network races with PCs; PS Vita with full-speed movies and menus and the rear touchpad for L2/R2/L3/R3; Windows with Vulkan, a launcher, gamepads, steering wheels and DualSense adaptive triggers. Every PS2 release's disc image works; the downloads contain no game data."
+  "notes": "v1.0.1 (2026-12-21): the Windows version follows the system's light or dark mode and has an About box with the licences; PS3 and PS Vita unchanged. v1.0 (2026-12-21): first release for Windows, PS3 and PS Vita. PS3 at 1080p with Quality and Performance modes, split screen and local network races with PCs; PS Vita with full-speed movies and menus and the rear touchpad for L2/R2/L3/R3; Windows with Vulkan, a launcher, gamepads, steering wheels and DualSense adaptive triggers. Every PS2 release's disc image works; the downloads contain no game data."
 }

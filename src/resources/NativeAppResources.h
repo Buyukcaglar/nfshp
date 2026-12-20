@@ -21,6 +21,6 @@
 /* The system menu's About... (WM_SYSCOMMAND: below 0xF000, low four bits clear). */
 #define IDM_NFSHP2_ABOUT 0x0010
 /* The version the About box names (the release's tag without its "v"). */
-#define HP2_PORT_VERSION_TEXT L"1.0"
+#define HP2_PORT_VERSION_TEXT L"1.0.1"
 
 #endif
