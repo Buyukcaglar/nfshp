@@ -16,7 +16,7 @@ the port's program only. The game itself comes from your own PS2 disc, as a disc
 
 1. Copy `NFHP30001.pkg` to a USB stick, or to `/dev_hdd0/packages/` over FTP.
 2. On the XMB, open **Game > Package Manager > Install Package Files** and install it. It appears
-   as **NFS Hot Pursuit 2** under Game.
+   as **Need for Speed: Hot Pursuit 2** under Game.
 3. Put the disc image where the game looks for it. Either:
    - copy it to `/dev_hdd0/game/NFHP30001/USRDIR/nfshp2.iso`, or
    - leave it in `/dev_hdd0/PS2ISO/` (where webMAN keeps PS2 images), named with
@@ -50,7 +50,7 @@ nfs3.xyz. Other PS3s and PCs running this port can join.
 
 ## Uninstall
 
-Delete **NFS Hot Pursuit 2** from the XMB (Triangle > Delete). This also removes saves and any disc
+Delete **Need for Speed: Hot Pursuit 2** from the XMB (Triangle > Delete). This also removes saves and any disc
 image copied into `USRDIR`. An image in `/dev_hdd0/PS2ISO/` stays where it is.
 
 ## Building the package

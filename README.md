@@ -1,29 +1,33 @@
-# Need for Speed: Hot Pursuit 2 — Native PC Port
+# Need for Speed: Hot Pursuit 2 — Native Port (PC, PS3, PS Vita)
 
-Native Windows x64 port of the PlayStation 2 game engine (SLES_507.31 \ SLUS_203.62), using Vulkan graphics, XAudio2 audio and SDL2 controllers. **Original game data is required and is not included.**
+Native ports of the PlayStation 2 game engine (SLES_507.31 \ SLUS_203.62) to Windows x64, the
+PlayStation 3 and the PS Vita, based on [NFSHP2_NativePS2Port](https://github.com/Romalu86/NFSHP2_NativePS2Port).
+**Original game data is required and is not included:** every platform runs from a disc image (or
+the extracted data) of your own PS2 disc.
 
-## Requirements
+Every PS2 release is supported: USA (SLUS-20362), Europe v1.00 and v2.00 (SLES-50731), Asia
+(SLPM-65181) and Korea (SLPM-67527). Convert a `.chd` image to `.iso` first
+(`chdman extractcd -i game.chd -o game.cue -ob game.iso`).
 
-- Windows x64 and a hardware GPU with Vulkan 1.1+ drivers.
-- Complete original PS2 game data: an ISO, a matching `ZDIR.BIN` / `ZZDATA.BIN` pair, or fully extracted resources.
-  Every release is supported: USA (SLUS-20362), Europe v1.00 and v2.00 (SLES-50731), Asia (SLPM-65181) and
-  Korea (SLPM-67527). Convert a `.chd` image to `.iso` first (`chdman extractcd -i game.chd -o game.cue -ob game.iso`).
-- Complete PS2 PAL game data: an ISO, a `ZDIR.BIN` / `ZZDATA.BIN` pair, or fully extracted resources.
-- For building: Visual Studio 2022 with **Desktop development with C++**, MSVC v143 and a Windows SDK.
+| Platform | Download (Releases) | Guide |
+| --- | --- | --- |
+| Windows x64 | `NFSHP2-v1.0-Windows-x64.zip` | below |
+| PlayStation 3 (homebrew) | `NFSHP2-v1.0-PS3.pkg` | [docs/PS3_INSTALL.md](docs/PS3_INSTALL.md) |
+| PS Vita (homebrew) | `NFSHP2-v1.0-Vita.vpk` | [docs/VITA_INSTALL.md](docs/VITA_INSTALL.md) |
 
-## Build
+## Windows
 
-1. Open `vs2022/NFSHP2.sln`.
-2. Select **Release | x64** and **Build Solution**.
-3. Find `NFSHP2.exe`, `NFSHP2Unpack.exe` and `SDL2.dll` in `vs2022/bin/x64/Release`.
+### Requirements
 
-Keep `SDL2.dll` beside `NFSHP2.exe`. A separate Vulkan SDK, Clang, Python or shader compiler is not required for the Visual Studio build.
+- Windows x64 and a GPU with Vulkan 1.1+ drivers.
+- Your PS2 game data: an ISO, a matching `ZDIR.BIN` / `ZZDATA.BIN` pair, or fully extracted resources.
 
-## Run
+### Run
 
-The game detects adjacent archives or extracted resources automatically. With no data detected, select the archive pair, extracted folder or ISO in the startup dialog, then use the launcher. You can also select the source from the command line:
-
-Place the executable and Extras folder beside the original `ZDIR.BIN` and `ZZDATA.BIN`, or select your game data explicitly:
+Unpack the release next to your game data, or anywhere. The game detects adjacent archives or
+extracted resources automatically. With no data detected, select the archive pair, extracted folder
+or ISO in the startup dialog, then use the launcher. You can also select the source from the
+command line:
 
 ```powershell
 .\NFSHP2.exe --data "D:\Games\NFSHP2\@ZZDATA"
@@ -31,35 +35,52 @@ Place the executable and Extras folder beside the original `ZDIR.BIN` and `ZZDAT
 .\NFSHP2.exe --data "D:\Games\NFSHP2.iso"
 ```
 
-Choose a manually selected source again on a later launch, or pass its path explicitly. For extracted resources, preserve the full directory, including `__Unknown`, `__archive` and `NFSHP2_EXTRACTION_MANIFEST.json`. See [the extraction guide](tools/archive/README.md) for `NFSHP2Unpack` usage.
+Keep `SDL2.dll` beside `NFSHP2.exe`. For extracted resources, preserve the full directory, including
+`__Unknown`, `__archive` and `NFSHP2_EXTRACTION_MANIFEST.json`. See
+[the extraction guide](tools/archive/README.md) for `NFSHP2Unpack` usage.
 
-## Settings and controls
+### Settings and controls
 
-The launcher provides monitor and video adapter selection, resolution, display mode, texture filtering, MSAA or SMAA, draw distance, and advanced gameplay options. Use `--configure` to open the launcher directly or `--no-configurator` to use saved settings.
+The launcher provides monitor and video adapter selection, resolution, display mode, texture
+filtering, MSAA or SMAA, draw distance, and advanced gameplay options. Use `--configure` to open the
+launcher directly or `--no-configurator` to use saved settings.
 
-Use **Options → Graphics** for the frame limit, VSync and the FPS display. Use **Options → Controls** to configure keyboard and gamepad controls for each player. The trigger-based gamepad layouts use proportional acceleration, braking and reverse. When a DualSense is detected, the gamepad menu shows optional adaptive triggers and police radio settings. Police radio on the controller speaker requires a USB connection and an enabled native Windows audio endpoint.
+Use **Options → Graphics** for the frame limit, VSync and the FPS display (off by default). Use
+**Options → Controls** to configure keyboard, gamepad and steering wheel controls for each player.
+The trigger-based gamepad layouts use proportional acceleration, braking and reverse. When a
+DualSense is detected, the gamepad menu shows optional adaptive triggers and police radio settings.
+Police radio on the controller speaker requires a USB connection and an enabled native Windows audio
+endpoint.
 
-Default keyboard controls are **W/S** for accelerate/brake, **A/D** for steering, **Space** for the handbrake, **C** for camera, **Esc** for pause, **Enter** for confirm and **Backspace** for back.
+Default keyboard controls are **W/S** for accelerate/brake, **A/D** for steering, **Space** for the
+handbrake, **C** for camera, **Esc** for pause, **Enter** for confirm and **Backspace** for back.
 
-## Saves and troubleshooting
+### Saves and troubleshooting
 
-Keep the `Saves/` folder beside the executable when updating. The game migrates `Saves/NFSHP2_pc.ini` to `Saves/settings.ini` and reads any existing profiles. Profile controls are saved separately from progress. Deleting a profile in the menu also deletes its local progress backup and controls. For bug reports, include `NFSHP2_log.txt`, any `NFSHP2_error.txt` or crash dump, and the steps to reproduce the issue.
+Profiles, settings and logs are stored in `Saves/` beside the executable. Keep this folder when
+updating. For bug reports, include `NFSHP2_log.txt`, any `NFSHP2_error.txt` or crash dump, and the
+steps to reproduce the issue. Wine/Proton has not been tested with this build.
 
-Wine/Proton uses the existing XAudio2 PCM audio path. The DualSense speaker feature uses the native Windows endpoint. Wine/Proton playback has not been tested with this build.
+### Build
 
-Third-party notices: [SDL2](third_party/SDL2/LICENSE.txt) · [Vulkan headers](third_party/vulkan/LICENSE.md) · [Vulkan loader](third_party/vulkan/LICENSE-Loader.txt) · [SMAA](third_party/smaa/LICENSE.txt).
-These are alternative launch methods. The game also searches for supported data beside the executable. For extracted resources, preserve the full directory, including `__Unknown`, `__archive` and `NFSHP2_EXTRACTION_MANIFEST.json`. See [the extraction guide](tools/archive/README.md) for `NFSHP2Unpack` usage.
+1. Open `vs2022/NFSHP2.sln` in Visual Studio 2022 or later with **Desktop development with C++**.
+2. Select **Release | x64** and **Build Solution**.
+3. Find `NFSHP2.exe`, `NFSHP2Unpack.exe` and `SDL2.dll` in `vs2022/bin/x64/Release`.
 
-## Settings and controls
+A separate Vulkan SDK, Clang, Python or shader compiler is not required for the Visual Studio build.
 
-The pre-launch configurator provides display settings, texture filtering, MSAA, draw distance, keyboard bindings, controller selection and gamepad bindings. Use `--configure` to open it directly or `--no-configurator` to launch with saved settings.
+## PS3 and PS Vita
 
-Default keyboard controls: **W/S** accelerate/brake, **A/D** steer, **Space** handbrake, **C** camera, **Esc** pause, **Enter** confirm and **Backspace** back. Controls can be remapped in the configurator.
+See [docs/PS3_INSTALL.md](docs/PS3_INSTALL.md) and [docs/VITA_INSTALL.md](docs/VITA_INSTALL.md)
+for installing, controls and building. Both need a console that runs homebrew.
 
-## Saves and troubleshooting
+## Network play
 
-Profiles, settings and logs are stored in `Saves/` beside the executable. Keep this folder when updating. For bug reports, include `NFSHP2_log.txt`, any `NFSHP2_error.txt` or crash dump, and the steps to reproduce the issue.
+**Main Menu > Network** hosts or joins a two-player race on the local network. PCs and PS3s running
+this port can race each other.
 
-The port is still under development. Wine/Proton audio compatibility is not verified in this base version.
+## License
 
-Third-party notices: [SDL2](third_party/SDL2/LICENSE.txt) · [Vulkan headers](third_party/vulkan/LICENSE.md) · [Vulkan loader](third_party/vulkan/LICENSE-Loader.txt).
+GPL-3.0 (see [LICENSE](LICENSE)). Third-party notices: [SDL2](third_party/SDL2/LICENSE.txt) ·
+[Vulkan headers](third_party/vulkan/LICENSE.md) · [Vulkan loader](third_party/vulkan/LICENSE-Loader.txt) ·
+[SMAA](third_party/smaa/LICENSE.txt) · [mbed TLS](third_party/mbedtls/LICENSE).

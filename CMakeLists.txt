@@ -438,7 +438,7 @@ endif()
 if(VITA)
     include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
     set(HP2_VITA_TITLE_ID "NFHP20001")
-    set(HP2_VITA_VERSION "00.01")
+    set(HP2_VITA_VERSION "01.00")
     add_executable(NFSHP2Vita src/host/vita/vita_main.cpp src/render/gxm/gxm_device.cpp src/host/newlib_printf.c
         src/host/vita/vita_threads.c src/host/vita/vita_pgo.cpp)
     if(HP2_VITA_PGO STREQUAL "generate")
