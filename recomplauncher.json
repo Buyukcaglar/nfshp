@@ -1,0 +1,65 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Need for Speed: Hot Pursuit 2 (native port)",
+  "repo": "Buyukcaglar/nfshp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "A disc image (.iso) of your own Need for Speed: Hot Pursuit 2 PS2 disc: USA, Europe v1.00 or v2.00, Asia or Korea. Convert a .chd to .iso first.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "SLUS-20362",
+          "SLES-50731",
+          "SLPM-65181",
+          "SLPM-67527"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "NFSHP2.exe"
+    ],
+    "args": [
+      "--data",
+      "{input:game}"
+    ]
+  },
+  "saves": [
+    "{install}/Saves"
+  ],
+  "folders": {
+    "saves": [
+      {
+        "path": "{install}/Saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{install}/Saves"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Saves and log",
+      "help": "Open the folder your profiles, settings and the log (NFSHP2_log.txt) are in.",
+      "open": "saves"
+    }
+  ],
+  "system": {
+    "windows": {
+      "version": "10"
+    }
+  }
+}

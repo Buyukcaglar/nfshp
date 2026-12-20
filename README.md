@@ -39,6 +39,11 @@ Keep `SDL2.dll` beside `NFSHP2.exe`. For extracted resources, preserve the full 
 `__Unknown`, `__archive` and `NFSHP2_EXTRACTION_MANIFEST.json`. See
 [the extraction guide](tools/archive/README.md) for `NFSHP2Unpack` usage.
 
+### Play through RecompLauncher
+
+The release zip carries `recomplauncher.json`: [RecompLauncher](https://recomplauncher.com) installs the
+Windows version, asks for your disc image (`.iso`, checked by its serial) and starts the game with it.
+
 ### Settings and controls
 
 The launcher provides monitor and video adapter selection, resolution, display mode, texture
@@ -78,6 +83,13 @@ for installing, controls and building. Both need a console that runs homebrew.
 
 **Main Menu > Network** hosts or joins a two-player race on the local network. PCs and PS3s running
 this port can race each other.
+
+## Credits
+
+By Onur BUYUKCAGLAR, with Anthropic Claude AI assistance, on the work of Romalu86 and the contributors of
+[NFSHP2_NativePS2Port](https://github.com/Romalu86/NFSHP2_NativePS2Port).
+
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Play with RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="40"></picture></a>
 
 ## License
 

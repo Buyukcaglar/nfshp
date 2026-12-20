@@ -1,0 +1,55 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Need for Speed: Hot Pursuit 2",
+  "wikidata": "Q866397",
+  "system": "PS2",
+  "type": "port",
+  "original": {
+    "region": "USA (SLUS-20362), Europe v1.00 and v2.00 (SLES-50731), Asia (SLPM-65181) and Korea (SLPM-67527)",
+    "revision": "The PS2 disc of any of these releases, as a disc image (.iso)"
+  },
+  "project": "Need for Speed: Hot Pursuit 2 native port (PC, PS3, PS Vita)",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "PS3",
+    "PS Vita"
+  ],
+  "approach": "The PS2 game's engine, built natively from the decompiled source of NFSHP2_NativePS2Port (Romalu86 and contributors), with native renderers (Vulkan, RSX, GXM), a software sound mixer with the PS2 sound chip's Gaussian interpolation, and native input; no emulator",
+  "maintainers": [
+    {
+      "name": "Onur BUYUKCAGLAR",
+      "link": "https://github.com/Buyukcaglar"
+    }
+  ],
+  "links": [
+    {
+      "label": "Based on NFSHP2_NativePS2Port",
+      "url": "https://github.com/Romalu86/NFSHP2_NativePS2Port"
+    },
+    {
+      "label": "RecompLauncher",
+      "url": "https://recomplauncher.com"
+    },
+    {
+      "label": "RecompStore developer page",
+      "url": "https://recompstore.com/dev/buyukcaglar"
+    }
+  ],
+  "launchers": [
+    {
+      "path": "recomplauncher.json",
+      "format": "RecompLauncher"
+    }
+  ],
+  "tags": [
+    "need-for-speed",
+    "electronic-arts",
+    "racing",
+    "ps2",
+    "2002",
+    "network-play",
+    "decompilation"
+  ],
+  "notes": "v1.0 (2026-12-21): first release for Windows, PS3 and PS Vita. PS3 at 1080p with Quality and Performance modes, split screen and local network races with PCs; PS Vita with full-speed movies and menus and the rear touchpad for L2/R2/L3/R3; Windows with Vulkan, a launcher, gamepads, steering wheels and DualSense adaptive triggers. Every PS2 release's disc image works; the downloads contain no game data."
+}
