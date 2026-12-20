@@ -1700,7 +1700,7 @@ Commits 60a4875, f3e430d, 197c703. Per presented frame:
   the buffer, while the hardware is still reading it, so the next grain overwrote samples still
   playing. Now two buffers alternate (as SDL's Vita backend does), and the float to 16-bit
   conversion clamps (`src/host/vita/vita_main.cpp`, 4adb20d). The `audio_dump` switch copies
-  the samples before the hand-off, which is why the dumps sounded right. Awaiting the owner's ear.
+  the samples before the hand-off, which is why the dumps sounded right. Confirmed fixed by the owner (20 Dec).
 - **Ruled out on the way:**
   - Movie audio layout: the AVI `01wb` chunks hold 0x8000 bytes a channel; left and right
     correlate at 0.99, other layouts about 0.
