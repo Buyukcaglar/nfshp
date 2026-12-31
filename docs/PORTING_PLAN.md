@@ -1820,7 +1820,7 @@ test files; no `io.read` lines) removed it. PAL v1.00, 1080p, average fps / wors
 | fixed, 20 ms | 58.7 / 49.9 / 24-40 ms | 54.8 / 36.9 / 22-90 ms | 46.6 / 40.8 / 22-54 ms |
 
 (Long frames: without the first 5 s of each part and the two loading windows of the menus.)
-Not proven: that the reporter's storage is that slow. His nfshp2.log of v1.0.1 would show it (the
+Not proven: that the reporter's storage is that slow. The reporter's nfshp2.log of v1.0.1 would show it (the
 time between lines during a film, `write_stage` in nfshp2_watchdog.txt).
 
 ## Phase 4 - Finish
