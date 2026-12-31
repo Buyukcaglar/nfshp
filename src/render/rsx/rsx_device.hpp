@@ -9,6 +9,7 @@
 #ifndef NFSHP2_RENDER_RSX_DEVICE_HPP
 #define NFSHP2_RENDER_RSX_DEVICE_HPP
 
+#include <atomic>
 #include <memory>
 
 namespace hp2 {
@@ -18,6 +19,11 @@ namespace render {
 namespace rsx {
 
 using LogFunction = void (*)(const char* event, const char* detail);
+
+// The renderer's test switches (docs/DEBUG_CONTROLS.md). Read at start-up, then every 300 frames
+// while debugFilePresent holds: the host looks for the file off the render thread and sets it.
+constexpr const char* kDebugFile = "/dev_hdd0/game/NFHP30001/USRDIR/rsx_debug.txt";
+extern std::atomic<bool> debugFilePresent;
 
 class RsxDevice {
 public:

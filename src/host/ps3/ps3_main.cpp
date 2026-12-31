@@ -86,7 +86,7 @@ constexpr const char* kPerfTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/perf_trace
 // Test input: while this file exists, game port 0 also holds the buttons and stick positions
 // it names, e.g. "r2 circle lx=0" (full throttle and handbrake at full left lock: doughnuts
 // and tyre smoke). Rewritten to "start" it pauses at any frame rate, where a short webMAN
-// press can fall between two polls. Read every 5 polls.
+// press can fall between two polls. Read every 5 polls while it is there (LookForTestFiles).
 constexpr const char* kTestHoldFile = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold.txt";
 constexpr const char* kTestHold2File = "/dev_hdd0/game/NFHP30001/USRDIR/test_hold2.txt"; // the same for game port 1
 // Test: the game behaves as if no disc image were present (the start-up message); console.py cleanup removes it.
@@ -117,38 +117,56 @@ extern std::atomic<int> hp2MainStage, hp2StageDetail, hp2RenderDetail;
 namespace {
 
 // ---------------------------------------------------------------- session log
-// Stage 1 writes every line through to the disk at once, so a hang or crash leaves the
-// last event in the file. Any thread may log.
+// Kept in memory; the watchdog thread writes it out four times a second, so no game, render or
+// reader thread ever waits for the disk (issue 1: a write per line held up films, menus and
+// races where storage is slow). A game thread that hangs or dies loses nothing, since the
+// watchdog goes on; a crash of the whole process loses at most the last quarter second.
 class Ps3Log final {
 public:
     Ps3Log()
     {
         file_ = std::fopen(kLogFile, "w");
+        pending_.reserve(kCapacity);
+        writing_.reserve(kCapacity);
         started_ = std::chrono::steady_clock::now();
     }
     ~Ps3Log()
     {
+        Flush();
         if (file_) std::fclose(file_);
     }
     void Write(const char* event, const char* detail) noexcept
     {
         if (!file_) return;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_).count();
-        g_writeStage = 1;  // waiting for the log mutex
+        char head[96];
+        const int length = std::snprintf(head, sizeof(head), "%8lld %.64s ", static_cast<long long>(ms), event ? event : "?");
+        const std::size_t headBytes = length > 0 ? std::min<std::size_t>(length, sizeof(head) - 1) : 0;
+        const std::size_t detailBytes = detail ? std::strlen(detail) : 0;
         std::lock_guard<std::mutex> lock(mutex_);
-        g_writeStage = 2;  // inside fprintf
-        std::fprintf(file_, "%8lld %s %s\n", static_cast<long long>(ms), event ? event : "?", detail ? detail : "");
-        g_writeStage = 3;  // inside fflush
-        std::fflush(file_);
-        g_writeStage = 0;
+        // Never beyond the reserved size: no allocation here, and a stalled disk costs lines, not frames.
+        if (pending_.size() + headBytes + detailBytes + 1 > kCapacity) ++dropped_;
+        else pending_.append(head, headBytes).append(detail ? detail : "", detailBytes).push_back('\n');
         lastMs_ = ms;
         std::snprintf(lastEvent_, sizeof(lastEvent_), "%s", event ? event : "?");
     }
     void Flush() noexcept
     {
         if (!file_) return;
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> output(fileMutex_);
+        unsigned dropped = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            writing_.swap(pending_);
+            std::swap(dropped, dropped_);
+        }
+        if (writing_.empty() && !dropped) return;
+        g_writeStage = 3;  // writing to the disk
+        std::fwrite(writing_.data(), 1, writing_.size(), file_);
+        if (dropped) std::fprintf(file_, "       ? log.dropped lines=%u\n", dropped);
         std::fflush(file_);
+        g_writeStage = 0;
+        writing_.clear();
     }
     // The newest event and when it was written, for the watchdog.
     void Last(char* event, std::size_t capacity, long long& ms) noexcept
@@ -159,8 +177,12 @@ public:
     }
 
 private:
+    static constexpr std::size_t kCapacity = 128 * 1024;
     std::FILE* file_{};
-    std::mutex mutex_;
+    std::mutex mutex_;               // pending_, dropped_, the newest event
+    std::mutex fileMutex_;           // file_, writing_; taken before mutex_
+    std::string pending_, writing_;  // lines not yet taken by Flush; lines being written
+    unsigned dropped_{};
     std::chrono::steady_clock::time_point started_{};
     char lastEvent_[64]{};
     long long lastMs_{};
@@ -203,11 +225,36 @@ void LogMemory(const char* when)
     LogEvent("memory", detail);
 }
 
+// The files that ask for a test, looked for by the watchdog thread (LookForTestFiles): the game
+// thread opens one only while it is there, and so makes no file call at all in normal play.
+enum TestFileBit : unsigned {
+    kTestFileHold = 1u, // and the next bit: port 1
+    kTestFileShot = 4u,
+    kTestFileAutopilot = 8u,
+    kTestFileRaceSeed = 16u,
+    kTestFilePerf = 32u,
+};
+std::atomic<unsigned> g_testFiles{0};
+bool TestFilePresent(unsigned bit) { return (g_testFiles.load(std::memory_order_relaxed) & bit) != 0; }
+void LookForTestFiles()
+{
+    static constexpr struct { const char* path; unsigned bit; } kFiles[] = {
+        {kTestHoldFile, kTestFileHold}, {kTestHold2File, kTestFileHold << 1}, {kShotTrigger, kTestFileShot},
+        {kAutopilotFile, kTestFileAutopilot}, {kRaceSeedFile, kTestFileRaceSeed}, {kPerfTrigger, kTestFilePerf}};
+    unsigned found = 0;
+    struct stat state{};
+    for (const auto& file : kFiles)
+        if (::stat(file.path, &state) == 0) found |= file.bit;
+    g_testFiles.store(found, std::memory_order_relaxed);
+    hp2::render::rsx::debugFilePresent.store(::stat(hp2::render::rsx::kDebugFile, &state) == 0, std::memory_order_relaxed);
+}
+
 // A separate control file avoids overloading renderer test switches. Polling is
 // outside the renderer and shares its existing 30-submission control cadence.
 // Recording itself performs no file I/O. Stop and dump are deliberately separate.
 void PollPerfTrace()
 {
+    if (!TestFilePresent(kTestFilePerf)) return;
     struct stat state{};
     if (::stat(kPerfTrigger, &state) != 0) return;
     char command[24]{};
@@ -258,8 +305,8 @@ void Watchdog(void*)
     std::map<int, unsigned> scenerySamples; // inside stage 408 (world views): scenery markers 41xx
     unsigned totalSamples = 0, totalRender = 0, totalScenery = 0;
     for (unsigned tick = 1; !g_watchdogStop; ++tick) {
-        for (int sample = 0; sample < 100; ++sample) {
-            sysUsleep(1000);
+        for (int sample = 0; sample < 10; ++sample) {
+            sysUsleep(10000);
             const int stage = hp2::hp2MainStage.load(std::memory_order_relaxed);
             ++stageSamples[stage];
             ++totalSamples;
@@ -310,6 +357,8 @@ void Watchdog(void*)
             totalRender = 0;
             totalScenery = 0;
         }
+        if (g_log && (tick % 3) == 0) g_log->Flush();
+        if ((tick % 5) == 0) LookForTestFiles();
         const auto now = g_frames.load();
         still = now == seen ? still + 1 : 0;
         seen = now;
@@ -319,6 +368,7 @@ void Watchdog(void*)
             sysUtilCheckCallback();
             if (g_quitRequested) {
                 if (fd >= 0) ::write(fd, "xmb_quit_while_stalled\n", 23);
+                if (g_log) g_log->Flush();
                 std::_Exit(0);
             }
         }
@@ -369,6 +419,7 @@ void Watchdog(void*)
         trace[used] = 0;
         LogEvent("session.terminate.stack", trace);
     }
+    if (g_log) g_log->Flush();
     WriteErrorFile(what);
     std::_Exit(3);
 }
@@ -586,8 +637,8 @@ public:
         if (port == 0) {
             PollPads();
             if (inputPolls_++ % 5 == 0) {
-                ReadTestHold(0);
-                ReadTestHold(1);
+                for (int held = 0; held < 2; ++held)
+                    if (testHoldActive_[held] || TestFilePresent(kTestFileHold << held)) ReadTestHold(held);
             }
         }
         const int slot = port == 0 ? primary_ : secondary_;
@@ -839,11 +890,9 @@ public:
             // Remote check: a trigger file in USRDIR asks for a screenshot of the next frame.
             struct stat trigger{};
             if ((frames_ % 30) == 0) {
-                struct stat autopilot{};
-                hp2::testAutopilot.store(::stat(kAutopilotFile, &autopilot) == 0, std::memory_order_relaxed);
-                struct stat seedFile{};
+                hp2::testAutopilot.store(TestFilePresent(kTestFileAutopilot), std::memory_order_relaxed);
                 std::uint32_t seed = 0;
-                if (::stat(kRaceSeedFile, &seedFile) == 0)
+                if (TestFilePresent(kTestFileRaceSeed))
                     if (std::FILE* file = std::fopen(kRaceSeedFile, "r")) {
                         char text[24]{};
                         if (std::fgets(text, sizeof(text), file))
@@ -852,7 +901,7 @@ public:
                     }
                 hp2::testRaceSeed.store(seed, std::memory_order_relaxed);
             }
-            if ((frames_ % 30) == 0 && ::stat(kShotTrigger, &trigger) == 0) {
+            if ((frames_ % 30) == 0 && TestFilePresent(kTestFileShot) && ::stat(kShotTrigger, &trigger) == 0) {
                 // The trigger's text is the one-frame debug flags ("-" or empty: none).
                 char flags[32]{};
                 if (std::FILE* file = std::fopen(kShotTrigger, "r")) {

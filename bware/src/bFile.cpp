@@ -270,16 +270,10 @@ struct FileIoRuntime::Storage {
             std::exception_ptr failure;
             try {
 #if defined(__PPU__)
-                // PS3 bring-up trace: background reads are where the first frame stops.
-                char detail[96];
-                std::snprintf(detail,sizeof(detail),"offset=%llu bytes=%llu",
-                    static_cast<unsigned long long>(operation->offset),
-                    static_cast<unsigned long long>(operation->bytes));
+                // Counted for the watchdog's line, not logged: a film makes 30 reads a second.
                 ++hp2ReadsBegun;
-                platform::RecordSessionEvent("io.read.begin",detail);
                 operation->range.Read(operation->offset,operation->destination,operation->bytes);
                 ++hp2ReadsEnded;
-                platform::RecordSessionEvent("io.read.end",detail);
 #else
                 operation->range.Read(operation->offset,operation->destination,operation->bytes);
 #endif

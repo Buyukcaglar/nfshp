@@ -76,7 +76,7 @@ def step(button, done):
 
 # 1. Boot: wait for this launch's log, then for the first menu state. The previous run's log
 # stays on the console until the new game replaces it, and it no longer changes; the running
-# game's log changes between two reads (it logs every file read and a line every few seconds),
+# game's log changes between two reads (it logs a line at least every few seconds),
 # so this works whether the driver starts before or after the launch. --running: skip the check.
 last_length = None
 for _ in range(0 if '--inrace' in sys.argv else 60):

@@ -57,6 +57,7 @@
 namespace hp2 {
 namespace render {
 namespace rsx {
+std::atomic<bool> debugFilePresent{false};
 namespace {
 
 constexpr u32 kCommandBytes = 1024u * 1024u;        // libgcm's own buffer, used only during setup
@@ -900,7 +901,7 @@ void RsxDevice::Impl::Initialize()
         throw std::runtime_error("rsxInit failed");
     gcmSetGraphicsHandler(GraphicsHandler);
     gcmSetFlipHandler(FlipHandler);
-    if (std::FILE* flags = std::fopen("/dev_hdd0/game/NFHP30001/USRDIR/rsx_debug.txt", "r")) {
+    if (std::FILE* flags = std::fopen(kDebugFile, "r")) {
         char text[32]{};
         if (std::fgets(text, sizeof(text), flags)) SetDebugFlags(text);
         std::fclose(flags);
@@ -2372,7 +2373,7 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
     // A/B tests: rsx_debug.txt is read again every 300 frames (S still only at start-up).
     if (frameNumber % 300 == 0 && !shotStage) {
         std::string text;
-        if (std::FILE* file = std::fopen("/dev_hdd0/game/NFHP30001/USRDIR/rsx_debug.txt", "r")) {
+        if (std::FILE* file = debugFilePresent.load(std::memory_order_relaxed) ? std::fopen(kDebugFile, "r") : nullptr) {
             char line[32]{};
             if (std::fgets(line, sizeof(line), file)) text = line;
             std::fclose(file);
