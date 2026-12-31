@@ -28,7 +28,7 @@ The image is read in place and never changed.
 ## Display and settings
 
 - The game renders at **1080p**. Only if your display does not offer 1080p does it use 720p, then
-  480p.
+  480 lines, then 576 (a PAL TV on the standard-definition output).
 - **Options > Display > Graphics** chooses between:
   - **Quality**: the full picture.
   - **Performance**: a steadier frame rate. Scenery textures use simpler shading, in which the RSX
@@ -39,9 +39,19 @@ The image is read in place and never changed.
   saves about another 10%.
 
   The choice applies at once and is kept for the next start.
-- Saves and the Graphics setting are kept in `/dev_hdd0/game/NFHP30001/USRDIR/save/`. Each save
+- **Options > Display > Screen** is the shape of your TV, **16:9** (the default) or **4:3**. With 4:3
+  the race, the menus and the films keep their proportions on a 4:3 TV: at 480 or 576 lines the
+  picture fills the screen; in the 1080p and 720p modes, whose signal is always 16:9, it is the
+  middle of it, with black borders at the sides.
+- Saves and the Graphics and Screen settings are kept in `/dev_hdd0/game/NFHP30001/USRDIR/save/`. Each save
   also keeps the previous one as a backup. If the save is damaged, the game keeps it as
   `profile.json.damaged`, loads the backup (or starts a new save if there is none) and says so.
+
+## Reporting a problem
+
+Add `nfshp2.log` and `nfshp2_watchdog.txt` from `/dev_hdd0/game/NFHP30001/USRDIR/` to the report
+(over FTP, or copied to a USB stick with a file manager), taken right after the session that showed
+the problem: the next start replaces them.
 
 ## Network play
 

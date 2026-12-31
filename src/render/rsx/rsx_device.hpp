@@ -47,8 +47,12 @@ public:
     // which the system draws over the application's flipped frames). Paced by the flip queue.
     void PresentBlank();
 
+    // The picture's size in square pixels, for the engine. The whole output, or with SetFourThree
+    // a 4:3 picture: in the 480 and 576 modes, which a 4:3 TV shows over its whole screen, the
+    // whole output too (its pixels are not square); in the 16:9 modes the middle of it.
     unsigned Width() const noexcept;
     unsigned Height() const noexcept;
+    void SetFourThree(bool on) noexcept; // from the next frame on; game thread
     // rsx_debug.txt M (A/B tests): frames are sealed in draw order instead of being read
     // through EcstasyFrame::DrawOrder. Safe to call from the game thread.
     bool MaterializesDrawOrder() const noexcept;

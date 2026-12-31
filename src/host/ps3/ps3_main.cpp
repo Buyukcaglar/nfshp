@@ -71,6 +71,8 @@ constexpr const char* kDataDirectory = "/dev_hdd0/game/NFHP30001/USRDIR";
 constexpr const char* kSaveDirectory = "/dev_hdd0/game/NFHP30001/USRDIR/save";
 // The player's Options > Display > Graphics choice: "quality" or "performance" (Ps3Host::SetGraphicsMode).
 constexpr const char* kGraphicsFile = "/dev_hdd0/game/NFHP30001/USRDIR/save/graphics.txt";
+// Options > Display > Screen: "16:9" or "4:3" (Ps3Host::SetFourThreeScreen).
+constexpr const char* kScreenFile = "/dev_hdd0/game/NFHP30001/USRDIR/save/screen.txt";
 constexpr const char* kLogFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2.log";
 constexpr const char* kErrorFile = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_error.txt";
 constexpr const char* kShotTrigger = "/dev_hdd0/game/NFHP30001/USRDIR/nfshp2_shot.trigger";
@@ -584,6 +586,12 @@ public:
         }
         hp2::nativeGraphicsPerformance.store(graphicsMode_ == hp2::NativeGraphicsMode::Performance);
         LogEvent("graphics.mode", graphicsMode_ == hp2::NativeGraphicsMode::Performance ? "performance" : "quality");
+        if (std::FILE* file = std::fopen(kScreenFile, "r")) {
+            char word[32]{};
+            fourThree_ = std::fscanf(file, "%31s", word) == 1 && std::strcmp(word, "4:3") == 0;
+            std::fclose(file);
+        }
+        LogEvent("graphics.screen", fourThree_ ? "4:3" : "16:9");
     }
 
     bool HasGraphicsMode() const noexcept override { return true; }
@@ -598,6 +606,18 @@ public:
             std::fclose(file);
         }
         LogEvent("graphics.mode", performance ? "performance" : "quality");
+    }
+    bool HasScreenShape() const noexcept override { return true; }
+    bool FourThreeScreen() const noexcept override { return fourThree_; }
+    void SetFourThreeScreen(bool on) override
+    {
+        fourThree_ = on;
+        if (device_) device_->SetFourThree(on); // Width() follows; the runtime reads it every tick
+        if (std::FILE* file = std::fopen(kScreenFile, "w")) {
+            std::fputs(on ? "4:3\n" : "16:9\n", file);
+            std::fclose(file);
+        }
+        LogEvent("graphics.screen", on ? "4:3" : "16:9");
     }
 
     bool RuntimePublishesVideoBlanks() const noexcept override { return true; }
@@ -1071,11 +1091,16 @@ public:
     }
     void ApplyDisplaySettings(int32_t, int32_t, bool, bool) override {}
 
-    void AttachRenderer(std::unique_ptr<hp2::render::rsx::RsxDevice> device) { device_ = std::move(device); }
+    void AttachRenderer(std::unique_ptr<hp2::render::rsx::RsxDevice> device) 
+    {
+        device_ = std::move(device);
+        if (device_) device_->SetFourThree(fourThree_);
+    }
 
 private:
     std::unique_ptr<hp2::render::rsx::RsxDevice> device_;
     hp2::NativeGraphicsMode graphicsMode_{hp2::NativeGraphicsMode::Quality};
+    bool fourThree_{};
     Ps3AudioOut audio_;
     WorldAudioResult audioPumpResult_{WORLD_AUDIO_OK};
     hp2::NativeFrameTiming::Clock::time_point lastAudioStats_{};

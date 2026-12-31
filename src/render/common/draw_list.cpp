@@ -131,6 +131,10 @@ Raster ResolveRaster(const EcstasyRenderTarget& target, std::int32_t destination
         raster.scissor[2] = right - left;
         raster.scissor[3] = bottom - top;
     }
+    if (!destination && options.originX) { // `unclipped` and the clip adjustments stay picture-relative
+        raster.viewport[0] += static_cast<float>(options.originX);
+        raster.scissor[0] += static_cast<std::int32_t>(options.originX);
+    }
     return raster;
 }
 
@@ -810,19 +814,21 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
             if (std::find(out.palettes.begin(), out.palettes.end(), fog.depthPalette) == out.palettes.end())
                 out.palettes.push_back(fog.depthPalette);
             fog.depthScale = draw.target->format == 0x31 ? 16777215.0f : 65535.0f;
-            fog.viewport[0] = static_cast<float>(left);
+            fog.viewport[0] = static_cast<float>(left + options.originX);
             fog.viewport[1] = static_cast<float>(top);
             fog.viewport[2] = static_cast<float>(right - left);
             fog.viewport[3] = static_cast<float>(bottom - top);
             const auto l = static_cast<std::int32_t>(std::floor(left)), t = static_cast<std::int32_t>(std::floor(top));
-            fog.scissor[0] = l;
+            fog.scissor[0] = l + static_cast<std::int32_t>(options.originX);
             fog.scissor[1] = t;
             fog.scissor[2] = static_cast<std::int32_t>(std::ceil(right)) - l;
             fog.scissor[3] = static_cast<std::int32_t>(std::ceil(bottom)) - t;
             fog.firstIndex = static_cast<std::uint32_t>(out.indices.size());
             // Clip (-1,-1), (3,-1), (-1,3) covers the viewport; uv follows to the same pixels.
-            const float u0 = static_cast<float>(left / options.width), v0 = static_cast<float>(top / options.height);
-            const float du = static_cast<float>(2.0 * (right - left) / options.width);
+            // The depth it reads is the whole surface's.
+            const double surface = options.surfaceWidth ? options.surfaceWidth : options.width;
+            const float u0 = static_cast<float>((left + options.originX) / surface), v0 = static_cast<float>(top / options.height);
+            const float du = static_cast<float>(2.0 * (right - left) / surface);
             const float dv = static_cast<float>(2.0 * (bottom - top) / options.height);
             const float corners[3][4] = {{-1, -1, u0, v0}, {3, -1, u0 + du, v0}, {-1, 3, u0, v0 + dv}};
             for (const auto& corner : corners) {
@@ -996,9 +1002,10 @@ void DrawListBuilder::BuildRange(const EcstasyFrame& frame, const DrawListOption
             const auto mirror = ecstasyNativeMirrorScissor(raster.unclipped[0], raster.unclipped[1],
                 raster.unclipped[2], raster.unclipped[3], extent[0], extent[1], outputWidth, outputHeight,
                 translation[0] * outputWidth, translation[1] * outputHeight);
-            const auto x0 = std::max(batch.scissor[0], mirror.left);
+            const auto origin = destination ? 0 : static_cast<std::int32_t>(options.originX);
+            const auto x0 = std::max(batch.scissor[0], mirror.left + origin);
             const auto y0 = std::max(batch.scissor[1], mirror.top);
-            const auto x1 = std::min(batch.scissor[0] + batch.scissor[2], mirror.right);
+            const auto x1 = std::min(batch.scissor[0] + batch.scissor[2], mirror.right + origin);
             const auto y1 = std::min(batch.scissor[1] + batch.scissor[3], mirror.bottom);
             batch.scissor[0] = x0;
             batch.scissor[1] = y0;

@@ -141,6 +141,10 @@ struct DrawListOptions {
     std::uint32_t height{544};
     std::uint32_t logicalWidth{640};    // engine design space
     std::uint32_t logicalHeight{480};
+    // Where that display picture lies in the backend's surface: its left edge, and the surface's
+    // width (0: the picture fills it). A 4:3 picture on a 16:9 output has a border on both sides.
+    std::uint32_t originX{};
+    std::uint32_t surfaceWidth{};
     // Pixel size of offscreen targets 7..14 (index by target id); 0 = not available.
     std::array<std::array<std::uint32_t, 2>, 15> targetSize{};
     // Emit solid strips and their specular and environment-map passes as resident batches

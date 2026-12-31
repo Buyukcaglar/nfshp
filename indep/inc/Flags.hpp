@@ -348,6 +348,10 @@ public:
     virtual bool HasGraphicsMode() const noexcept {return false;}
     virtual NativeGraphicsMode GraphicsMode() const noexcept {return NativeGraphicsMode::Quality;}
     virtual void SetGraphicsMode(NativeGraphicsMode) {} // applies at once and is kept for the next start
+    // The TV's shape on hosts that offer the choice (PS3: Options > Display > Screen), kept likewise.
+    virtual bool HasScreenShape() const noexcept {return false;}
+    virtual bool FourThreeScreen() const noexcept {return false;}
+    virtual void SetFourThreeScreen(bool) {}
     virtual void PreviewDualSenseVolume(std::int32_t,std::optional<std::int32_t>) noexcept {}
     virtual void PreviewMasterVolume(std::optional<std::int32_t>) noexcept {}
     virtual std::string InputDeviceName(std::int32_t) const {return {};}

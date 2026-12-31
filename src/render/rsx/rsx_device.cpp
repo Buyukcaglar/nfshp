@@ -167,6 +167,17 @@ struct RsxDevice::Impl {
     gcmContextData* context{};
     void* hostMemory{};
     u32 width{}, height{}, colorPitch{}, depthPitch{};
+    // RsxDevice::SetFourThree: the picture's width on the output and in the engine's square pixels.
+    std::atomic<bool> fourThree{false};
+    struct PictureSize {
+        u32 width, logicalWidth;
+    };
+    PictureSize Picture(bool four) const noexcept
+    {
+        if (!four) return {width, width};
+        const u32 square = height * 4 / 3;
+        return {height > 576 ? square : width, square};
+    }
     u32* color[kBufferCount]{};
     u32 colorOffset[kBufferCount]{};
     u32* depth{};
@@ -768,14 +779,16 @@ struct RsxDevice::Impl {
 
 void RsxDevice::Impl::ConfigureVideo()
 {
-    // 1080p is the target; 720p and then 480p are taken only where the display does not offer
+    // 1080p is the target; 720p, 480p and then 576 lines are taken only where the display does not offer
     // the mode before them (owner's rule: no test or benchmark starts below 1080p).
     struct Mode {
         u8 id;
         unsigned lines;
     };
+    // 576 is all that a PAL TV on the standard-definition output offers.
     static const Mode modes[] = {{static_cast<u8>(VIDEO_RESOLUTION_1080), 1080},
-        {static_cast<u8>(VIDEO_RESOLUTION_720), 720}, {static_cast<u8>(VIDEO_RESOLUTION_480), 480}};
+        {static_cast<u8>(VIDEO_RESOLUTION_720), 720}, {static_cast<u8>(VIDEO_RESOLUTION_480), 480},
+        {static_cast<u8>(VIDEO_RESOLUTION_576), 576}};
     videoResolution resolution{};
     u8 chosen = 0;
     char offered[96]{};
@@ -788,7 +801,7 @@ void RsxDevice::Impl::ConfigureVideo()
         if (chosen || available != 1) continue;
         if (videoGetResolution(mode.id, &resolution) == 0) chosen = mode.id;
     }
-    if (!chosen) throw std::runtime_error("No usable video resolution (1080p, 720p or 480p)");
+    if (!chosen) throw std::runtime_error("No usable video resolution (1080p, 720p, 480 or 576 lines)");
     videoConfiguration config{};
     config.resolution = chosen;
     config.format = VIDEO_BUFFER_FORMAT_XRGB;
@@ -2407,11 +2420,15 @@ void RsxDevice::Impl::Render(EcstasyFrame& frame, std::uint64_t traceTicket)
     }
     TraceConfig();
     DrawListOptions options;
-    options.width = width;
+    const auto picture = Picture(fourThree.load(std::memory_order_relaxed));
+    options.width = picture.width;
+    options.originX = (width - picture.width) / 2;
+    options.surfaceWidth = width;
     options.height = height;
-    // The host reports this size to the engine, so target 0 is laid out in it: logical
-    // and output pixels are the same (the PC host does the same with its canvas).
-    options.logicalWidth = width;
+    // The host reports the logical size to the engine, so target 0 is laid out in it: logical
+    // and output pixels are the same (the PC host does the same with its canvas), but for a
+    // 4:3 picture in the 480 and 576 modes.
+    options.logicalWidth = picture.logicalWidth;
     options.logicalHeight = height;
     // O: A/B, the previous CPU paths of everything the game thread waits for (the draw-list
     // split, strip prefetch and raster reuse in the builder, the texture lookups, the fog
@@ -4066,7 +4083,11 @@ void RsxDevice::PresentBlank()
     impl.Flip();
 }
 
-unsigned RsxDevice::Width() const noexcept { return impl_->width; }
+unsigned RsxDevice::Width() const noexcept
+{
+    return impl_->Picture(impl_->fourThree.load(std::memory_order_relaxed)).logicalWidth;
+}
+void RsxDevice::SetFourThree(bool on) noexcept { impl_->fourThree.store(on, std::memory_order_relaxed); }
 unsigned RsxDevice::Height() const noexcept { return impl_->height; }
 bool RsxDevice::MaterializesDrawOrder() const noexcept
 {
