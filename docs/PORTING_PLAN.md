@@ -1800,6 +1800,29 @@ files avoid that.
    Player documentation: `docs/PS3_INSTALL.md`. `ICON0.PNG` stays (AI-made derivative art; the owner's
    decision, 6 Dec).
 
+### Issue 1: stutter in films, menus and races on another console (31 Dec)
+
+A CECH-4204A with the PAL disc (SLES 50731) stuttered everywhere, at 720p and in Performance too.
+The owner's console plays the same disc (v1.00) with v1.0.1 at 58.5 fps in the film, 53.7 in the
+menus (loading included) and 44.0 in the seeded race (20261202, autopilot), at 1080p.
+
+Up to v1.0.1 the game, render and reader threads wrote and flushed nfshp2.log themselves under one
+lock (`io.read.begin/end` alone up to 60 writes a second in films and in the menus, whose background
+is a film), and the game thread tried to open test files that do not exist about 24 times a second.
+That is free on the owner's disk. A test-only build with 20 ms added to every write of the log
+reproduced the report; the fix (lines go to memory, the watchdog thread writes them and looks for the
+test files; no `io.read` lines) removed it. PAL v1.00, 1080p, average fps / worst 5 s / long frames:
+
+| Build, added delay | Film | Menus | Race |
+|---|---|---|---|
+| v1.0.1, 0 ms | 58.5 / 48.1 / 21-50 ms | 53.7 / 35.8 / 25-50 ms | 44.0 / 35.4 / 24-45 ms |
+| v1.0.1, 20 ms | 51.9 / 37.5 / 162-203 ms | 43.4 / 20.1 / 154-306 ms | 31.1 / 10.4 / 216-512 ms |
+| fixed, 20 ms | 58.7 / 49.9 / 24-40 ms | 54.8 / 36.9 / 22-90 ms | 46.6 / 40.8 / 22-54 ms |
+
+(Long frames: without the first 5 s of each part and the two loading windows of the menus.)
+Not proven: that the reporter's storage is that slow. His nfshp2.log of v1.0.1 would show it (the
+time between lines during a film, `write_stage` in nfshp2_watchdog.txt).
+
 ## Phase 4 - Finish
 
 - PC-only features removed from console builds (launcher, keyboard binding screens, PC
