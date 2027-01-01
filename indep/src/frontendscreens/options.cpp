@@ -1673,6 +1673,7 @@ public:
 private:
     void CommitLanguage() {
         services_.ui->language->SetLanguage(selected_);
+        if(preFrontend_)services_.ui->language->chosenAtStartup=true;
         if(preFrontend_ && services_.ui->language->currentLanguage!=-1) {
             services_.frontend->InitWithDefaults(*services_.raceSetup);
             if(services_.sounds)services_.frontend->CaptureAudioOptions(*services_.sounds,true);

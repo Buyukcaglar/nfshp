@@ -34,6 +34,9 @@ struct LanguageBindings {
 class LanguageManager final {
 public:
     std::int32_t currentLanguage{-1};
+    // The player chose on the language screen shown before the frontend (PAL discs). Loading a
+    // save then keeps that choice, as the original does; discs without the screen take the save's.
+    bool chosenAtStartup{};
     // The live manager's text-enable cell (PAL manager+14), independent of
     // whether a retained language image happens to be loaded.
     std::int32_t textEnabled{};

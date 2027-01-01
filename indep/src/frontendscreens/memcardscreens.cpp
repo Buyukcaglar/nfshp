@@ -271,9 +271,13 @@ MemcardScreens::LoadResult MemcardScreens::LoadProfile()
 void MemcardScreens::Storage::ApplyLoadedSettings()
 {
     auto& state=*this;
-    if(state.menus && state.menus->ui && state.menus->ui->language &&
-       state.menus->ui->language->currentLanguage!=state.frontend.currentLanguage)
-        state.menus->ui->language->SetLanguage(state.frontend.currentLanguage);
+    if(state.menus && state.menus->ui && state.menus->ui->language) {
+        auto& language=*state.menus->ui->language;
+        // PAL245DB0..245DB8 (the load commit) overwrites the loaded FRED+174 with the running
+        // language: the choice made on the startup language screen wins over the save.
+        if(language.chosenAtStartup)state.frontend.currentLanguage=language.currentLanguage;
+        else if(language.currentLanguage!=state.frontend.currentLanguage)language.SetLanguage(state.frontend.currentLanguage);
+    }
     if(state.menus && state.menus->sounds) {
         Require(state.menus->raceSetup && state.menus->raceSetup->parameters &&
             state.menus->ui && state.menus->ui->sound,
