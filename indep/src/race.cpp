@@ -384,6 +384,8 @@ static int32_t validRace(const RaceFrame* race)
 
 }
 
+static CarFramePlayerState* playerForCar(const RaceFrame* race, const Car* car);
+
 // Test autopilot (hp2::testAutopilot): the finish-line takeover of raceFrameFinishParticipant, made
 // at the green light. A car whose AI driver cannot be built keeps a human driver.
 static WorldServicesResult raceEngageTestAutopilot(RaceCarEntry* entry, CarDriver* driver)
@@ -428,7 +430,8 @@ WorldServicesResult raceFrameSetState(RaceFrame* race, int32_t state)
 
         if (!driver) return fail(race, WORLD_SERVICES_INVALID_BINDING);
 
-        if (driver->kind == CAR_DRIVER_REAL && state == 4 && hp2::testAutopilot.load(std::memory_order_relaxed)) {
+        if (driver->kind == CAR_DRIVER_REAL && state == 4 && hp2::testAutopilot.load(std::memory_order_relaxed) &&
+            (!playerForCar(race, entry->car) || playerForCar(race, entry->car)->movement.seat == 0)) { // player one only
 
             const WorldServicesResult engaged = raceEngageTestAutopilot(entry, driver);
 

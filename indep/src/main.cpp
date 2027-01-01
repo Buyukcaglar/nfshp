@@ -405,6 +405,14 @@ struct ApplicationRuntime::Storage {
             applicationNativeGameplay.strongerOpponents?1:0);
         if(demoReplay.active)demoReplay.RecordSessionEvent("demo.status",nullptr,detail);
         else host.RecordSessionEvent("gameplay.status",detail);
+        if(const auto* players=trackPhase->Players();players && players->count>1)
+            for(int32_t i=0;i<players->count;++i)if(const auto* player=players->players[i]) {
+                const auto* own=player->car?player->car->bindings.state:nullptr;
+                std::snprintf(detail,sizeof(detail),"player=%d port=%d speed=%.1f input_mode=%d finished=%d race_state=%d",
+                    player->movement.seat+1,player->movement.controllerPort,static_cast<double>(own?own->speed:0.0f),
+                    player->inputMode,player->drivingLocked,session?session->state:-1);
+                host.RecordSessionEvent("gameplay.player",detail);
+            }
         {
             // Diagnostics: per collision step since the last record (shapes in the space,
             // active ones, searched ones, captured participants, pairs before and after the

@@ -23,6 +23,7 @@
 #include <cstring>
 #include <optional>
 #include <exception>
+#include <array>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -574,6 +575,10 @@ public:
         // HP2_INPUT_SCRIPT="600=Cross,900=Down,960=Cross": hold a pad button on port 0 for
         // 6 presented frames starting at the given frame, to walk the menus unattended.
         if (const char* script = std::getenv("HP2_INPUT_SCRIPT")) ParseScript(script);
+        // HP2_HOLD_DIR=DIR: while DIR/test_hold.txt exists, port 0 holds the buttons it names
+        // ("cross", "r2 left"...); test_hold2.txt is the same for port 1 and connects a second
+        // pad. The PS3's test files of the same names, for a driver that follows the log.
+        if (const char* directory = std::getenv("HP2_HOLD_DIR")) holdDirectory_ = directory;
         // HP2_MENU_STEPS="Start,Start,Cross,Cross,Cross*": as tools/vita/race.py, once the menus
         // are reached (three application states) press each button for 24 frames and wait for
         // the next application state, pressing again after 300 frames without one; a final
@@ -618,10 +623,20 @@ public:
 
     int32_t ReadInput(int32_t port, JoystickControls& destination) override
     {
-        if (port != 0) return 0;
+        if (port != 0 && port != 1) return 0;
+        if (!holdDirectory_.empty()) ReadHold(port);
+        if (port != 0 && !holdPresent_[port]) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
         state.sticks = {128, 128, 128, 128};
+        for (unsigned button = 0; button < 16; ++button)
+            if (held_[port] & (1u << button)) hp2::platform::SetButton(state, static_cast<hp2::platform::Ps2Button>(button), true);
+        if (port != 0) {
+            destination = hp2::platform::NativeScannerControls(state);
+            destination.nativeHostInput = 1;
+            destination.nativeMenuInput = menuInput_ ? 1 : 0;
+            return 1;
+        }
         if (const auto button = MenuStepButton()) hp2::platform::SetButton(state, *button, true);
         for (const auto& step : script_)
             if (scriptFrames_ >= step.first && scriptFrames_ < step.first + 6) {
@@ -641,6 +656,23 @@ public:
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
 
+    void ReadHold(int port)
+    {
+        static const char* const names[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left",
+            "l2", "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
+        const auto path = holdDirectory_ / (port == 0 ? "test_hold.txt" : "test_hold2.txt");
+        char text[160]{};
+        held_[port] = 0;
+        holdPresent_[port] = false;
+        if (std::FILE* file = std::fopen(path.string().c_str(), "r")) {
+            holdPresent_[port] = true;
+            text[std::fread(text, 1, sizeof(text) - 1, file)] = 0;
+            std::fclose(file);
+        }
+        for (char* word = std::strtok(text, " ,\t\r\n"); word; word = std::strtok(nullptr, " ,\t\r\n"))
+            for (unsigned button = 0; button < 16; ++button)
+                if (std::strcmp(word, names[button]) == 0) held_[port] |= 1u << button;
+    }
     void ParseMenuSteps(const char* text)
     {
         static const char* const names[] = {"Select", "L3", "R3", "Start", "Up", "Right", "Down", "Left",
@@ -831,6 +863,9 @@ private:
     std::FILE* audioDump_{};
     std::uint32_t audioDumpFrames_{};
     bool softwareAudio_{};
+    std::filesystem::path holdDirectory_;
+    std::array<unsigned, 2> held_{};
+    std::array<bool, 2> holdPresent_{};
     bool virtualClock_{};
     std::vector<std::pair<unsigned long long, hp2::platform::Ps2Button>> script_;
     unsigned long long loggedFrame_ = ~0ull;

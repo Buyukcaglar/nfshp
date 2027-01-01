@@ -192,6 +192,9 @@ void LanguageManager::SetLanguage(std::int32_t language)
         }
     }
     HandleLanguageChange(currentLanguage,previous);
+    char detail[32]{};
+    std::snprintf(detail,sizeof(detail),"index=%d",static_cast<int>(currentLanguage));
+    platform::RecordSessionEvent("language.set",detail);
 }
 
 void LanguageManager::HandleLanguageChange(std::int32_t current,std::int32_t previous)

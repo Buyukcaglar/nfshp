@@ -18,7 +18,8 @@ namespace hp2 {
 // Test switch, all platforms: from the green light the AI drives the player's car (the
 // takeover the game makes at the finish line), so a measurement sees real play: a moving
 // camera and traffic that is recycled. The hosts set it: HP2_AUTOPILOT (PC), the file
-// USRDIR/autopilot.txt (PS3). It is read when a race starts.
+// USRDIR/autopilot.txt (PS3). It is read when a race starts. With two players it drives
+// player one only; player two stays with the second pad (or its test input).
 inline std::atomic<bool> testAutopilot{false};
 // Test switch, all platforms: a quick race picks its track and the player's car from this
 // seed instead of the running random state (0: off), so two test runs race the same event.

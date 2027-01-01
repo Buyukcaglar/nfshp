@@ -662,7 +662,7 @@ public:
             }
         }
         const int slot = port == 0 ? primary_ : secondary_;
-        const bool testInput = testHoldActive_[port];
+        const bool testInput = testHoldActive_[port] && !testPad_[port];
         if (slot < 0 && !testInput) return 0;
         hp2::platform::ControllerState state;
         state.connected = true;
@@ -688,6 +688,8 @@ public:
 
     // kTestHoldFile (game port 0) and kTestHold2File (port 1, a second player for split-screen
     // tests): button names in Ps2Button order and rx=/ry=/lx=/ly= stick values (0..255).
+    // With the word "pad" the file is a simulated controller in physical slot 5 (test_hold.txt)
+    // or 6 (test_hold2.txt) instead, so PollPads gives it a port as it does a real one.
     void ReadTestHold(int port)
     {
         char text[160]{};
@@ -701,10 +703,12 @@ public:
             text[std::fread(text, 1, sizeof(text) - 1, file)] = 0;
             std::fclose(file);
         }
+        if (present && !*text) return; // being written: keep the state (a simulated pad stays plugged in)
         if (present == testHoldActive && std::strcmp(text, testHoldText) == 0) return;
         std::memcpy(testHoldText, text, sizeof(text));
         testHoldActive = present;
         testHold = 0;
+        testPad_[port] = false;
         testSticks = {{-1, -1, -1, -1}};
         static const char* const kButtons[16] = {"select", "l3", "r3", "start", "up", "right", "down", "left", "l2",
             "r2", "l1", "r1", "triangle", "circle", "cross", "square"};
@@ -717,6 +721,7 @@ public:
             if (!length) break;
             const std::string token(rest, length);
             rest += length;
+            if (token == "pad") testPad_[port] = true;
             for (unsigned button = 0; button < 16; ++button)
                 if (token == kButtons[button]) testHold |= static_cast<std::uint16_t>(1u << button);
             for (std::size_t stick = 0; stick < 4; ++stick)
@@ -751,7 +756,15 @@ public:
         bool pressed[kPadSlots]{};
         bool newPress[kPadSlots]{};
         for (int slot = 0; slot < kPadSlots; ++slot) {
-            if (!info.status[slot]) {
+            const int simulated = slot - (kPadSlots - 2);
+            if (simulated >= 0 && testPad_[simulated] && !info.status[slot]) {
+                // The low bytes of the two button words are Ps2Button order.
+                padData pad{};
+                pad.button[2] = testHold_[simulated] & 0xffu;
+                pad.button[3] = testHold_[simulated] >> 8;
+                pad.ANA_R_H = pad.ANA_R_V = pad.ANA_L_H = pad.ANA_L_V = 128;
+                last_[slot] = pad;
+            } else if (!info.status[slot]) {
                 last_[slot] = padData{};
                 held_[slot] = 0;
                 continue;
@@ -759,7 +772,7 @@ public:
             connected[slot] = true;
             padData pad{};
             // A report with no length means "no change since the last one".
-            if (ioPadGetData(static_cast<u32>(slot), &pad) == 0 && pad.len != 0) last_[slot] = pad;
+            if (info.status[slot] && ioPadGetData(static_cast<u32>(slot), &pad) == 0 && pad.len != 0) last_[slot] = pad;
             const unsigned buttons = ((last_[slot].button[2] & 0xffu) << 8) | (last_[slot].button[3] & 0xffu);
             pressed[slot] = buttons != 0;
             newPress[slot] = (buttons & ~held_[slot]) != 0; // a button went down since the last poll
@@ -1114,7 +1127,7 @@ private:
     // Test input (kTestHoldFile, ReadTestHold): held buttons as Ps2Button bits and stick
     // values (-1: the pad's own), applied to game port 0 while the file exists.
     std::uint64_t inputPolls_{};
-    bool testHoldActive_[2]{};
+    bool testHoldActive_[2]{}, testPad_[2]{};
     std::uint16_t testHold_[2]{};
     std::array<int, 4> testSticks_[2]{{{-1, -1, -1, -1}}, {{-1, -1, -1, -1}}};
     char testHoldText_[2][160]{};
