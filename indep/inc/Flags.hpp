@@ -331,6 +331,9 @@ public:
     // presentations never consume input or advance held-button repeat timers.
     virtual void BeginInputStep(NativeFrameTiming::Clock::time_point) {}
     virtual void SetMenuInput(bool,bool,bool) noexcept {}
+    // A menu in which each player works with their own pad (FlailerScreenConfig::separatePlayers).
+    // For hosts that otherwise let any pad be port 0 in the menus.
+    virtual void SetSeparatePads(bool) noexcept {}
     virtual bool ReadMenuPointer(float&,float&,bool&,int&) noexcept {return false;}
     virtual void SetMenuPointer(bool) noexcept {}
     virtual void SetReplayInput(bool) noexcept {}

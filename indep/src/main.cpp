@@ -875,6 +875,7 @@ struct ApplicationRuntime::Storage {
         const bool menu=replayPointer || screens.active || !player || player->inputMode==0 || player->inputMode==1 || player->inputMode==6;
         const bool pause=session && session->state==RC_STATE_PAUSE && !screens.IsAnyPopupActive();
         host.SetMenuInput(menu,pause,ui.twoPlayerScreenMode!=0 || (players && players->count>1));
+        host.SetSeparatePads(screens.active && screens.active->configuration && screens.active->configuration->separatePlayers);
         host.SetReplayInput(replayPointer);
         host.BeginInputStep(simulationClock.Deadline());
         if(ui.resources)ui.resources->SetPromptDevice(host.PromptDevice());

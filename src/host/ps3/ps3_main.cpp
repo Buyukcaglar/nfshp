@@ -643,6 +643,7 @@ public:
         menuInput_ = menu;
         split_ = split; // split-screen: two players own ports 0 and 1 (see PollPads)
     }
+    void SetSeparatePads(bool separate) noexcept override { separatePads_ = separate; }
     // Race steps can take longer than 1/60 s here; at most 4 steps of debt are kept,
     // so a slow stretch slows the game down instead of starving presentation.
     hp2::NativeFrameTiming::Clock::duration MaximumSimulationLag() const noexcept override
@@ -742,9 +743,10 @@ public:
     // One player (no split screen): port 0 moves to whichever pad presses a button, so
     // any controller in any slot can take over at any time, also after another pad (or
     // webMAN's virtual pad) was used.
-    // Split screen: until the port-0 pad has been pressed, port 0 moves to whichever pad
+    // Split screen, and the menus where each player uses their own pad (player names, controller
+    // settings; SetSeparatePads): until the port-0 pad has been pressed, port 0 moves to whichever pad
     // is pressed first; after that it stays until that pad disconnects, so the two players
-    // never swap. Port 1 is the next connected pad.
+    // never swap.
     void PollPads()
     {
         padInfo info{};
@@ -781,7 +783,7 @@ public:
         int primary = primary_ >= 0 && connected[primary_] ? primary_ : -1;
         if (primary != primary_) primaryUsed_ = false;
         if (primary >= 0 && pressed[primary]) primaryUsed_ = true;
-        if (!split_) {
+        if (!split_ && !separatePads_) {
             if (primary < 0 || !newPress[primary])
                 for (int slot = 0; slot < kPadSlots; ++slot)
                     if (connected[slot] && newPress[slot]) {
@@ -800,13 +802,18 @@ public:
                     primary = slot;
                     break;
                 }
-        int secondary = -1;
-        for (int slot = 0; slot < kPadSlots; ++slot)
-            if (connected[slot] && slot != primary) {
-                secondary = slot;
-                break;
-            }
-        if (primary != primary_) {
+        // Port 1 the same way among the other pads: a device nobody plays with (webMAN's virtual
+        // pad) must not keep it from player two's pad.
+        int secondary = secondary_ >= 0 && connected[secondary_] && secondary_ != primary ? secondary_ : -1;
+        if (secondary != secondary_) secondaryUsed_ = false;
+        if (secondary < 0 || !(secondaryUsed_ || pressed[secondary]))
+            for (int slot = 0; slot < kPadSlots; ++slot)
+                if (connected[slot] && slot != primary && (pressed[slot] || secondary < 0)) {
+                    secondary = slot;
+                    if (pressed[slot]) break;
+                }
+        if (secondary >= 0 && pressed[secondary]) secondaryUsed_ = true;
+        if (primary != primary_ || secondary != secondary_) {
             char detail[48];
             std::snprintf(detail, sizeof(detail), "port0_slot=%d port1_slot=%d", primary, secondary);
             LogEvent("input.pads", detail);
@@ -1123,7 +1130,7 @@ private:
     padData last_[kPadSlots]{};
     unsigned held_[kPadSlots]{}; // digital buttons at the last poll, for new presses
     int primary_{-1}, secondary_{-1};
-    bool primaryUsed_{};
+    bool primaryUsed_{}, secondaryUsed_{};
     // Test input (kTestHoldFile, ReadTestHold): held buttons as Ps2Button bits and stick
     // values (-1: the pad's own), applied to game port 0 while the file exists.
     std::uint64_t inputPolls_{};
@@ -1132,7 +1139,7 @@ private:
     std::array<int, 4> testSticks_[2]{{{-1, -1, -1, -1}}, {{-1, -1, -1, -1}}};
     char testHoldText_[2][160]{};
     bool menuInput_{};
-    bool split_{};
+    bool split_{}, separatePads_{};
     std::uint64_t frames_{};
 };
 

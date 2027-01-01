@@ -688,6 +688,9 @@ struct FlailerScreenConfig {
     std::array<std::int32_t,4> joystickPorts{{-1,-1,-1,-1}};
     std::int32_t screenCount{};
     const std::int32_t* helpItems{};
+    // Each player works on their own items with their own pad (names, controller settings): the
+    // game checks the port, so a host must not hand port 0 to whichever pad is pressed.
+    bool separatePlayers{};
 };
 std::array<FlailerScreenConfig,11>& NativeOptionsScreenConfigurations();
 void OpenStartupProfileMenu(MainMenuScreenServices& services);

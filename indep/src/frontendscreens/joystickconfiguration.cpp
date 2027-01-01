@@ -657,11 +657,11 @@ std::array<FlailerScreenConfig,5>& JoystickScreenConfigurations()
 {
     // Complete final2410F0 constructor arguments, source strings and help.
     static std::array<FlailerScreenConfig,5> result{{
-        {"Joystick Config Port1",JoystickConfigScreen::ScreenCallBack,{{static_cast<std::int32_t>(0xb6657464u),0,0,0}},{{0,-1,-1,-1}},1,ConfigHelp},
-        {"Joystick Config Port2",JoystickConfigScreen::ScreenCallBack,{{static_cast<std::int32_t>(0xb6657464u),0,0,0}},{{1,-1,-1,-1}},1,ConfigHelp},
-        {"Joystick Calibration Port1",JoystickCalibrationScreen::Callback,{{static_cast<std::int32_t>(0xa4031ef6u),0,0,0}},{{0,-1,-1,-1}},1,CalibrationHelp},
-        {"Joystick Calibration Port2",JoystickCalibrationScreen::Callback,{{static_cast<std::int32_t>(0xa4031ef6u),0,0,0}},{{1,-1,-1,-1}},1,CalibrationHelp},
-        {"Joystick PreConfig",JoystickPreConfig::Callback,{{static_cast<std::int32_t>(0x8bd5060bu),0,0,0}},{{-1,-1,-1,-1}},1,PreConfigHelp}
+        {"Joystick Config Port1",JoystickConfigScreen::ScreenCallBack,{{static_cast<std::int32_t>(0xb6657464u),0,0,0}},{{0,-1,-1,-1}},1,ConfigHelp,true},
+        {"Joystick Config Port2",JoystickConfigScreen::ScreenCallBack,{{static_cast<std::int32_t>(0xb6657464u),0,0,0}},{{1,-1,-1,-1}},1,ConfigHelp,true},
+        {"Joystick Calibration Port1",JoystickCalibrationScreen::Callback,{{static_cast<std::int32_t>(0xa4031ef6u),0,0,0}},{{0,-1,-1,-1}},1,CalibrationHelp,true},
+        {"Joystick Calibration Port2",JoystickCalibrationScreen::Callback,{{static_cast<std::int32_t>(0xa4031ef6u),0,0,0}},{{1,-1,-1,-1}},1,CalibrationHelp,true},
+        {"Joystick PreConfig",JoystickPreConfig::Callback,{{static_cast<std::int32_t>(0x8bd5060bu),0,0,0}},{{-1,-1,-1,-1}},1,PreConfigHelp,true}
     }};return result;
 }
 } // namespace hp2::frontend

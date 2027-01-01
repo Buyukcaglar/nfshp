@@ -548,5 +548,5 @@ void NameEntryScreenCallback(ScreenMessage message,ScreenCallbackData* data)
     }
 }
 FlailerScreenConfig fNameEntry{"NameEntry",NameEntryScreenCallback,
-    {{static_cast<std::int32_t>(0x617a4e0au),0,0,0}},{{-1,-1,-1,-1}},1,NameHelp};
+    {{static_cast<std::int32_t>(0x617a4e0au),0,0,0}},{{-1,-1,-1,-1}},1,NameHelp,true};
 }
