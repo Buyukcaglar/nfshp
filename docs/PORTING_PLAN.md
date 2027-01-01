@@ -1823,6 +1823,25 @@ test files; no `io.read` lines) removed it. PAL v1.00, 1080p, average fps / wors
 Not proven: that the reporter's storage is that slow. The reporter's nfshp2.log of v1.0.1 would show it (the
 time between lines during a film, `write_stage` in nfshp2_watchdog.txt).
 
+### Issues 2 to 4: split screen, player names, language (1 Jan)
+
+Reported on v1.0.2 with the PAL disc. Checked with PAL v1.00, on the PS3 at 1080p and headless.
+
+- **2, player two stuck after player one finishes.** The hosts got one menu flag for both ports, taken
+  from player one; when he finished, player two's driving input was dropped. Player two could then
+  never finish, and a finished player's Start works only once all players have finished (original rule).
+  Player two's own Start did pause in the old build. Now each port follows its own player. The same
+  fault existed in network races for the client, whose pad was read through player one's registrations.
+- **3, player two's name and gender.** They accept only port 1, as in the original (PAL 24D5C0, 24D660),
+  which the PS3 host never fed in the menus. Screens that separate the players
+  (`FlailerScreenConfig::separatePlayers`) now keep two pads on two ports there, and port 1 goes to the
+  pad that is pressed. On Windows the ports were already fixed; the Vita has one player.
+- **4, language.** The save's language replaced the one chosen on the startup screen. The original keeps
+  the chosen one (PAL 245DB0). Discs without that screen still use the save's.
+
+Tests: the word `pad` in `test_hold.txt` / `test_hold2.txt` makes them simulated controllers in slots 5
+and 6; headless reads the same files from `HP2_HOLD_DIR`. The autopilot drives player one only.
+
 ## Phase 4 - Finish
 
 - PC-only features removed from console builds (launcher, keyboard binding screens, PC
