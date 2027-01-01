@@ -1278,7 +1278,7 @@ public:
     {input_->BeginStep(boundary);}
     int32_t ReadInput(int32_t port,JoystickControls& destination) override
     {return input_->ReadInput(port,destination);}
-    void SetMenuInput(bool menu,bool pause,bool split) noexcept override
+    void SetMenuInput(std::array<bool,2> menu,bool pause,bool split) noexcept override
     {input_->SetMenuInput(menu,pause,split);}
     void SetReplayInput(bool enabled) noexcept override
     {replayInput_=enabled;input_->SetReplayInput(enabled);}

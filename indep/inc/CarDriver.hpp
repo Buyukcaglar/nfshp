@@ -776,7 +776,7 @@ public:
     WindowsInputDevice& operator=(const WindowsInputDevice&)=delete;
     void Poll(bool suppressEnter);
     void BeginStep(platform::NativeInputTimeline::Clock::time_point boundary);
-    void SetMenuInput(bool menu,bool pause,bool split) noexcept;
+    void SetMenuInput(std::array<bool,2> menu,bool pause,bool split) noexcept;
     void SetReplayInput(bool enabled) noexcept;
     void UseKeyboardPrompts() noexcept;
     void SetSettings(const platform::NativeInputSettings& settings);

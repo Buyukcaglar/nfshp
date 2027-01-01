@@ -274,7 +274,7 @@ public:
         sceKernelDelayThread(static_cast<SceUInt>(us > 100000 ? 100000 : us));
     }
 
-    void SetMenuInput(bool menu, bool, bool) noexcept override { menuInput_ = menu; }
+    void SetMenuInput(std::array<bool, 2> menu, bool, bool) noexcept override { menuInput_ = menu[0]; }
 
     int32_t ReadInput(int32_t port, JoystickControls& destination) override
     {

@@ -330,7 +330,9 @@ public:
     // Physical events are sampled once at the logical step's deadline. Extra
     // presentations never consume input or advance held-button repeat timers.
     virtual void BeginInputStep(NativeFrameTiming::Clock::time_point) {}
-    virtual void SetMenuInput(bool,bool,bool) noexcept {}
+    // menu[port]: that port's player is not driving (menus, or finished in a split-screen race the
+    // other player is still driving). split: two players own the two ports.
+    virtual void SetMenuInput(std::array<bool,2>,bool,bool) noexcept {}
     // A menu in which each player works with their own pad (FlailerScreenConfig::separatePlayers).
     // For hosts that otherwise let any pad be port 0 in the menus.
     virtual void SetSeparatePads(bool) noexcept {}

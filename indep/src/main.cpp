@@ -871,8 +871,16 @@ struct ApplicationRuntime::Storage {
         const bool menuPointer=frontend::CanUseFrontendPointer(screens);
         host.SetMenuPointer(menuPointer || replayPointer);
         const auto* players=session?trackPhase->Players():nullptr;
-        const auto* player=players?players->playersByNumber[0]:nullptr;
-        const bool menu=replayPointer || screens.active || !player || player->inputMode==0 || player->inputMode==1 || player->inputMode==6;
+        // Each port follows its own player: one who has finished (input mode 6) must not take the
+        // other one's driving controls away. A lone player's state counts for both ports.
+        const auto menuFor=[&](const CarFramePlayerState* player) {
+            return replayPointer || screens.active || !player || player->inputMode==0 || player->inputMode==1 || player->inputMode==6;
+        };
+        std::array<bool,2> menu{};
+        for(std::size_t port=0;port<2;++port) {
+            const auto* player=players?players->playersByNumber[port]:nullptr;
+            menu[port]=menuFor(player || !players?player:players->playersByNumber[0]);
+        }
         const bool pause=session && session->state==RC_STATE_PAUSE && !screens.IsAnyPopupActive();
         host.SetMenuInput(menu,pause,ui.twoPlayerScreenMode!=0 || (players && players->count>1));
         host.SetSeparatePads(screens.active && screens.active->configuration && screens.active->configuration->separatePlayers);
@@ -883,7 +891,7 @@ struct ApplicationRuntime::Storage {
             "Source joystick scanner/typed callback dispatch failed");
         for(std::int32_t port=0;port<2;++port)if(host.HasDualSense(port)) {
             const auto* seat=players && port<players->count?players->players[port]:nullptr;
-            const bool driving=!menu && !pause && !replayPointer && !joylog.replaying &&
+            const bool driving=!menu[static_cast<std::size_t>(port)] && !pause && !replayPointer && !joylog.replaying &&
                 (!replay || !replay->restoring) && seat && seat->driver && seat->driver->kind==CAR_DRIVER_REAL;
             const auto pedalButton=[&](int32_t direct,int32_t pressure) {
                 if(!driving)return 0u;

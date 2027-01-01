@@ -1431,7 +1431,8 @@ struct WindowsInputDevice::Storage {
     platform::NativeInputSnapshot previous;
     std::uint16_t capturedKey{};
     std::int32_t capturePort{-1};
-    bool menuInput{},pauseInput{},splitInput{},replayInput{},captureReady{},inputBlocked{},waitForRelease{},escapeEdge{};
+    std::array<bool,2> menuInput{};
+    bool pauseInput{},splitInput{},replayInput{},captureReady{},inputBlocked{},waitForRelease{},escapeEdge{};
     bool escapeStartedInGame{};
     std::vector<platform::NativePadObservation> observations;
     std::exception_ptr failure;
@@ -1581,7 +1582,7 @@ void WindowsInputDevice::BeginStep(platform::NativeInputTimeline::Clock::time_po
                 (pad.rightTrigger>threshold && old.rightTrigger<=threshold) ||
                 (std::abs(pad.leftX)>18000 && std::abs(old.leftX)<=18000) ||
                 (std::abs(pad.leftY)>18000 && std::abs(old.leftY)<=18000))) {
-                if(!device.menuInput)device.keyboardLast[port]=false;
+                if(!device.menuInput[port])device.keyboardLast[port]=false;
                 device.prompt=GamepadPromptDevice(static_cast<std::int32_t>(port));
             }
         }
@@ -1590,7 +1591,7 @@ void WindowsInputDevice::BeginStep(platform::NativeInputTimeline::Clock::time_po
             for(std::int32_t port=0;port<2;++port) {
                 const auto& keys=NativeKeyboardBindings(device.settings,port);
                 const auto& zones=device.settings.zoneKeys[static_cast<std::size_t>(port)];
-                if(!device.menuInput && NativeKeyboardEnabled(device.settings,port,device.splitInput,device.prepared.pads[port].connected) &&
+                if(!device.menuInput[static_cast<std::size_t>(port)] && NativeKeyboardEnabled(device.settings,port,device.splitInput,device.prepared.pads[port].connected) &&
                     (std::find(keys.begin(),keys.begin()+18,pressedKey)!=keys.begin()+18 ||
                      std::find(zones.begin(),zones.end(),pressedKey)!=zones.end() ||
                      (port==0 && pressedKey==0x1b)))device.keyboardLast[port]=true;
@@ -1603,7 +1604,7 @@ void WindowsInputDevice::BeginStep(platform::NativeInputTimeline::Clock::time_po
     const bool escapeDown=device.prepared.keys[VK_ESCAPE];
     device.escapeEdge=escapeDown && !device.previous.keys[VK_ESCAPE];
     if(!escapeDown)device.escapeStartedInGame=false;
-    else if(device.escapeEdge)device.escapeStartedInGame=(!device.menuInput && !device.pauseInput) || device.replayInput;
+    else if(device.escapeEdge)device.escapeStartedInGame=(!device.menuInput[0] && !device.pauseInput) || device.replayInput;
     if(device.waitForRelease) {
         const bool keyHeld=device.capturedKey && device.prepared.keys[device.capturedKey];
         if(!keyHeld) {
@@ -1628,9 +1629,11 @@ void WindowsInputDevice::BeginStep(platform::NativeInputTimeline::Clock::time_po
     device.previous.keys=device.prepared.keys;
     device.previous.pads=device.prepared.pads;
 }
-void WindowsInputDevice::SetMenuInput(bool menu,bool pause,bool split) noexcept
+void WindowsInputDevice::SetMenuInput(std::array<bool,2> menu,bool pause,bool split) noexcept
 {
-    if(menu && !storage_->menuInput)storage_->catalog.StopDualSenseTriggers();
+    for(std::size_t port=0;port<2;++port)
+        if(menu[port] && !storage_->menuInput[port] && storage_->dualSense[port])
+            storage_->catalog.SetDualSenseTriggers(storage_->selectedKeys[port],0,0);
     storage_->menuInput=menu;
     storage_->pauseInput=pause;
     storage_->splitInput=split;
@@ -1676,7 +1679,7 @@ void WindowsInputDevice::SetDrivingTriggers(std::int32_t port,std::uint32_t thro
     const auto index=static_cast<std::size_t>(port);
     const auto& profile=device.settings.profiles[index];
     std::array<std::uint8_t,2> strength{};
-    if(profile.adaptiveTriggers && device.focused && !device.menuInput && !device.inputBlocked &&
+    if(profile.adaptiveTriggers && device.focused && !device.menuInput[index] && !device.inputBlocked &&
         (!device.keyboardLast[index] || !NativeKeyboardEnabled(device.settings,port,device.splitInput,true))) {
         const auto assign=[&](std::uint32_t button,std::uint8_t force) {
             // Authored button labels 134..141 are Cross, Triangle, Square,
@@ -1741,7 +1744,7 @@ int32_t WindowsInputDevice::ReadInput(int32_t port,JoystickControls& destination
     const auto& settings=device.settings;
     const bool keyboard=NativeKeyboardEnabled(settings,port,device.splitInput,pad.connected);
     const auto other=static_cast<std::size_t>(1-port);
-    const bool sharedKeyboard=device.splitInput && !device.menuInput && keyboard &&
+    const bool sharedKeyboard=device.splitInput && !device.menuInput[index] && keyboard &&
         NativeKeyboardEnabled(settings,1-port,true,device.prepared.pads[other].connected);
     std::array<bool,256> seatKeys;
     if(sharedKeyboard) {seatKeys=rawKeys;FilterNativeSharedKeyboardKeys(settings,port,seatKeys);}
@@ -1749,9 +1752,9 @@ int32_t WindowsInputDevice::ReadInput(int32_t port,JoystickControls& destination
     // A single authored scanner configuration interprets a port. Mixing
     // keyboard layout A with a pad in another scheme turns key bits into
     // different actions. Pass only the active driving device; menus remain shared.
-    const bool keyboardDriving=!device.menuInput && keyboard &&
+    const bool keyboardDriving=!device.menuInput[index] && keyboard &&
         (device.keyboardLast[index] || !pad.connected);
-    auto state=device.menuInput?NativeMenuInputState(settings,port,pad,keys,enabled,device.splitInput && !device.replayInput):
+    auto state=device.menuInput[index]?NativeMenuInputState(settings,port,pad,keys,enabled,device.splitInput && !device.replayInput):
         NativeInputState(settings,port,keyboardDriving?NativePadSample{}:pad,
             keyboardDriving?keys:blocked,enabled,true,device.splitInput);
     if(enabled && port==0 && keys[VK_ESCAPE] && device.escapeEdge) {
@@ -1763,8 +1766,8 @@ int32_t WindowsInputDevice::ReadInput(int32_t port,JoystickControls& destination
     destination=NativeScannerControls(state,keyboardDriving);
     if(keyboardDriving)destination.nativeKeyboardActions=NativeKeyboardActions(settings,port,keys,enabled);
     destination.nativeHostInput=1;
-    destination.nativeMenuInput=device.menuInput;
-    if(enabled && port==0 && !device.menuInput && applicationDebugToolsEnabled) {
+    destination.nativeMenuInput=device.menuInput[index];
+    if(enabled && port==0 && !device.menuInput[0] && applicationDebugToolsEnabled) {
         const auto button=[](Ps2Button value) {return static_cast<std::uint16_t>(1u<<static_cast<unsigned>(value));};
         const auto debug=NativeMenuInputState(settings,0,{},keys,true,false);
         destination.nativeDebugInput=1;

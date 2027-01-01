@@ -619,7 +619,7 @@ public:
         if (deadline > now) std::this_thread::sleep_for(std::min<std::chrono::nanoseconds>(deadline - now, std::chrono::milliseconds(100)));
     }
 
-    void SetMenuInput(bool menu, bool, bool) noexcept override { menuInput_ = menu; }
+    void SetMenuInput(std::array<bool, 2> menu, bool, bool) noexcept override { menuInput_ = menu; }
 
     int32_t ReadInput(int32_t port, JoystickControls& destination) override
     {
@@ -634,7 +634,7 @@ public:
         if (port != 0) {
             destination = hp2::platform::NativeScannerControls(state);
             destination.nativeHostInput = 1;
-            destination.nativeMenuInput = menuInput_ ? 1 : 0;
+            destination.nativeMenuInput = menuInput_[static_cast<std::size_t>(port)] ? 1 : 0;
             return 1;
         }
         if (const auto button = MenuStepButton()) hp2::platform::SetButton(state, *button, true);
@@ -651,7 +651,7 @@ public:
             }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
-        destination.nativeMenuInput = menuInput_ ? 1 : 0;
+        destination.nativeMenuInput = menuInput_[static_cast<std::size_t>(port)] ? 1 : 0;
         return 1;
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
@@ -854,7 +854,7 @@ public:
 private:
     double seconds_;
     hp2::NativeFrameTiming::Clock::time_point nextFrame_{};
-    bool menuInput_{};
+    std::array<bool, 2> menuInput_{};
     std::uint64_t frames_{};
     std::uint64_t scriptFrames_{};
     std::vector<std::uint32_t> frameMs_;

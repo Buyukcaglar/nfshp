@@ -638,7 +638,7 @@ public:
         sysUsleep(static_cast<std::uint32_t>(us > 100000 ? 100000 : us));
     }
 
-    void SetMenuInput(bool menu, bool, bool split) noexcept override
+    void SetMenuInput(std::array<bool, 2> menu, bool, bool split) noexcept override
     {
         menuInput_ = menu;
         split_ = split; // split-screen: two players own ports 0 and 1 (see PollPads)
@@ -682,7 +682,7 @@ public:
         }
         destination = hp2::platform::NativeScannerControls(state);
         destination.nativeHostInput = 1;
-        destination.nativeMenuInput = menuInput_ ? 1 : 0;
+        destination.nativeMenuInput = menuInput_[port] ? 1 : 0;
         return 1;
     }
     void SetRumble(int32_t, uint8_t, uint8_t) override {}
@@ -1138,7 +1138,7 @@ private:
     std::uint16_t testHold_[2]{};
     std::array<int, 4> testSticks_[2]{{{-1, -1, -1, -1}}, {{-1, -1, -1, -1}}};
     char testHoldText_[2][160]{};
-    bool menuInput_{};
+    std::array<bool, 2> menuInput_{};
     bool split_{}, separatePads_{};
     std::uint64_t frames_{};
 };
