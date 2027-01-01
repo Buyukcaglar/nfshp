@@ -878,7 +878,9 @@ struct ApplicationRuntime::Storage {
         };
         std::array<bool,2> menu{};
         for(std::size_t port=0;port<2;++port) {
-            const auto* player=players?players->playersByNumber[port]:nullptr;
+            // Network race: this machine's pad is port 0 and plays its own seat.
+            const auto number=hp2::net::InRace() && hp2::net::Seat()==1?1-port:port;
+            const auto* player=players?players->playersByNumber[number]:nullptr;
             menu[port]=menuFor(player || !players?player:players->playersByNumber[0]);
         }
         const bool pause=session && session->state==RC_STATE_PAUSE && !screens.IsAnyPopupActive();
@@ -1385,6 +1387,8 @@ bool ApplicationRuntime::Tick()
                         s.input.monitoredTypes[port]=0x73;
                     }
                 }
+                // Which registrations a pad is read for depends on the seat in a network race.
+                for(int32_t port=0;port<2;++port)joystickNotifyNativeInputReset(port);
             }
             s.RecordLifecycle(simulation,session);
             HP2_STAGE(468);

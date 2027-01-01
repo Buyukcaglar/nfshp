@@ -9,6 +9,7 @@
 #include "indep/inc/Replay.hpp"
 #include "indep/inc/DemoDisc.hpp"
 #include "indep/inc/NativeProfile.hpp"
+#include "indep/inc/NetPlay.hpp"
 #include "bware/inc/bWare.hpp"
 #include "bware/inc/bMath.hpp"
 
@@ -45,7 +46,10 @@ int32_t ScannerPort(const GameInputRegistration& node)
 {
     // Only the four typed debug consumers borrow P1. Device identity, P2
     // gameplay, type monitoring and event registration keys stay unchanged.
-    return applicationDebugToolsEnabled && NativeDebugTarget(node)?0:node.device;
+    if(applicationDebugToolsEnabled && NativeDebugTarget(node))return 0;
+    // Network race client: its pad (port 0) plays seat 1, so it is read for player two's own
+    // registrations. Player one's end with his race, while player two may still be driving.
+    return hp2::net::InRace() && hp2::net::Seat()==1?1-node.device:node.device;
 }
 }
 
@@ -256,7 +260,6 @@ GameInputResult gameInputDispatch(GameInputRouter* router,int32_t device,int32_t
 #include "indep/inc/CarDriver.hpp"
 #include <cstring>
 #include <vector>
-#include "indep/inc/NetPlay.hpp"
 
 namespace {
 bool InputPort(const GameInputRouter* router,int32_t port)
@@ -1101,9 +1104,9 @@ int GenerateFromScanners(GameInputRouter& input,int32_t port,int32_t type,
         // During playback only recorded events may change the RealDriver.
         for(size_t i=0;i<input.count;++i) {
             const auto& node=input.registrations[i];
-            if((!replay || !replay->restoring) && node.device==port && node.target.kind==GAME_INPUT_REAL_DRIVER &&
+            if((!replay || !replay->restoring) && ScannerPort(node)==port && node.target.kind==GAME_INPUT_REAL_DRIVER &&
                 node.event>=0x6f && node.event<=0x7a)
-                AddQueuedEvent(input,port,PackedEvent(node,node.event<=0x70?128:0),node);
+                AddQueuedEvent(input,node.device,PackedEvent(node,node.event<=0x70?128:0),node);
         }
     }
     if (type!=scanner.currentType) {
@@ -1246,7 +1249,7 @@ GameInputResult joystickGenerateEvents(GameInputRouter& input,JoystickSystem& sa
             }
             joystickAdvanceFrame(&samples);
         }
-        // Network race (NetPlay.hpp): this machine's port-0 events for a later step go to the
+        // Network race (NetPlay.hpp): this seat's events for a later step go to the
         // other machine; this step's events of both seats replace the queue, before the joylog
         // and the replay record it.
         if(hp2::net::InRace()) {

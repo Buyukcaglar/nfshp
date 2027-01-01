@@ -73,7 +73,7 @@ bool Racing();                     // lockstep active (Racing, not Lost)
 bool InRace();                     // between BeginRace and EndRace (Racing or Lost)
 bool StepReady();                  // the next step's events are known for both seats
 bool StepKnown();                  // the same, without counting a stall
-// The step's local events in (port 0; other local ports are dropped), both seats' events out.
+// The step's local events in (this seat's; others are dropped), both seats' events out.
 void ExchangeStep(std::vector<std::uint32_t>& events);
 void RecordCheck(std::uint32_t loop,std::uint32_t hash);
 std::uint32_t Step();

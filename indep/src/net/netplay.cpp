@@ -464,7 +464,7 @@ void ExchangeStep(std::vector<std::uint32_t>& events)
     const auto seatPort=static_cast<std::uint32_t>(state.seat);
     auto& mine=state.local[state.step+state.delay];
     mine.clear();
-    for (const auto e:events) if ((e>>16)==0) mine.push_back((e&0xffffu)|(seatPort<<16));
+    for (const auto e:events) if ((e>>16)==seatPort) mine.push_back(e);
     std::vector<std::uint32_t> remote;
     if (const auto found=state.remote.find(state.step);found!=state.remote.end()) remote=found->second;
     const auto& own=state.local[state.step];
