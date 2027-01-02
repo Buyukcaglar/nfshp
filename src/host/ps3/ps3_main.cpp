@@ -931,6 +931,15 @@ public:
             struct stat trigger{};
             if ((frames_ % 30) == 0) {
                 hp2::testAutopilot.store(TestFilePresent(kTestFileAutopilot), std::memory_order_relaxed);
+                std::uint32_t finish = 0; // "finish SECONDS" in the file: testFinishAfter
+                if (TestFilePresent(kTestFileAutopilot))
+                    if (std::FILE* file = std::fopen(kAutopilotFile, "r")) {
+                        char text[24]{};
+                        if (std::fgets(text, sizeof(text), file) && std::strncmp(text, "finish ", 7) == 0)
+                            finish = static_cast<std::uint32_t>(std::strtoul(text + 7, nullptr, 10));
+                        std::fclose(file);
+                    }
+                hp2::testFinishAfter.store(finish, std::memory_order_relaxed);
                 std::uint32_t seed = 0;
                 if (TestFilePresent(kTestFileRaceSeed))
                     if (std::FILE* file = std::fopen(kRaceSeedFile, "r")) {

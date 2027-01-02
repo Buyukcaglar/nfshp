@@ -919,6 +919,8 @@ ApplicationRuntime::ApplicationRuntime(GameResources& files,NativeApplicationHos
     Require(!applicationHost,"Only one source application process may own input");applicationHost=&host;
     // Test switch (NativeProfile.hpp): HP2_AUTOPILOT lets the AI drive the player's car.
     if(std::getenv("HP2_AUTOPILOT"))hp2::testAutopilot.store(true,std::memory_order_relaxed);
+    if(const char* seconds=std::getenv("HP2_FINISH_AFTER"))
+        hp2::testFinishAfter.store(static_cast<std::uint32_t>(std::strtoul(seconds,nullptr,0)),std::memory_order_relaxed);
     hp2::net::SetLog([](const char* event,const char* detail) {
         if(applicationHost)applicationHost->RecordSessionEvent(event,detail);
     });

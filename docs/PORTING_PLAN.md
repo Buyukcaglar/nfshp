@@ -517,7 +517,9 @@ Memory figures are working budgets to be confirmed on the SDKs, not measured lim
     (`raceFrameFinishParticipant`); a car whose AI driver cannot be built keeps its human
     driver. The hosts set it: `HP2_AUTOPILOT` (PC), `USRDIR/autopilot.txt` (PS3, checked
     every 30 frames; `console.py cleanup` removes it). `gameplay.status` logs car 0's
-    driver kind (`driver=`: 1 human, 2 AI, 3 traffic). Runs 61-62: the AI took over at the
+    driver kind (`driver=`: 1 human, 2 AI, 3 traffic). `finish SECONDS` in that file (PC:
+    `HP2_FINISH_AFTER`) also finishes player one that long after the green light, to test
+    leaving a race many times over. Runs 61-62: the AI took over at the
     green light and drove the whole test (about one and a half laps of scenario 64 in six
     minutes, 30-68 on the speedometer, the race still running at the end). A moving camera
     makes A/B phases see different stretches of track: the load can double from one

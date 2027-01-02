@@ -21,6 +21,10 @@ namespace hp2 {
 // USRDIR/autopilot.txt (PS3). It is read when a race starts. With two players it drives
 // player one only; player two stays with the second pad (or its test input).
 inline std::atomic<bool> testAutopilot{false};
+// Test switch, all platforms: player one's race is finished this many seconds after the green
+// light (0: off), as crossing the line does, so that leaving a race can be tested many times
+// over. The hosts set it: HP2_FINISH_AFTER (PC), "finish SECONDS" in USRDIR/autopilot.txt (PS3).
+inline std::atomic<std::uint32_t> testFinishAfter{0};
 // Test switch, all platforms: a quick race picks its track and the player's car from this
 // seed instead of the running random state (0: off), so two test runs race the same event.
 // The seed is applied when the quick race starts, so whatever draws from that state before

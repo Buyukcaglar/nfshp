@@ -18,6 +18,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <cstdlib>
 #include <atomic>
 #include <cstring>
@@ -606,6 +609,14 @@ public:
         if (std::strcmp(event, "application.state") == 0) {
             ++statesSeen_;
             if (detail && std::strstr(detail, "race_state=3")) raceRunning_ = true;
+#if defined(__GLIBC__)
+            // Live allocations at each change of screen: the same screen must not cost more each time.
+            const auto heap = ::mallinfo2();
+            char line[96]{};
+            std::snprintf(line, sizeof(line), "used_kb=%zu heap_kb=%zu large_kb=%zu large_blocks=%zu",
+                (heap.uordblks + heap.hblkhd) / 1024, heap.arena / 1024, heap.hblkhd / 1024, heap.hblks);
+            LogEvent("memory", line);
+#endif
         }
     }
 

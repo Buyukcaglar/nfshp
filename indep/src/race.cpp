@@ -768,6 +768,16 @@ WorldServicesResult raceFrameUpdate(RaceFrame* race)
 
     }
 
+    // Test switch (NativeProfile.hpp, testFinishAfter).
+    if (const auto after = hp2::testFinishAfter.load(std::memory_order_relaxed);
+        after && race->state == 4 && !*race->replayRestoring && race->elapsedTicks >= (int32_t)after * 4000)
+        for (size_t index = 0; index < race->entryCount; ++index) {
+            const auto* player = playerForCar(race, race->entries[index]->car);
+            if (player && player->movement.seat == 0 && !race->entries[index]->completionReason &&
+                raceFrameFinishParticipant(race, index, 0, 0, 1) != WORLD_SERVICES_OK)
+                return services->result;
+        }
+
     if (race->pendingFinishPosition) {
 
         const int32_t requestedPosition = race->pendingFinishPosition;
