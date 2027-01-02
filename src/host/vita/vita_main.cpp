@@ -672,9 +672,12 @@ private:
 };
 
 // ---------------------------------------------------------------- game data
-// Either the disc image or the PS2 archive pair, copied by the player to ux0:data/nfshp2.
+// The disc image inside the package (a full VPK), else the disc image or the PS2 archive pair
+// copied by the player to ux0:data/nfshp2.
 std::filesystem::path FindGameData()
 {
+    constexpr const char* kPackagedImage = "app0:/nfshp2.iso";
+    if (SceIoStat packaged{}; sceIoGetstat(kPackagedImage, &packaged) >= 0) return kPackagedImage;
     const std::filesystem::path root(kDataDirectory);
     for (const char* name : {"nfshp2.iso", "NFSHP2.ISO"}) {
         const auto candidate = root / name;
