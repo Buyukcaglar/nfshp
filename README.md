@@ -11,9 +11,9 @@ Every PS2 release is supported: USA (SLUS-20362), Europe v1.00 and v2.00 (SLES-5
 
 | Platform | Download (Releases) | Guide |
 | --- | --- | --- |
-| Windows x64 | `NFSHP2-v1.0.3-Windows-x64.zip` | below |
-| PlayStation 3 (homebrew) | `NFSHP2-v1.0.3-PS3.pkg` | [docs/PS3_INSTALL.md](docs/PS3_INSTALL.md) |
-| PS Vita (homebrew) | `NFSHP2-v1.0.3-Vita.vpk` | [docs/VITA_INSTALL.md](docs/VITA_INSTALL.md) |
+| Windows x64 | `NFSHP2-v1.0.4-Windows-x64.zip` | below |
+| PlayStation 3 (homebrew) | `NFSHP2-v1.0.4-PS3.pkg` | [docs/PS3_INSTALL.md](docs/PS3_INSTALL.md) |
+| PS Vita (homebrew) | `NFSHP2-v1.0.4-Vita.vpk` | [docs/VITA_INSTALL.md](docs/VITA_INSTALL.md) |
 
 ## Windows
 
