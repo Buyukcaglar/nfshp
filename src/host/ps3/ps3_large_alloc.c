@@ -7,7 +7,11 @@
  * decode (one block of several MB) failed with bad_alloc. Big blocks now live outside the
  * heap; the heap keeps only small objects.
  *
- * Linked with -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc (CMakeLists.txt),
+ * memalign too: a texture pack's pixels (12 MB in the frontend bundle) are one aligned block.
+ * In the heap they were laid over the holes of the race just left, above small blocks that
+ * stay, so the heap grew with every race until loading the menus found no memory (issue 5).
+ *
+ * Linked with -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=memalign (CMakeLists.txt),
  * so every reference to those names, including operator new/delete in libstdc++, lands
  * here. newlib's own internal _malloc_r calls stay on the heap, which is fine: the
  * range check in free sends each pointer back to where it came from. */
@@ -26,10 +30,12 @@ void* __real_malloc(size_t size);
 void __real_free(void* pointer);
 void* __real_realloc(void* pointer, size_t size);
 void* __real_calloc(size_t count, size_t size);
+void* __real_memalign(size_t alignment, size_t size);
 
 #define LARGE_SPACE (512u * 1024u * 1024u) /* reserved address range */
 #define LARGE_THRESHOLD (128u * 1024u) /* 64 KB pages keep the rounding waste small */
 #define LARGE_HEADER 16u /* keeps malloc's 16-byte alignment; holds the usable size */
+#define LARGE_ALIGNMENT 4096u /* most that memalign takes from here (a block starts on a 64 KB page) */
 
 static volatile uint32_t g_largeLock;
 static uint64_t g_largeBase, g_largePage;
@@ -132,13 +138,15 @@ static int IsLarge(const void* pointer)
 static void Lock(void) { while (__atomic_exchange_n(&g_largeLock, 1, __ATOMIC_ACQUIRE)) sysThreadYield(); }
 static void Unlock(void) { __atomic_store_n(&g_largeLock, 0, __ATOMIC_RELEASE); }
 
-/* Returns null when lv2 has no memory or address space left; the caller falls back. */
-static void* LargeAllocate(size_t size, uint64_t caller)
+/* The block starts `lead` bytes into its first page (a multiple of 16, at least LARGE_HEADER), with
+ * the header right before it. Returns null when lv2 has no memory or address space left; the caller
+ * falls back. */
+static void* LargeAllocate(size_t size, size_t lead, uint64_t caller)
 {
     void* result = NULL;
     Lock();
     if (LargeReady()) {
-        const uint64_t bytes = ((uint64_t)size + LARGE_HEADER + g_largePage - 1) & ~(g_largePage - 1);
+        const uint64_t bytes = ((uint64_t)size + lead + g_largePage - 1) & ~(g_largePage - 1);
         const uint64_t pageFlag = g_largePage == 1024u * 1024u ? SYS_MEMORY_PAGE_SIZE_1M : SYS_MEMORY_PAGE_SIZE_64K;
         sys_mem_id_t id = 0;
         sys_mem_addr_t address = 0;
@@ -147,10 +155,10 @@ static void* LargeAllocate(size_t size, uint64_t caller)
         if (allocated == 0) {
             mapped = sysMMapperSearchAndMap(g_largeBase, id, SYS_MEMORY_PROT_READ_WRITE, &address);
             if (mapped == 0) {
-                uint64_t* header = (uint64_t*)(uintptr_t)address;
-                header[0] = bytes - LARGE_HEADER;
+                result = (uint8_t*)(uintptr_t)address + lead;
+                uint64_t* header = (uint64_t*)((uint8_t*)result - LARGE_HEADER);
+                header[0] = bytes - lead;
                 header[1] = bytes;
-                result = (uint8_t*)header + LARGE_HEADER;
                 hp2LargeBytes += bytes;
                 ++hp2LargeBlocks;
                 Track((uint64_t)(uintptr_t)result, bytes, caller);
@@ -170,11 +178,11 @@ static size_t LargeUsable(const void* pointer) { return (size_t)((const uint64_t
 
 static void LargeFree(void* pointer)
 {
-    uint8_t* block = (uint8_t*)pointer - LARGE_HEADER;
-    const uint64_t bytes = ((const uint64_t*)block)[1];
+    const uint64_t bytes = ((const uint64_t*)((uint8_t*)pointer - LARGE_HEADER))[1];
+    const uint64_t block = (uint64_t)(uintptr_t)pointer & ~(g_largePage - 1);
     Lock();
     sys_mem_id_t id = 0;
-    if (sysMMapperUnmapMemory((sys_mem_addr_t)(uintptr_t)block, &id) == 0) {
+    if (sysMMapperUnmapMemory((sys_mem_addr_t)block, &id) == 0) {
         sysMMapperFreeMemory(id);
         Untrack((uint64_t)(uintptr_t)pointer);
         hp2LargeBytes -= bytes;
@@ -314,7 +322,7 @@ static void* AllocateFrom(size_t size, uint64_t first, uint64_t second)
 {
     __atomic_fetch_add(&hp2AllocationCalls, 1, __ATOMIC_RELAXED);
     if (size >= LARGE_THRESHOLD) {
-        void* large = LargeAllocate(size, first);
+        void* large = LargeAllocate(size, LARGE_HEADER, first);
         if (large) return large;
     }
     return SmallAllocate(size, first, second);
@@ -323,6 +331,17 @@ static void* AllocateFrom(size_t size, uint64_t first, uint64_t second)
 void* __wrap_malloc(size_t size)
 {
     return AllocateFrom(size, CALLERS);
+}
+
+/* Small blocks, and the RSX's 1 MB aligned host buffer, stay on the heap. */
+void* __wrap_memalign(size_t alignment, size_t size)
+{
+    __atomic_fetch_add(&hp2AllocationCalls, 1, __ATOMIC_RELAXED);
+    if (size >= LARGE_THRESHOLD && alignment <= LARGE_ALIGNMENT && !(alignment & (alignment - 1))) {
+        void* large = LargeAllocate(size, alignment > LARGE_HEADER ? alignment : LARGE_HEADER, CallerOfCaller());
+        if (large) return large;
+    }
+    return __real_memalign(alignment, size);
 }
 
 void __wrap_free(void* pointer)

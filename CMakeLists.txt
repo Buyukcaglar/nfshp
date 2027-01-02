@@ -570,8 +570,8 @@ if(PS3)
     target_link_options(NFSHP2PS3 PRIVATE
         -Wl,--wrap=printf,--wrap=fprintf,--wrap=sprintf,--wrap=snprintf
         -Wl,--wrap=vprintf,--wrap=vfprintf,--wrap=vsprintf,--wrap=vsnprintf
-        # Blocks of 1 MB and more get their own lv2 pages (src/host/ps3/ps3_large_alloc.c).
-        -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc)
+        # Blocks of 128 KB and more get their own lv2 pages (src/host/ps3/ps3_large_alloc.c).
+        -Wl,--wrap=malloc,--wrap=free,--wrap=realloc,--wrap=calloc,--wrap=memalign)
     set_target_properties(NFSHP2PS3 PROPERTIES SUFFIX ".elf")
     target_compile_options(NFSHP2PS3 PRIVATE -Wall -Wextra -Werror)
     if(HP2_PS3_LTO)
