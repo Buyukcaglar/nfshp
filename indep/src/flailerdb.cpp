@@ -323,7 +323,6 @@ struct FlailerResources::Storage {
     };
     struct Bundle {
         std::uint64_t token{};
-        std::size_t offset{},size{};
         std::vector<FontStorage*> fonts;
         std::vector<FlailerPackageResource*> packages;
         std::vector<FlailerScreenResource*> screens;
@@ -333,7 +332,6 @@ struct FlailerResources::Storage {
     };
     std::vector<Bundle> bundles;
     std::uint64_t nextBundle{1};
-    std::vector<std::uint8_t> authored;
     std::vector<std::unique_ptr<FontStorage>> fonts;
     FlailerPackageResource packageRoot{};
     std::vector<std::unique_ptr<FlailerPackageResource>> packages;
@@ -356,12 +354,6 @@ std::vector<std::vector<std::uint8_t>> readFrontendBundles(GameResources& resour
     bundles.push_back(resources.Load("GLOBAL/GLOBALB.LZC"));
     bundles.push_back(resources.Load("FRONTEND/FRONTB.LZC"));
     return bundles;
-}
-
-std::vector<std::vector<std::uint8_t>> oneFrontendBundle(std::vector<std::uint8_t> authored)
-{
-    std::vector<std::vector<std::uint8_t>> bundles;
-    bundles.push_back(std::move(authored));return bundles;
 }
 
 float authoredFloat(const std::uint8_t* bytes)
@@ -565,7 +557,7 @@ void appendObject(FlailerScreenResource& screen,FlailerObjectChunk& object)
 } // namespace
 
 FlailerResources::FlailerResources(EditorMarkerResources& modelRegistry)
-    : FlailerResources(std::vector<std::vector<std::uint8_t>>{},nullptr,0,&modelRegistry)
+    : FlailerResources(nullptr,0,nullptr,0,&modelRegistry)
 {
 }
 
@@ -577,30 +569,31 @@ FlailerResources::FlailerResources(GameResources& resources,
 
 FlailerResources::FlailerResources(std::vector<std::uint8_t> authored,
     const EditorMarkerTexture* textures,std::size_t textureCount,EditorMarkerResources* modelRegistry)
-    : FlailerResources(oneFrontendBundle(std::move(authored)),textures,textureCount,modelRegistry)
+    : FlailerResources(&authored,1,textures,textureCount,modelRegistry)
 {
 }
 
-FlailerResources::FlailerResources(std::vector<std::vector<std::uint8_t>> bundles,
+FlailerResources::FlailerResources(const std::vector<std::vector<std::uint8_t>>& bundles,
+    const EditorMarkerTexture* textures,std::size_t textureCount,EditorMarkerResources* modelRegistry)
+    : FlailerResources(bundles.data(),bundles.size(),textures,textureCount,modelRegistry)
+{
+}
+
+FlailerResources::FlailerResources(const std::vector<std::uint8_t>* bundles,std::size_t bundleCount,
     const EditorMarkerTexture* textures,std::size_t textureCount,EditorMarkerResources* modelRegistry)
     : storage_(std::make_unique<Storage>())
 {
     Require(textures || !textureCount,"Flailer texture range has no owner");
     storage_->modelRegistry=modelRegistry ? modelRegistry : &storage_->ownedModelRegistry;
-    for (const auto& bundle:bundles) {
-        Require(bundle.size()<=storage_->authored.max_size()-storage_->authored.size(),
-            "Frontend bundle set exceeds native capacity");
-        storage_->authored.insert(storage_->authored.end(),bundle.begin(),bundle.end());
-        // The resource loader aligns each file independently. A concatenated
-        // GLOBALB/FRONTB byte view is valid for the unaligned Flailer chunks,
-        // but would change the origin of every16-aligned eSolid/texture.
-        // Decode each retained file once into the same live model catalogue.
-        storage_->modelAssets.push_back(std::make_unique<TrackRouteEditorResources>(bundle,
+    // The resource loader aligns each file independently, so every file is
+    // decoded on its own into the same live model catalogue.
+    for (std::size_t index=0;index<bundleCount;++index)
+        storage_->modelAssets.push_back(std::make_unique<TrackRouteEditorResources>(bundles[index],
             storage_->modelRegistry));
-    }
     storage_->packageRoot.next=storage_->packageRoot.previous=&storage_->packageRoot;
-    const auto& bytes=storage_->authored;
     storage_->textures=textures;storage_->textureCount=textureCount;
+    for (std::size_t index=0;index<bundleCount;++index) {
+    const auto& bytes=bundles[index];
     const auto visit=[&](const auto& self,std::size_t start,std::size_t size,unsigned depth,
                          FlailerPackageResource* package)->void {
         Require(depth<=32,"Flailer chunk nesting exceeds 32 levels");
@@ -713,6 +706,7 @@ FlailerResources::FlailerResources(std::vector<std::vector<std::uint8_t>> bundle
         }
     };
     visit(visit,0,bytes.size(),0,nullptr);
+    }
 }
 
 FlailerResources::~FlailerResources()=default;
@@ -724,7 +718,7 @@ std::uint64_t FlailerResources::AppendBundle(const std::vector<std::uint8_t>& au
     // Parse once with its original file alignment. Until this succeeds the
     // package and font lists in the live root are untouched. Its eSolid/TPK
     // owners already use the same model registry and retire on any exception.
-    FlailerResources decoded(oneFrontendBundle(authored),root.textures,root.textureCount,root.modelRegistry);
+    FlailerResources decoded(&authored,1,root.textures,root.textureCount,root.modelRegistry);
     auto& added=*decoded.storage_;
     // The reference centers the authored pause panel and puts its logo
     // above the panel. The full-screen dimmer remains anchored at the edge.
@@ -736,7 +730,7 @@ std::uint64_t FlailerResources::AppendBundle(const std::vector<std::uint8_t>& au
         }
     }
     Storage::Bundle block;
-    block.token=root.nextBundle;block.offset=root.authored.size();block.size=authored.size();
+    block.token=root.nextBundle;
     const auto prepare=[](auto& destination,auto& members,const auto& incoming) {
         destination.reserve(destination.size()+incoming.size());
         members.reserve(incoming.size());
@@ -748,10 +742,7 @@ std::uint64_t FlailerResources::AppendBundle(const std::vector<std::uint8_t>& au
     prepare(root.text,block.text,added.text);
     prepare(root.bitmaps,block.bitmaps,added.bitmaps);
     prepare(root.modelAssets,block.models,added.modelAssets);
-    Require(authored.size()<=root.authored.max_size()-root.authored.size(),"Flailer bundle exceeds native capacity");
-    root.authored.reserve(root.authored.size()+authored.size());
     root.bundles.reserve(root.bundles.size()+1);
-    root.authored.insert(root.authored.end(),authored.begin(),authored.end());
     if (added.packageRoot.next!=&added.packageRoot) {
         auto* first=added.packageRoot.next;
         auto* last=added.packageRoot.previous;
@@ -819,9 +810,6 @@ bool FlailerResources::RemoveBundle(std::uint64_t token)
     erase(root.text,block.text);erase(root.bitmaps,block.bitmaps);
     erase(root.screens,block.screens);erase(root.packages,block.packages);erase(root.fonts,block.fonts);
     erase(root.modelAssets,block.models);
-    const auto offset=block.offset,size=block.size;
-    root.authored.erase(root.authored.begin()+offset,root.authored.begin()+offset+size);
-    for (auto& remaining:root.bundles)if (remaining.offset>offset)remaining.offset-=size;
     root.bundles.erase(found);
     return true;
 }
@@ -841,7 +829,6 @@ std::size_t FlailerResources::ScreenCount() const noexcept { return storage_->sc
 FlailerScreenResource& FlailerResources::ScreenAt(std::size_t index) { return *storage_->screens.at(index); }
 std::size_t FlailerResources::PackageCount() const noexcept { return storage_->packages.size(); }
 FlailerPackageResource& FlailerResources::PackageRoot() noexcept { return storage_->packageRoot; }
-const std::vector<std::uint8_t>& FlailerResources::Authored() const noexcept { return storage_->authored; }
 
 FlailerScreenResource* FlailerResources::FindScreen(std::uint32_t key)
 {

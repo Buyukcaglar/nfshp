@@ -921,18 +921,18 @@ EventTreeResources::EventTreeResources(GameResources& resources,CarInfoAvailabil
 {
 }
 
-EventTreeResources::EventTreeResources(std::vector<std::uint8_t> authored,bool demoDisc)
-    : authored_(std::move(authored))
+// Every record is copied out below, so the 14 MB frontend bundle is only borrowed.
+EventTreeResources::EventTreeResources(const std::vector<std::uint8_t>& authored,bool demoDisc)
 {
     const auto visit=[&](const auto& self,std::size_t begin,std::size_t size,unsigned depth)->void {
         Require(depth<=32,"Event tree resource nesting exceeds32levels");
-        for (const auto& chunk:ReadChunks(authored_,begin,size)) {
+        for (const auto& chunk:ReadChunks(authored,begin,size)) {
             if (chunk.id==0x80034a00u) {
                 auto tree=std::make_unique<EventTree>();
                 tree->resources_=this;
                 bool named=false,events=false;
-                for (const auto& child:ReadChunks(authored_,chunk.payloadOffset,chunk.size)) {
-                    const auto* bytes=authored_.data()+child.payloadOffset;
+                for (const auto& child:ReadChunks(authored,chunk.payloadOffset,chunk.size)) {
+                    const auto* bytes=authored.data()+child.payloadOffset;
                     if (child.id==1) {
                         Require(!named,"Event tree repeats its name");named=true;
                         tree->name_=Name(bytes,child.size);
@@ -1001,7 +1001,7 @@ EventTreeResources::EventTreeResources(std::vector<std::uint8_t> authored,bool d
             } else if (chunk.IsContainer())self(self,chunk.payloadOffset,chunk.size,depth+1);
         }
     };
-    visit(visit,0,authored_.size(),0);
+    visit(visit,0,authored.size(),0);
     Require(!trees_.empty(),"Frontend has no authored event trees");
 }
 

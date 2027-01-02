@@ -142,10 +142,13 @@ public:
     FlailerPackageResource& PackageRoot() noexcept;
     void DeleteAllStrips();
     FlailerStripPool& StripPool() noexcept;
-    const std::vector<std::uint8_t>& Authored() const noexcept;
 
 private:
-    FlailerResources(std::vector<std::vector<std::uint8_t>> bundles,
+    FlailerResources(const std::vector<std::vector<std::uint8_t>>& bundles,
+        const EditorMarkerTexture* textures,std::size_t textureCount,
+        EditorMarkerResources* modelRegistry);
+    // Borrows the files while it decodes them; nothing keeps a pointer into them.
+    FlailerResources(const std::vector<std::uint8_t>* bundles,std::size_t bundleCount,
         const EditorMarkerTexture* textures,std::size_t textureCount,
         EditorMarkerResources* modelRegistry);
     struct Storage;

@@ -174,7 +174,6 @@ public:
     LightMaterialResources(const LightMaterialResources&)=delete;
     LightMaterialResources& operator=(const LightMaterialResources&)=delete;
 private:
-    std::vector<std::uint8_t> authored_;
     std::unique_ptr<EditorMarkerLightMaterialCatalogue> catalogue_;
 };
 

@@ -567,6 +567,10 @@ std::size_t ResourceLoader::ServiceResourceLoading()
                 *file.bindings.frontend,file.bindings.kind);
             file.resources.models=&service.registry.Models();file.resources.frontendEvents=frontend->events.get();
             file.frontendData=std::move(frontend);
+            // The decoded frontend owns everything it needs. Keeping the 14 MB
+            // file as well left too little memory to return from a race (PS3).
+            if (file.bindings.kind==ResourceFileKind::Frontend)
+                std::vector<std::uint8_t>().swap(file.data);
         }
         if (animations) {
             file.animationData=std::make_unique<CarReplayAnimationResources>(file.data,

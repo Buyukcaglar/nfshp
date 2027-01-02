@@ -444,18 +444,18 @@ LightSceneResources::~LightSceneResources()
 }
 
 LightMaterialResources::LightMaterialResources(const std::vector<std::uint8_t>& bundle,EditorMarkerResources& bank)
-    :authored_(bundle),catalogue_(std::make_unique<EditorMarkerLightMaterialCatalogue>())
+    :catalogue_(std::make_unique<EditorMarkerLightMaterialCatalogue>())
 {
-    for (const auto& chunk:ReadChunks(authored_))if (chunk.id==0x3401eu) {
+    for (const auto& chunk:ReadChunks(bundle))if (chunk.id==0x3401eu) {
         const auto start=(chunk.payloadOffset+15u)&~std::size_t(15u);
         Require(start<=chunk.endOffset && chunk.endOffset-start>=16,"Light material header is truncated");
-        const auto* header=authored_.data()+start;
+        const auto* header=bundle.data()+start;
         if (ReadU32(header+8)!=1)continue;
         const auto count=ReadU32(header+12);
         Require(count<=(chunk.endOffset-start-16)/320,"Light material records are truncated");
         for (std::size_t index=0;index<count;++index) {
             const auto* record=header+16+index*320;
-            EditorMarkerLightMaterial material{};material.key=ReadU32(record+8);material.authoredRecord=record;
+            EditorMarkerLightMaterial material{};material.key=ReadU32(record+8);
             convertMaterial(record+0x20,material.coefficients[0]);
             convertMaterial(record+0x70,material.coefficients[1]);
             prepareNativeMaterial(material);

@@ -360,7 +360,6 @@ typedef struct EditorMarkerLightMaterial {
     static constexpr std::size_t kNativeResponseSamples=1025;
     uint32_t key{};
     float coefficients[2][16]{};
-    const uint8_t* authoredRecord{};
     std::array<std::array<float,kNativeResponseSamples>,2> nativeSpecularResponse{};
     bool nativeSpecularReady{};
     // PAL10A754..10A770 selects the authored FE/IG bank from InGameFlag.
